@@ -150,8 +150,10 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   Not done: `StorageStatsManager`.
 - `ShadowSimActivityManager`: `getMemoryInfo` is a phone sold with 8 GB (7,600 MB in total, about 4,600 less this process' Java heap available, threshold
   216 MB, never `lowMemory`), on every `--device`, not the host's memory: an app on a 64 GB Mac would size its caches for it. The
-  `memory` command sends trim callbacks and does not change these figures. `getDeviceConfigurationInfo`: touch screen, keyboard and navigation from
-  the system's Configuration (`Device.configuration`; a TV's follow), GLES 3.0, the newest a context here has (`ShadowSimGLES30`; nothing of GLES loads for the question).
+  `memory` command sends trim callbacks and does not change these figures. `getProcessMemoryInfo` returns one record
+  per PID and uses the host process footprint as a PSS estimate for the simulated app itself. Other records stay empty.
+  `getDeviceConfigurationInfo` reports the system Configuration's touch screen, keyboard and navigation
+  (`Device.configuration`; a TV's follow), plus GLES 3.0 without loading GLES.
 - `AppTasks`: the app's one task, id 1 in `Activity.getTaskId()`, `getAppTasks()` and `dumpsys activity` (`Host` keeps one stack). Its info is read from
   the activities alive at the call, the one whose onCreate is running included (`appTasks[0].setExcludeFromRecents(true)` is called there).
   `finishAndRemoveTask` finishes them all after the call returns, without the app's own `finish()`, as the system does: a running

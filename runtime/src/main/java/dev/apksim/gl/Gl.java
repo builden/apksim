@@ -20,6 +20,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -152,13 +153,32 @@ public final class Gl {
   }
 
   private static MethodHandle handle(String name, String sig) {
-    MemorySegment fn = library(name).find(name).orElseThrow(() -> new UnsupportedOperationException("GLES has no " + name));
+    MemorySegment fn = symbol(name);
+    if (fn.address() == 0) throw new UnsupportedOperationException("GLES has no " + name);
     return LINKER.downcallHandle(fn, descriptor(sig));
   }
 
-  private static SymbolLookup library(String name) { return name.startsWith("egl") ? egl : gles; }
+  private static final Set<String> TEXTURE_BUFFER_COMMANDS = Set.of(
+      "glTexBuffer", "glTexBufferRange", "glTexBufferEXT", "glTexBufferRangeEXT", "glTexBufferOES", "glTexBufferRangeOES");
 
-  static boolean has(String name) { return on() && library(name).find(name).isPresent(); }
+  private static MemorySegment symbol(String name) {
+    SymbolLookup library = name.startsWith("egl") ? egl : gles;
+    MemorySegment exported = library.find(name).orElse(MemorySegment.NULL);
+    if (exported.address() != 0 || !TEXTURE_BUFFER_COMMANDS.contains(name)) return exported;
+    // Drivers can expose extensions through EGL without exporting separate symbols from libGLES.
+    MemorySegment eglGetProcAddress = egl.find("eglGetProcAddress").orElse(MemorySegment.NULL);
+    if (eglGetProcAddress.address() == 0) return MemorySegment.NULL;
+    MethodHandle lookup = LINKER.downcallHandle(eglGetProcAddress, descriptor("PP"));
+    try (Arena arena = Arena.ofConfined()) {
+      return (MemorySegment) lookup.invokeExact(arena.allocateFrom(name));
+    } catch (RuntimeException | Error e) {
+      throw e;
+    } catch (Throwable e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  static boolean has(String name) { return on() && symbol(name).address() != 0; }
 
   static FunctionDescriptor descriptor(String sig) {
     MemoryLayout[] params = new MemoryLayout[sig.length() - 1];

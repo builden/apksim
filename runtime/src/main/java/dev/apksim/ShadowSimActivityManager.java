@@ -7,6 +7,8 @@ import android.content.pm.ConfigurationInfo;
 import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
+import android.os.Debug;
+import android.os.Process;
 import android.util.Size;
 import java.util.List;
 import org.robolectric.annotation.Implementation;
@@ -46,6 +48,20 @@ public class ShadowSimActivityManager extends ShadowActivityManager {
     out.freeMem = Math.max(THRESHOLD, available - CACHED);  // without what could be reclaimed
     out.threshold = THRESHOLD;
     out.lowMemory = false;
+  }
+
+  @Implementation
+  protected Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) {
+    Debug.MemoryInfo[] result = new Debug.MemoryInfo[pids.length];
+    int self = Process.myPid();
+    // The simulated process has no Android heap breakdown. Approximate its total PSS using the host footprint.
+    int footprint = (int) Math.min(Integer.MAX_VALUE, Math.max(0, Footprint.bytes()) / 1024);
+    for (int i = 0; i < pids.length; i++) {
+      Debug.MemoryInfo info = new Debug.MemoryInfo();
+      if (pids[i] == self) info.otherPss = footprint;
+      result[i] = info;
+    }
+    return result;
   }
 
   /** As ActivityTaskManagerService fills it: from the device's configuration, and the GLES version gl/ gives (3.0). */

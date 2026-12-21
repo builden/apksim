@@ -141,11 +141,13 @@ macOS stops writing a program's crash reports when there are many of them (that 
 (`/usr/bin/log show --predicate 'process == "ReportCrash"'`: "ASI found", "Log limit exceeded").
 Without a library the shadows fall back to Robolectric's stand-ins.
 Native EGL with `--gles on` uses the same EGL contexts and window frame readback through `NativeEgl`. Its
-GLES 2.0/3.0 core signatures come from the NDK (`scripts/gen-native-gles.py`). ELF imports and `eglGetProcAddress`
-use upcalls to the same `Gl.call` lock as the Java API. The native fixture creates a window pbuffer, draws a
-triangle on a native worker, checks the active ES3 extensions and verifies the resulting pixels. With the
+GLES 2.0 through 3.1 core signatures come from the NDK (`scripts/gen-native-gles.py`). ELF imports and `eglGetProcAddress`
+use upcalls to the same `Gl.call` lock as the Java API. The core, EXT and OES texture buffer commands also use those
+upcalls. When the GLES library has no export for one of them, the bridge looks it up through the driver's EGL.
+The native fixture creates a window pbuffer, uses vertex binding on 3.1 or later to draw a triangle on a native
+worker, and checks the texture buffer commands advertised by the context before verifying the resulting pixels. With the
 stand-in, `glGetString` still reports the requested ES version (issue 811). Calls for GLES extensions outside
-the core table and EGL's hardware-buffer and image extensions still need separate support.
+the native table and EGL's hardware-buffer and image extensions still need separate support.
 The legacy `javax.microedition.khronos.egl.EGL10` (`EGLContext.getEGL()`) works too (issue 574): apksim.jar carries its
 own `com.google.android.gles_jni.EGLImpl` and `EGLContextImpl` ahead of the framework's (that jar's EGLImpl is not
 instrumented, so its natives cannot be shadowed, and its class initializer, like GLImpl's, called one nothing

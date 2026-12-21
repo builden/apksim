@@ -14,6 +14,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Process
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.view.ViewConfiguration
@@ -135,6 +136,16 @@ class DeviceStateTest {
     val m = memory()
     assertEquals(listOf(1000L, 10L, 20L), listOf(m.totalMem, m.availMem, m.threshold))
     assertTrue(m.lowMemory)
+  }
+
+  @Test
+  fun processMemoryInfoKeepsRequestOrderAndDoesNotReportOtherProcesses() {
+    val pid = Process.myPid()
+    val samples = activities.getProcessMemoryInfo(intArrayOf(-1, pid, pid))
+    assertEquals(3, samples.size)
+    assertEquals(0, samples[0].totalPss)
+    assertTrue(samples[1].totalPss > 0)
+    assertEquals(samples[1].totalPss, samples[2].totalPss)
   }
 
   @Test

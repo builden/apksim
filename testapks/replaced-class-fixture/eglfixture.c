@@ -1,7 +1,9 @@
 #include <EGL/egl.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
+#include <GLES2/gl2ext.h>
 #include <android/native_window_jni.h>
 #include <pthread.h>
+#include <string.h>
 
 static GLuint shader(GLenum type, const char *source) {
   GLuint value = glCreateShader(type);
@@ -12,7 +14,7 @@ static GLuint shader(GLenum type, const char *source) {
   return compiled ? value : 0;
 }
 
-static int triangle(void) {
+static int triangle(int vertex_bindings) {
   GLuint vertex = shader(GL_VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 p; void main() { gl_Position=vec4(p,0,1); }");
   GLuint fragment = shader(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float; out vec4 c; void main() { c=vec4(0,1,0,1); }");
   if (!vertex || !fragment) return 0;
@@ -25,14 +27,60 @@ static int triangle(void) {
   if (!linked) return 0;
   glUseProgram(program);
   static const GLfloat vertices[] = {-.25f, -.25f, .25f, -.25f, 0, .25f};
-  GLuint buffer;
+  GLuint buffer, array;
+  glGenVertexArrays(1, &array);
+  glBindVertexArray(array);
   glGenBuffers(1, &buffer);
   glBindBuffer(GL_ARRAY_BUFFER, buffer);
   glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
-  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+  if (vertex_bindings) {
+    glBindVertexBuffer(0, buffer, 0, 2 * sizeof(GLfloat));
+    glVertexAttribFormat(0, 2, GL_FLOAT, GL_FALSE, 0);
+    glVertexAttribBinding(0, 0);
+    glVertexAttribIFormat(1, 1, GL_INT, 0);
+    glVertexBindingDivisor(0, 0);
+  } else {
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+  }
   glEnableVertexAttribArray(0);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+  glDeleteVertexArrays(1, &array);
   return glGetError() == GL_NO_ERROR;
+}
+
+static int texture_buffer(const char *whole, const char *range) {
+  PFNGLTEXBUFFEREXTPROC tex_buffer = (PFNGLTEXBUFFEREXTPROC)eglGetProcAddress(whole);
+  PFNGLTEXBUFFERRANGEEXTPROC tex_buffer_range = (PFNGLTEXBUFFERRANGEEXTPROC)eglGetProcAddress(range);
+  if (!tex_buffer || !tex_buffer_range) return 0;
+  const GLubyte data[] = {16, 32, 64, 128};
+  GLuint buffer, texture;
+  glGenBuffers(1, &buffer);
+  glBindBuffer(GL_ARRAY_BUFFER, buffer);
+  glBufferData(GL_ARRAY_BUFFER, sizeof data, data, GL_STATIC_DRAW);
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_BUFFER_EXT, texture);
+  tex_buffer(GL_TEXTURE_BUFFER_EXT, GL_R8, buffer);
+  tex_buffer_range(GL_TEXTURE_BUFFER_EXT, GL_R8, buffer, 0, sizeof data);
+  glDeleteTextures(1, &texture);
+  glDeleteBuffers(1, &buffer);
+  return glGetError() == GL_NO_ERROR;
+}
+
+static const char *check_texture_buffers(int count) {
+  GLint major = 0, minor = 0;
+  glGetIntegerv(GL_MAJOR_VERSION, &major);
+  glGetIntegerv(GL_MINOR_VERSION, &minor);
+  if ((major > 3 || (major == 3 && minor >= 2)) && !texture_buffer("glTexBuffer", "glTexBufferRange"))
+    return "native EGL did not expose the ES 3.2 texture buffer commands";
+  for (int i = 0; i < count; i++) {
+    const char *extension = (const char *)glGetStringi(GL_EXTENSIONS, i);
+    if (!extension) continue;
+    if (!strcmp(extension, "GL_EXT_texture_buffer") && !texture_buffer("glTexBufferEXT", "glTexBufferRangeEXT"))
+      return "native EGL did not expose GL_EXT_texture_buffer";
+    if (!strcmp(extension, "GL_OES_texture_buffer") && !texture_buffer("glTexBufferOES", "glTexBufferRangeOES"))
+      return "native EGL did not expose GL_OES_texture_buffer";
+  }
+  return NULL;
 }
 
 static const char *draw(ANativeWindow *window) {
@@ -58,8 +106,12 @@ static const char *draw(ANativeWindow *window) {
   PFNGLCLEARCOLORPROC clear_color = (PFNGLCLEARCOLORPROC)eglGetProcAddress("glClearColor");
   if (!clear_color || eglGetProcAddress("glApksimUnknownExtension")) return "native eglGetProcAddress did not resolve GLES";
   GLint extensions = 0;
+  GLint minor = 0;
   glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+  glGetIntegerv(GL_MINOR_VERSION, &minor);
   if (!glGetString(GL_VERSION) || extensions <= 0 || !glGetStringi(GL_EXTENSIONS, 0)) return "native GLES queries did not see ES3";
+  const char *texture_error = check_texture_buffers(extensions);
+  if (texture_error) return texture_error;
   clear_color(0, 0, 1, 1);
   glClear(GL_COLOR_BUFFER_BIT);
   glEnable(GL_SCISSOR_TEST);
@@ -68,7 +120,7 @@ static const char *draw(ANativeWindow *window) {
   glClear(GL_COLOR_BUFFER_BIT);
   glDisable(GL_SCISSOR_TEST);
   glViewport(0, 0, width, height);
-  if (!triangle() || !eglSwapBuffers(display, target)) return "native EGL did not draw and swap its frame";
+  if (!triangle(minor >= 1) || !eglSwapBuffers(display, target)) return "native EGL did not draw and swap its frame";
   if (!eglReleaseThread() || eglGetCurrentContext() != EGL_NO_CONTEXT || glGetString(GL_VERSION))
     return "native EGL did not clear its thread state";
   if (!eglDestroySurface(display, target) || !eglDestroyContext(display, context) || !eglTerminate(display))

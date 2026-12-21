@@ -172,6 +172,9 @@ void *nativeegl_lookup(const char *name) {
     {"eglReleaseThread", "I"}, {"eglSurfaceAttrib", "IPPII"}, {"eglSwapBuffers", "IPP"}, {"eglSwapInterval", "IPI"},
     {"eglTerminate", "IP"}, {"eglWaitClient", "I"}, {"eglWaitGL", "I"}, {"eglWaitNative", "II"},
     #include "gles-core.inc"
+    {"glTexBuffer", "VIII"}, {"glTexBufferRange", "VIIIJJ"},
+    {"glTexBufferEXT", "VIII"}, {"glTexBufferRangeEXT", "VIIIJJ"},
+    {"glTexBufferOES", "VIII"}, {"glTexBufferRangeOES", "VIIIJJ"},
   };
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (strcmp(table[i].name, name)) continue;
