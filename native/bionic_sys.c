@@ -3,8 +3,10 @@
 // utsname 1280 against 390) or took Linux's flags, signal and resource numbers for others.
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -12,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "elfloader.h"
@@ -37,6 +40,46 @@ static int s_uname(AUtsname *u) {
   strlcpy(u->version, "#1 SMP PREEMPT", sizeof u->version);
   strlcpy(u->machine, "aarch64", sizeof u->machine);
   strlcpy(u->domainname, "(none)", sizeof u->domainname);
+  return 0;
+}
+
+// ---------------------------------------------------------------- sysinfo
+typedef struct {
+  int64_t uptime;
+  uint64_t loads[3], totalram, freeram, sharedram, bufferram, totalswap, freeswap;
+  uint16_t procs, pad;
+  uint64_t totalhigh, freehigh;
+  uint32_t mem_unit;
+} ASysinfo;
+_Static_assert(sizeof(ASysinfo) == 112 && offsetof(ASysinfo, mem_unit) == 104, "bionic's sysinfo layout on arm64");
+
+static int s_sysinfo(ASysinfo *a) {
+  if (!a) return fail(EFAULT);
+  ASysinfo info = {.mem_unit = 1, .procs = 1};
+  size_t size = sizeof info.totalram;
+  if (sysctlbyname("hw.memsize", &info.totalram, &size, NULL, 0)) return result(-1);
+
+  struct timespec uptime;
+  if (clock_gettime(CLOCK_MONOTONIC, &uptime)) return result(-1);
+  info.uptime = uptime.tv_sec + (uptime.tv_nsec != 0);
+  double loads[3];
+  int count = getloadavg(loads, 3);
+  for (int i = 0; i < count; i++) info.loads[i] = (uint64_t)(loads[i] * 65536);
+
+  mach_port_t host = mach_host_self();
+  vm_statistics64_data_t vm;
+  mach_msg_type_number_t vm_count = HOST_VM_INFO64_COUNT;
+  kern_return_t status = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &vm_count);
+  mach_port_deallocate(mach_task_self(), host);
+  if (status == KERN_SUCCESS) info.freeram = (uint64_t)vm.free_count * (uint64_t)getpagesize();
+
+  struct xsw_usage swap;
+  size = sizeof swap;
+  if (!sysctlbyname("vm.swapusage", &swap, &size, NULL, 0)) {
+    info.totalswap = swap.xsu_total;
+    info.freeswap = swap.xsu_avail;
+  }
+  *a = info;
   return 0;
 }
 
@@ -251,7 +294,7 @@ typedef struct { const char *name; void *fn; } Entry;
 #define E(a, b) {a, (void *)b}
 void *sys_lookup(const char *name) {
   static const Entry table[] = {
-      E("uname", s_uname), E("statfs", s_statfs), E("statfs64", s_statfs), E("fstatfs", s_fstatfs), E("fstatfs64", s_fstatfs),
+      E("uname", s_uname), E("sysinfo", s_sysinfo), E("statfs", s_statfs), E("statfs64", s_statfs), E("fstatfs", s_fstatfs), E("fstatfs64", s_fstatfs),
       E("statvfs", s_statvfs), E("statvfs64", s_statvfs), E("fstatvfs", s_fstatvfs), E("fstatvfs64", s_fstatvfs),
       E("gettimeofday", s_gettimeofday), E("getrusage", s_getrusage),
       E("getrlimit", s_getrlimit), E("getrlimit64", s_getrlimit), E("setrlimit", s_setrlimit), E("setrlimit64", s_setrlimit),

@@ -20,6 +20,8 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -51,6 +53,20 @@ static const char *check_uname(void) {
 #endif
   int major = 0, minor = -1;
   if (sscanf(u.v.release, "%d.%d", &major, &minor) != 2 || major < 3) FAIL("uname's release is \"%.60s\"", u.v.release);
+  return "ok";
+}
+
+static const char *check_sysinfo(void) {
+  GUARDED(struct sysinfo, libc);
+  GUARDED(struct sysinfo, raw);
+  if (sysinfo(&libc.v) || syscall(SYS_sysinfo, &raw.v)) FAIL("sysinfo: errno %d", errno);
+  if (!INTACT(libc) || !INTACT(raw)) FAIL("sysinfo wrote past its struct");
+  if (!libc.v.totalram || !libc.v.mem_unit || libc.v.uptime <= 0)
+    FAIL("sysinfo did not report RAM and uptime");
+  if (libc.v.freeram > libc.v.totalram || libc.v.freeswap > libc.v.totalswap)
+    FAIL("sysinfo reported more free memory than total memory");
+  if (libc.v.totalram != raw.v.totalram || libc.v.mem_unit != raw.v.mem_unit)
+    FAIL("sysinfo and SYS_sysinfo disagree about physical memory");
   return "ok";
 }
 
@@ -417,6 +433,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
   (void)self;
   const char *name = (*env)->GetStringUTFChars(env, jname, NULL), *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
   const char *r = !strcmp(name, "uname")          ? check_uname()
+                  : !strcmp(name, "sysinfo")      ? check_sysinfo()
                   : !strcmp(name, "statfs")       ? check_statfs(dir)
                   : !strcmp(name, "times")        ? check_times()
                   : !strcmp(name, "termios")      ? check_termios()

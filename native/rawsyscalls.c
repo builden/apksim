@@ -485,7 +485,7 @@ static const Call calls[] = {
     [150] = {"getresgid", 3}, [151] = {"setfsuid", 1}, [152] = {"setfsgid", 1}, [155] = {"getpgid", 1}, [156] = {"getsid", 1}, [158] = {"getgroups", 2}, [159] = {"setgroups", 2},
     [160] = {"uname", 1}, [163] = {"getrlimit", 2}, [164] = {"setrlimit", 2}, [165] = {"getrusage", 2}, [166] = {"umask", 1},
     [167] = {"prctl", 5}, [169] = {"gettimeofday", 2}, [172] = {"getpid", 0}, [173] = {"getppid", 0}, [174] = {"getuid", 0},
-    [175] = {"geteuid", 0}, [176] = {"getgid", 0}, [177] = {"getegid", 0}, [178] = {"gettid", 0}, [198] = {"socket", 3},
+    [175] = {"geteuid", 0}, [176] = {"getgid", 0}, [177] = {"getegid", 0}, [178] = {"gettid", 0}, [179] = {"sysinfo", 1}, [198] = {"socket", 3},
     [199] = {"socketpair", 4}, [200] = {"bind", 3}, [201] = {"listen", 2}, [202] = {"accept", 3}, [203] = {"connect", 3},
     [204] = {"getsockname", 3}, [205] = {"getpeername", 3}, [206] = {"sendto", 6}, [207] = {"recvfrom", 6}, [208] = {"setsockopt", 5},
     [209] = {"getsockopt", 5}, [210] = {"shutdown", 2}, [211] = {"sendmsg", 3}, [212] = {"recvmsg", 3}, [215] = {"munmap", 2},

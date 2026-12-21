@@ -2781,7 +2781,7 @@ sys_siglist	c	shim	shim
 sys_signame	c	shim	shim
 syscall	c	shim	host-same
 sysconf	c	shim	shim
-sysinfo	c	missing	host-same
+sysinfo	c	shim	host-same
 syslog	c	shim	shim
 system	c	host-same	host-same	mac: SIGBUS 7/10, SIGCHLD 17/20, SIGUSR1 10/30, SIGUSR2 12/31 and 1 more	Mac: the status and WNOHANG, WUNTRACED are the same; a signal's number in the status is macOS's
 tan	m	host-same	host-same
