@@ -20,7 +20,7 @@ double aapcs_fp(void *v);
 const struct JNINativeInterface_ *jni_orig;
 static jvmtiEnv *jvmti;
 static JavaVM *vm;
-static jmethodID load_class, load_from_elf;
+static jmethodID load_class, load_from_elf, java_find_class, dex_find_class, find_slashed;
 static jclass elf_loader;
 
 // Indices into the JNI table (Java SE spec). Each family is {variadic, V, A} for ten return types.
@@ -103,6 +103,15 @@ static void fill_args(jmethodID mid, AVaList *v, jvalue *out, int max) {
 
 #define MAX_ARGS 64
 
+static jobject class_lookup(JNIEnv *env, jobject loader, jmethodID method, const jvalue *args) {
+  if (method == load_class) return jni_orig->CallStaticObjectMethod(env, elf_loader, load_from_elf, loader, args[0].l);
+  if (method == java_find_class || method == dex_find_class) {
+    jobject found = jni_orig->CallStaticObjectMethod(env, elf_loader, find_slashed, loader, args[0].l);
+    if (found || (*env)->ExceptionCheck(env)) return found;
+  }
+  return jni_orig->CallObjectMethodA(env, loader, method, args);
+}
+
 // Entered from the assembly stub for calls made by ELF code. Returns the integer result; a floating
 // result is written back into the saved q0, which the stub restores.
 uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
@@ -140,8 +149,8 @@ uint64_t jni_from_elf(int idx, Saved *r, char *overflow) {
   }
   jvalue args[MAX_ARGS];
   fill_args(mid, &local, args, MAX_ARGS);
-  if (family == CALL_METHOD && offset < 2 && mid == load_class) {
-    return (uint64_t)jni_orig->CallStaticObjectMethod(env, elf_loader, load_from_elf, (jobject)r->x[1], args[0].l);
+  if (family == CALL_METHOD && offset < 2) {
+    return (uint64_t)class_lookup(env, (jobject)r->x[1], mid, args);
   }
   void *a_fn = table[idx - offset % 3 + 2];
   if (family == NEW_OBJECT) {
@@ -410,8 +419,7 @@ static jclass JNICALL s_find_class(JNIEnv *env, const char *name) {
 
 // The A form already has a jvalue array, but needs the same Android class-name handling.
 static jobject JNICALL s_call_object_method_a(JNIEnv *env, jobject o, jmethodID m, const jvalue *args) {
-  if (m == load_class) return jni_orig->CallStaticObjectMethod(env, elf_loader, load_from_elf, o, args[0].l);
-  return jni_orig->CallObjectMethodA(env, o, m, args);
+  return class_lookup(env, o, m, args);
 }
 
 static void install_table(JNIEnv *env, jclass cls) {
@@ -425,8 +433,12 @@ static void install_table(JNIEnv *env, jclass cls) {
   jni_orig = orig;
   elf_loader = (*env)->NewGlobalRef(env, cls);
   load_from_elf = (*env)->GetStaticMethodID(env, cls, "loadFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
+  find_slashed = (*env)->GetStaticMethodID(env, cls, "findSlashedFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
   jclass loader = (*env)->FindClass(env, "java/lang/ClassLoader");
+  jclass dex_loader = (*env)->FindClass(env, "dalvik/system/BaseDexClassLoader");
   load_class = (*env)->GetMethodID(env, loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  java_find_class = (*env)->GetMethodID(env, loader, "findClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  dex_find_class = (*env)->GetMethodID(env, dex_loader, "findClass", "(Ljava/lang/String;)Ljava/lang/Class;");
   jniNativeInterface *copy = malloc(sizeof *copy);
   memcpy(copy, orig, sizeof *copy);
   void **slots = (void **)copy;
@@ -462,7 +474,8 @@ JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetFallthrough(JNIEnv *en
   native_fallthrough = on;
 }
 
-JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space, jobject loader) {
+JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space, jobject loader,
+                                                            jboolean java_load) {
   if (!jt_alt_ready) jt_alt_install();  // initializers and JNI_OnLoad run ELF code on this thread
   install_table(env, c);
   jnigraphics_init(env);
@@ -484,7 +497,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass
   }
   // Once per library, at its first load from Java, even when it came in earlier as another's dependency: ART keeps its
   // own list of libraries System.load'ed and runs JNI_OnLoad for one not on it (fbjni registers its natives there).
-  if (!m->jni_onload_done) {
+  if (java_load && !m->jni_onload_done) {
     m->jni_onload_done = 1;
     jint (*onload)(JavaVM *, void *) = elf_find(m, "JNI_OnLoad");
     if (onload) {

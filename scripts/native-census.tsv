@@ -246,10 +246,10 @@ AMotionEvent_getXPrecision	android	missing	missing
 AMotionEvent_getY	android	missing	missing
 AMotionEvent_getYOffset	android	missing	missing
 AMotionEvent_getYPrecision	android	missing	missing
-ANativeActivity_finish	android	missing	missing
+ANativeActivity_finish	android	shim	shim
 ANativeActivity_hideSoftInput	android	missing	missing
-ANativeActivity_setWindowFlags	android	missing	missing
-ANativeActivity_setWindowFormat	android	missing	missing
+ANativeActivity_setWindowFlags	android	shim	shim
+ANativeActivity_setWindowFormat	android	shim	shim
 ANativeActivity_showSoftInput	android	missing	missing
 ANativeWindow_acquire	android,nativewindow	shim	shim
 ANativeWindow_fromSurface	android	shim	shim

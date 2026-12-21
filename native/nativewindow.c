@@ -154,7 +154,7 @@ void *nativewindow_lookup(const char *name) {
   if (!strcmp(name, "ANativeWindow_setBuffersGeometry")) return geometry;
   if (!strcmp(name, "ANativeWindow_lock")) return lock_buffer;
   if (!strcmp(name, "ANativeWindow_unlockAndPost")) return post;
-  return NULL;
+  return nativeactivity_lookup(name);
 }
 
 static void *get_proc(const char *name) { return name ? nativeegl_lookup(name) : NULL; }

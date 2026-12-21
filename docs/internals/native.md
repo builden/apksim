@@ -367,6 +367,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `VideoSurfaces` while that attachment is live. `NativeWindowActivity` verifies a post from a native worker, window
   replacement and drawing both RGBX8888 and RGB565. The native EGL bridge uses the same attachment for window frames.
   Hardware buffers and parcel APIs remain separate work.
+- `ShadowSimNativeActivity` and `nativeactivity.c` (Mac and Linux) load the manifest's native entry point without
+  calling `JNI_OnLoad` and deliver lifecycle, saved state and window callbacks. A backing SurfaceView presents the
+  native window through the existing renderer. `scripts/check-native-activity.sh` verifies a frame and activity
+  recreation on the Mac. Native input queues and soft keyboard requests remain separate.
+- Native `ClassLoader.findClass` accepts JNI names for the app loader through the same translation as `loadClass`.
+  The NativeActivity fixture exercises the varargs and array calls. The original dispatch handles custom loaders.
 - `atrace.c` (Mac and Linux): libandroid's `<android/trace.h>` (`ATrace_isEnabled`, `ATrace_beginSection`, `ATrace_endSection`, `ATrace_beginAsyncSection`, `ATrace_endAsyncSection`, `ATrace_setCounter`), through `NativeTrace` into `PerfettoTracer`; `ATrace_isEnabled` is a single atomic load when tracing is off.
 
 ## Libraries that make their own system calls

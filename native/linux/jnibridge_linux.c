@@ -21,18 +21,25 @@ JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetFallthrough(JNIEnv *en
 // VideoEncoder. ART's loadClass takes slashes and array descriptors, the JDK's throws, so as on the Mac
 // ClassLoader.loadClass(String) goes through ElfLoader.loadFromNative, which changes only the app loader's lookup.
 static jclass elf_loader;
-static jmethodID load_class, load_from_native;
+static jmethodID load_class, load_from_native, java_find_class, dex_find_class, find_slashed;
 static jobject(JNICALL *call_object_method_v)(JNIEnv *, jobject, jmethodID, va_list);
 
 static jobject (JNICALL *call_object_method_a)(JNIEnv *, jobject, jmethodID, const jvalue *);
 
 static jobject JNICALL s_call_object_method_a(JNIEnv *env, jobject o, jmethodID m, const jvalue *args) {
   if (m == load_class) return (*env)->CallStaticObjectMethod(env, elf_loader, load_from_native, o, args[0].l);
+  if (m == java_find_class || m == dex_find_class) {
+    jobject found = (*env)->CallStaticObjectMethod(env, elf_loader, find_slashed, o, args[0].l);
+    if (found || (*env)->ExceptionCheck(env)) return found;
+  }
   return call_object_method_a(env, o, m, args);
 }
 
 static jobject JNICALL s_call_object_method_v(JNIEnv *env, jobject o, jmethodID m, va_list args) {
-  if (m == load_class) return (*env)->CallStaticObjectMethod(env, elf_loader, load_from_native, o, va_arg(args, jobject));
+  if (m == load_class || m == java_find_class || m == dex_find_class) {
+    jvalue values[] = {{.l = va_arg(args, jobject)}};
+    return s_call_object_method_a(env, o, m, values);
+  }
   return call_object_method_v(env, o, m, args);
 }
 
@@ -66,11 +73,16 @@ static void install_class_lookup(JNIEnv *env, jclass cls) {
   jniNativeInterface *table;
   if ((*vm)->GetEnv(vm, (void **)&jvmti, JVMTI_VERSION_1_2) != JNI_OK) return;
   jclass loader = (*env)->FindClass(env, "java/lang/ClassLoader");
+  jclass dex_loader = (*env)->FindClass(env, "dalvik/system/BaseDexClassLoader");
   elf_loader = (*env)->NewGlobalRef(env, cls);
   load_from_native = (*env)->GetStaticMethodID(env, cls, "loadFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
+  find_slashed = (*env)->GetStaticMethodID(env, cls, "findSlashedFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
   load_class = (*env)->GetMethodID(env, loader, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  java_find_class = (*env)->GetMethodID(env, loader, "findClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+  dex_find_class = (*env)->GetMethodID(env, dex_loader, "findClass", "(Ljava/lang/String;)Ljava/lang/Class;");
   find_from_elf = (*env)->GetStaticMethodID(env, cls, "findFromNative", "(Ljava/lang/ClassLoader;Ljava/lang/String;)Ljava/lang/Class;");
-  if (load_from_native && find_from_elf && load_class && (*jvmti)->GetJNIFunctionTable(jvmti, &table) == JVMTI_ERROR_NONE) {
+  if (load_from_native && find_from_elf && find_slashed && load_class && java_find_class && dex_find_class
+      && (*jvmti)->GetJNIFunctionTable(jvmti, &table) == JVMTI_ERROR_NONE) {
     call_object_method_a = table->CallObjectMethodA;
     table->CallObjectMethodA = s_call_object_method_a;
     call_object_method_v = table->CallObjectMethodV;
@@ -84,7 +96,8 @@ static void install_class_lookup(JNIEnv *env, jclass cls) {
   (*jvmti)->DisposeEnvironment(jvmti);
 }
 
-JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space, jobject loader) {
+JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass c, jstring jpath, jstring jdir, jlong space, jobject loader,
+                                                            jboolean java_load) {
   if (!vm) {
     (*env)->GetJavaVM(env, &vm);
     install_class_lookup(env, c);
@@ -108,7 +121,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass
   }
   // Once per library, at its first load from Java, even when it came in earlier as another's dependency: ART keeps its
   // own list of libraries System.load'ed and runs JNI_OnLoad for one not on it (fbjni registers its natives there).
-  if (!m->jni_onload_done) {
+  if (java_load && !m->jni_onload_done) {
     m->jni_onload_done = 1;
     jint (*onload)(JavaVM *, void *) = elf_find(m, "JNI_OnLoad");
     if (onload) {

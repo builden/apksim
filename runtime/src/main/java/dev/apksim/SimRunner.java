@@ -613,6 +613,7 @@ public class SimRunner extends RobolectricTestRunner {
       // An object has one shadow, so a class below a replaced one needs a shadow that extends the replacement, where
       // Robolectric has its own for it (scripts/stub-census.java fails the build otherwise; issue 898).
       {"android.app.ActivityGroup", "dev.apksim.TestActivities$ShadowSimActivityGroup", "0"},
+      {"android.app.NativeActivity", "dev.apksim.ShadowSimNativeActivity", "0"},
       {"android.app.TabActivity", "dev.apksim.TestActivities$ShadowSimTabActivity", "0"},
       {"android.app.ContextImpl", "dev.apksim.TestActivities$ShadowSimContextImpl", "0"},
       {"android.os.StrictMode", "dev.apksim.TestActivities$ShadowSimStrictMode", "0"},

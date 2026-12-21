@@ -155,4 +155,5 @@ void atrace_init(void *env);
 void *atrace_lookup(const char *name);
 void nativewindow_init(void *env);
 void *nativewindow_lookup(const char *name);
+void *nativeactivity_lookup(const char *name);
 void *nativeegl_lookup(const char *name);

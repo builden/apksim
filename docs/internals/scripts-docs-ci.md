@@ -73,7 +73,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `native-census.py` (CI quick check: every NDK symbol has a status in `scripts/native-census.tsv`, the shims' tables and the
   generated `native/native_census.h` agree with it, and no variadic or `va_list` function is taken from macOS; `--update`,
   `--compare`; native.md "The native census"), `gen-ndk-returns.py` (makes that file and `native/ndk_returns.h` from an NDK), `native-stubs-check.py` (in
-  `native-loader-check.sh`, so in `mac-native`; or by hand after `build-native.sh`: what the stubs of missing imports return, and which of the host's names are bound; native.md "missing_stub"),
+  `native-loader-check.sh`, so in `mac-native`; or by hand after `build-native.sh`: what the stubs of missing imports return, and which of the host's names are bound; native.md "missing_stub"), `check-native-activity.sh` (in `mac-native`; checks native entry, a rendered frame and saved state across activity recreation),
   `baseline-profile.py` (Baseline Profiles in ART's text form: `check` against an APK's DEX files with a DEX reader of its own, `merge`, `compare`; ships
   with the release and the image) / `baseline-profile-check.py APP [--image I]` (`--record-profile` on the test app: rules against the DEX files, where the start
   ends, the same screens with and without recording, a restart and a System.exit, files that cannot be written, bad options, and the SDK's `profgen` when it is installed; `ci-smoke.sh`'s replay leg),
