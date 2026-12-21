@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "elfloader.h"
+#include "nativeinput.h"
 
 typedef struct Activity Activity;
 typedef struct Window Window;
@@ -45,6 +46,7 @@ typedef struct {
   Callbacks callbacks;
   jobject assets;
   Window *window;
+  NativeInput *input;
   int width, height;
 } State;
 
@@ -141,12 +143,48 @@ static void destroy_window(State *state) {
   release_window(window);
 }
 
+static void destroy_input(State *state) {
+  NativeInput *input = state->input;
+  if (!input) return;
+  state->input = NULL;
+  if (state->callbacks.input_destroyed) state->callbacks.input_destroyed(&state->activity, input);
+  nativeinput_destroy(input);
+}
+
 JNIEXPORT void JNICALL Java_dev_apksim_ShadowSimNativeActivity_destroy(JNIEnv *env, jclass c, jlong handle) {
   State *state = (State *)handle;
   if (!state) return;
   destroy_window(state);
+  destroy_input(state);
   if (state->callbacks.destroy) state->callbacks.destroy(&state->activity);
   free_state(env, state);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_apksim_ShadowSimNativeActivity_connectInput(JNIEnv *env, jclass c, jlong handle) {
+  State *state = (State *)handle;
+  if (!state || !state->callbacks.input_created) return JNI_FALSE;
+  if (state->input) return JNI_TRUE;
+  state->input = nativeinput_create();
+  if (!state->input) {
+    throw_error(env, "java/lang/IllegalStateException", "Could not create NativeActivity input queue");
+    return JNI_FALSE;
+  }
+  state->callbacks.input_created(&state->activity, state->input);
+  return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL Java_dev_apksim_ShadowSimNativeActivity_disconnectInput(JNIEnv *env, jclass c, jlong handle) {
+  State *state = (State *)handle;
+  if (state) destroy_input(state);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_apksim_ShadowSimNativeActivity_motion(JNIEnv *env, jclass c, jlong handle,
+    jint device, jint source, jint action, jint flags, jint buttons, jint meta, jint edges, jlong down, jlong time,
+    jintArray pointers, jfloatArray coordinates) {
+  State *state = (State *)handle;
+  return state && state->input
+    ? nativeinput_motion(env, state->input, device, source, action, flags, buttons, meta, edges, down, time,
+                         pointers, coordinates) : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_dev_apksim_ShadowSimNativeActivity_lifecycle(JNIEnv *env, jclass c, jlong handle, jint event, jboolean focus) {
@@ -236,5 +274,5 @@ void *nativeactivity_lookup(const char *name) {
   if (!strcmp(name, "ANativeActivity_finish")) return finish;
   if (!strcmp(name, "ANativeActivity_setWindowFormat")) return set_format;
   if (!strcmp(name, "ANativeActivity_setWindowFlags")) return set_flags;
-  return NULL;
+  return nativeinput_lookup(name);
 }

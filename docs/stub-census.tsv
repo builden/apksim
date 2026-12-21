@@ -18,8 +18,8 @@ android.app.NativeActivity	getDlError	()Ljava/lang/String;	shadowed-by dev.apksi
 android.app.NativeActivity	loadNativeCode	(Ljava/lang/String;Ljava/lang/String;Landroid/os/MessageQueue;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ILandroid/content/res/AssetManager;[BLjava/lang/ClassLoader;Ljava/lang/String;)J	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
 android.app.NativeActivity	onConfigurationChangedNative	(J)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
 android.app.NativeActivity	onContentRectChangedNative	(JIIII)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
-android.app.NativeActivity	onInputQueueCreatedNative	(JJ)V	unshadowed	internal
-android.app.NativeActivity	onInputQueueDestroyedNative	(JJ)V	unshadowed	internal
+android.app.NativeActivity	onInputQueueCreatedNative	(JJ)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
+android.app.NativeActivity	onInputQueueDestroyedNative	(JJ)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
 android.app.NativeActivity	onLowMemoryNative	(J)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
 android.app.NativeActivity	onPauseNative	(J)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal
 android.app.NativeActivity	onResumeNative	(J)V	shadowed-by dev.apksim.ShadowSimNativeActivity	internal

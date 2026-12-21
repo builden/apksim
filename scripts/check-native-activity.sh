@@ -1,5 +1,5 @@
 #!/bin/bash
-# NativeActivity loads the NDK entry, presents a window and restores saved state on recreation.
+# NativeActivity draws in its NDK window and handles touch before and after recreation.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/scripts/jdk.sh"
@@ -21,10 +21,10 @@ APKSIM_HOME="$OUT/state" APKSIM_STANDBY=0 APKSIM_LOGCAT=1 "$ROOT/apksim" \
   "$ROOT/testapks/native-activity-fixture/fixture.apk" > "$LOG" 2>&1 &
 pid=$!
 
-await_window() {
-  local count="$1" i
+await_event() {
+  local message="$1" count="$2" i
   for ((i = 0; i < 150; i++)); do
-    if [[ "$(grep -c '^I/nativeactivityfixture: window posted$' "$LOG" || true)" -ge "$count" ]]; then return; fi
+    if [[ "$(grep -c "^I/nativeactivityfixture: $message$" "$LOG" || true)" -ge "$count" ]]; then return; fi
     if ! kill -0 "$pid" 2>/dev/null; then break; fi
     sleep 0.1
   done
@@ -32,11 +32,15 @@ await_window() {
   return 1
 }
 
-await_window 1
+await_event 'window posted' 1
 port="$(awk '/^\[apksim\] control port / { print $NF; exit }' "$LOG")"
-python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/before.png" recreate
-await_window 2
-python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/after.png" quit
+python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/before.png" 'tap 192 192'
+await_event 'touch accepted' 1
+python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/touched.png" recreate
+await_event 'window posted' 2
+python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/after.png" 'tap 192 192'
+await_event 'touch accepted' 2
+python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/after-touch.png" quit
 wait "$pid"
 pid=
 grep -q '^I/nativeactivityfixture: native destroyed$' "$LOG"
@@ -47,13 +51,15 @@ import javax.imageio.ImageIO;
 
 class CheckPixels {
   public static void main(String[] files) throws Exception {
-    for (String file : files) {
+    for (int index = 0; index < files.length; index++) {
+      String file = files[index];
       var image = ImageIO.read(new File(file));
       int color = image.getRGB(image.getWidth() / 2, image.getHeight() / 2);
-      if (color != 0xff10a040) throw new AssertionError(file + ": unexpected pixel " + Integer.toHexString(color));
+      int expected = index % 2 == 0 ? 0xff10a040 : 0xffee7420;
+      if (color != expected) throw new AssertionError(file + ": unexpected pixel " + Integer.toHexString(color));
     }
   }
 }
 EOF
-"$JDK/bin/java" "$OUT/CheckPixels.java" "$OUT/before.png" "$OUT/after.png"
-echo "NativeActivity presented pixels before and after recreation"
+"$JDK/bin/java" "$OUT/CheckPixels.java" "$OUT/before.png" "$OUT/touched.png" "$OUT/after.png" "$OUT/after-touch.png"
+echo "NativeActivity presented pixels and handled touch before and after recreation"

@@ -3,6 +3,7 @@ package dev.apksim;
 import android.app.NativeActivity;
 import android.content.res.AssetManager;
 import android.os.MessageQueue;
+import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceView;
 import android.view.ViewGroup;
@@ -16,10 +17,12 @@ import org.robolectric.annotation.RealObject;
 public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
   private static final int START = 0, RESUME = 1, PAUSE = 2, STOP = 3, CONFIGURATION = 4, LOW_MEMORY = 5, FOCUS = 6;
   private static final int CREATED = 0, CHANGED = 1, REDRAW = 2, DESTROYED = 3;
+  private static final int MOTION_AXES = 64;
 
   @RealObject private NativeActivity real;
   private String loadError;
   private SurfaceView windowView;
+  private boolean inputConnected;
 
   @Implementation
   protected long loadNativeCode(String path, String function, MessageQueue queue, String internal, String obb,
@@ -39,7 +42,12 @@ public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
   }
 
   @Implementation protected String getDlError() { return loadError; }
-  @Implementation protected void unloadNativeCode(long h) { destroy(h); }
+  @Implementation
+  protected void unloadNativeCode(long h) {
+    inputConnected = false;
+    if (windowView != null) windowView.setOnTouchListener(null);
+    destroy(h);
+  }
   @Implementation protected void onStartNative(long h) { lifecycle(h, START, false); }
   @Implementation
   protected void onResumeNative(long h) {
@@ -48,6 +56,8 @@ public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
     if (windowView == null) {
       windowView = new SurfaceView(real);
       windowView.getHolder().addCallback(real);
+      // Touches that reach the surface have passed through Android's normal view dispatch.
+      windowView.setOnTouchListener((view, event) -> inputConnected && dispatchMotion(h, event));
     }
     if (windowView.getParent() != content) {
       if (windowView.getParent() instanceof ViewGroup old) old.removeView(windowView);
@@ -55,12 +65,38 @@ public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
     }
     lifecycle(h, RESUME, false);
   }
+
+  private static boolean dispatchMotion(long handle, MotionEvent event) {
+    int count = event.getPointerCount();
+    int[] pointers = new int[count * 2];
+    float[] coordinates = new float[count * (MOTION_AXES + 2)];
+    MotionEvent.PointerCoords axes = new MotionEvent.PointerCoords();
+    for (int i = 0; i < count; i++) {
+      pointers[2 * i] = event.getPointerId(i);
+      pointers[2 * i + 1] = event.getToolType(i);
+      int offset = i * (MOTION_AXES + 2);
+      event.getPointerCoords(i, axes);
+      for (int axis = 0; axis < MOTION_AXES; axis++) coordinates[offset + axis] = axes.getAxisValue(axis);
+      coordinates[offset + MOTION_AXES] = event.getRawX(i);
+      coordinates[offset + MOTION_AXES + 1] = event.getRawY(i);
+    }
+    return motion(handle, event.getDeviceId(), event.getSource(), event.getAction(), event.getFlags(),
+                  event.getButtonState(), event.getMetaState(), event.getEdgeFlags(),
+                  event.getDownTimeNanos(), event.getEventTimeNanos(), pointers, coordinates);
+  }
   @Implementation protected void onPauseNative(long h) { lifecycle(h, PAUSE, false); }
   @Implementation protected void onStopNative(long h) { lifecycle(h, STOP, false); }
   @Implementation protected void onConfigurationChangedNative(long h) { lifecycle(h, CONFIGURATION, false); }
   @Implementation protected void onLowMemoryNative(long h) { lifecycle(h, LOW_MEMORY, false); }
   @Implementation protected void onWindowFocusChangedNative(long h, boolean focus) { lifecycle(h, FOCUS, focus); }
   @Implementation protected byte[] onSaveInstanceStateNative(long h) { return save(h); }
+  @Implementation protected void onInputQueueCreatedNative(long h, long frameworkQueue) {
+    inputConnected = connectInput(h);
+  }
+  @Implementation protected void onInputQueueDestroyedNative(long h, long frameworkQueue) {
+    inputConnected = false;
+    disconnectInput(h);
+  }
   @Implementation protected void onSurfaceCreatedNative(long h, Surface s) { surface(h, s, CREATED, 0, 0); }
   @Implementation protected void onSurfaceChangedNative(long h, Surface s, int format, int width, int height) {
     surface(h, s, CHANGED, width, height);
@@ -86,6 +122,10 @@ public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
   private static native long create(long module, String function, NativeActivity activity, String internal,
                                     String obb, String external, int sdk, AssetManager assets, byte[] state);
   private static native void destroy(long handle);
+  private static native boolean connectInput(long handle);
+  private static native void disconnectInput(long handle);
+  private static native boolean motion(long handle, int device, int source, int action, int flags, int buttons,
+                                       int meta, int edges, long down, long time, int[] pointers, float[] coordinates);
   private static native void lifecycle(long handle, int event, boolean focus);
   private static native byte[] save(long handle);
   private static native void surface(long handle, Surface surface, int event, int width, int height);

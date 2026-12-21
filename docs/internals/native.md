@@ -369,8 +369,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Hardware buffers and parcel APIs remain separate work.
 - `ShadowSimNativeActivity` and `nativeactivity.c` (Mac and Linux) load the manifest's native entry point without
   calling `JNI_OnLoad` and deliver lifecycle, saved state and window callbacks. A backing SurfaceView presents the
-  native window through the existing renderer. `scripts/check-native-activity.sh` verifies a frame and activity
-  recreation on the Mac. Native input queues and soft keyboard requests remain separate.
+  native window through the existing renderer. `nativeinput.c` delivers touches that reach this SurfaceView to the
+  Activity's NDK input queue, with local and raw coordinates and nanosecond timestamps. A pipe makes the queue
+  readable by an ALooper until its pending events have been taken. The Activity gets its queue when Android attaches
+  it to the window and gives the queue back on detach or unload. `scripts/check-native-activity.sh` checks pixels before and after a
+  touch, repeats after recreation, and checks teardown. The queue carries unbatched motion from the surface.
+  Key events, IME pre-dispatch and soft keyboard requests remain separate.
 - Native `ClassLoader.findClass` accepts JNI names for the app loader through the same translation as `loadClass`.
   The NativeActivity fixture exercises the varargs and array calls. The original dispatch handles custom loaders.
 - `atrace.c` (Mac and Linux): libandroid's `<android/trace.h>` (`ATrace_isEnabled`, `ATrace_beginSection`, `ATrace_endSection`, `ATrace_beginAsyncSection`, `ATrace_endAsyncSection`, `ATrace_setCounter`), through `NativeTrace` into `PerfettoTracer`; `ATrace_isEnabled` is a single atomic load when tracing is off.
