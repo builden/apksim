@@ -1,14 +1,23 @@
 package dev.apksim.gl;
 
+import android.graphics.Bitmap;
+import android.graphics.Rect;
+import android.graphics.SurfaceTexture;
 import android.opengl.EGL14;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
 import android.opengl.EGLObjectHandle;
 import android.opengl.EGLSurface;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import dev.apksim.video.VideoSurfaces;
 import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
+import java.util.concurrent.ConcurrentHashMap;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowEGL14;
@@ -17,8 +26,8 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter;
 
 /**
  * android.opengl.EGL14 on a real EGL (see {@link Gl}); Robolectric's stand-ins where there is none. Handles are the
- * native pointers, as on a device, and the EGL_NO_* objects have handle 0. A window surface (there is no GLES
- * window to draw into here) is a pbuffer of the same size, so code that renders into one runs, unseen.
+ * native pointers, as on a device, and the EGL_NO_* objects have handle 0. A window surface is a pbuffer of the same
+ * size, whose swaps can publish pixels to an attached view.
  */
 @Implements(EGL14.class)
 public class ShadowSimEGL14 extends ShadowEGL14 {
@@ -104,8 +113,12 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
 
   @Implementation
   protected static boolean eglTerminate(EGLDisplay dpy) {
-    if (!on()) return true;
-    return ok(Gl.call("eglTerminate", "IP", ptr(dpy)));
+    MemorySegment display = ptr(dpy);
+    synchronized (WINDOWS) {
+      boolean terminated = !on() || ok(Gl.call("eglTerminate", "IP", display));
+      if (terminated) WINDOWS.keySet().removeIf(key -> key.display == display.address());
+      return terminated;
+    }
   }
 
   @Implementation
@@ -310,26 +323,50 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
     }
   }
 
-  /** Window surfaces a view of a running instance shows, by handle: the System.nanoTime() each one's last swap counts as. */
-  private static final java.util.concurrent.ConcurrentHashMap<Long, Long> SWAPPED = new java.util.concurrent.ConcurrentHashMap<>();
+  private record WindowKey(long display, long surface) {}
+
+  private static final class Window {
+    final EglWindowFrame frame;
+    volatile long swapped = System.nanoTime();
+
+    Window(EglWindowFrame frame) { this.frame = frame; }
+  }
+
+  // Serialize EGL window lifetime calls with their map updates in case EGL reuses a handle.
+  private static final ConcurrentHashMap<WindowKey, Window> WINDOWS = new ConcurrentHashMap<>();
   private static final java.util.concurrent.atomic.AtomicLong STAND_IN_WINDOWS = new java.util.concurrent.atomic.AtomicLong(1000);
 
   /** A window surface. A view's swaps wait for the display ({@link #awaitDisplay}); test runs draw as fast as they can. */
   @Implementation
   protected static EGLSurface eglCreateWindowSurface(EGLDisplay dpy, EGLConfig config, Object win, int[] attribList, int offset) {
-    EGLSurface s = on() ? windowPbuffer(dpy, config, win) : handle(EGLSurface.class, STAND_IN_WINDOWS.incrementAndGet());
-    if (s.getNativeHandle() != 0 && System.getProperty("apksim.instrument") == null && shown(win)) {
-      SWAPPED.put(s.getNativeHandle(), System.nanoTime());
+    if (win instanceof SurfaceView view) win = view.getHolder();
+    SurfaceHolder holder = win instanceof SurfaceHolder h ? h : null;
+    Surface nativeSurface = holder != null ? holder.getSurface() : win instanceof Surface s ? s : null;
+    SurfaceTexture texture = win instanceof SurfaceTexture t ? t : VideoSurfaces.textureOf(nativeSurface);
+    View view = VideoSurfaces.viewOf(texture);
+    int[] size = VideoSurfaces.bufferSize(texture);
+    int width = size != null ? size[0] : view != null && view.getWidth() > 0 ? view.getWidth() : 512;
+    int height = size != null ? size[1] : view != null && view.getHeight() > 0 ? view.getHeight() : 512;
+    if (size == null && holder != null) {
+      Rect frame = holder.getSurfaceFrame();
+      if (!frame.isEmpty()) {
+        width = frame.width();
+        height = frame.height();
+      }
     }
-    return s;
-  }
-
-  /** Whether the display takes a window's frames: not a video encoder's, an ImageReader's or a lone SurfaceTexture's. */
-  private static boolean shown(Object win) {
-    if (win instanceof android.view.SurfaceView || win instanceof android.view.SurfaceHolder) return true;
-    android.graphics.SurfaceTexture texture = win instanceof android.graphics.SurfaceTexture t ? t
-        : win instanceof android.view.Surface s ? dev.apksim.video.VideoSurfaces.textureOf(s) : null;
-    return dev.apksim.video.VideoSurfaces.viewOf(texture) != null;
+    boolean real = on();
+    synchronized (WINDOWS) {
+      // shortcut: the pbuffer keeps its size until surface recreation, resize it when native windows can resize.
+      EGLSurface surface = real ? eglCreatePbufferSurface(dpy, config,
+          new int[] {EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE}, 0)
+          : handle(EGLSurface.class, STAND_IN_WINDOWS.incrementAndGet());
+      if (surface.getNativeHandle() != 0 && System.getProperty("apksim.instrument") == null
+          && (view != null || holder != null)) {
+        EglWindowFrame frame = real && view != null ? new EglWindowFrame(texture, width, height) : null;
+        WINDOWS.put(new WindowKey(addr(ptr(dpy)), surface.getNativeHandle()), new Window(frame));
+      }
+      return surface;
+    }
   }
 
   /**
@@ -337,37 +374,23 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
    * so a render thread that draws all the time (GLSurfaceView's default) kept a core busy with thousands of unseen
    * frames a second. The rate is the instance's (120, --max-fps).
    */
-  private static void awaitDisplay(EGLSurface surface) {
-    Long last = surface == null ? null : SWAPPED.get(surface.getNativeHandle());
-    if (last == null) return;
-    long due = last + 1_000_000_000L / dev.apksim.Features.maxFps();
+  private static void awaitDisplay(Window window) {
+    long due = window.swapped + 1_000_000_000L / dev.apksim.Features.maxFps();
     long now;
     while ((now = System.nanoTime()) < due && !Thread.currentThread().isInterrupted()) {
       java.util.concurrent.locks.LockSupport.parkNanos(due - now);
     }
     // The grid goes on where it was unless the frame was late, so that a wakeup's jitter does not add up.
-    SWAPPED.replace(surface.getNativeHandle(), now - due > 4_000_000L ? now : Math.min(due, now));
-  }
-
-  /** No window to present to: a pbuffer of the window's size (512 square when that is unknown). */
-  private static EGLSurface windowPbuffer(EGLDisplay dpy, EGLConfig config, Object win) {
-    int w = 512;
-    int h = 512;
-    if (win instanceof android.view.SurfaceView sv && sv.getWidth() > 0) {
-      w = sv.getWidth();
-      h = sv.getHeight();
-    } else if (win instanceof android.view.SurfaceHolder holder && holder.getSurfaceFrame().width() > 0) {
-      w = holder.getSurfaceFrame().width();
-      h = holder.getSurfaceFrame().height();
-    }
-    return eglCreatePbufferSurface(dpy, config, new int[] {0x3057 /* EGL_WIDTH */, w, 0x3056 /* EGL_HEIGHT */, h, EGL14.EGL_NONE}, 0);
+    window.swapped = now - due > 4_000_000L ? now : Math.min(due, now);
   }
 
   @Implementation
   protected static boolean eglDestroySurface(EGLDisplay dpy, EGLSurface surface) {
-    if (surface != null) SWAPPED.remove(surface.getNativeHandle());
-    if (!on()) return true;
-    return ok(Gl.call("eglDestroySurface", "IPP", ptr(dpy), ptr(surface)));
+    synchronized (WINDOWS) {
+      boolean destroyed = !on() || ok(Gl.call("eglDestroySurface", "IPP", ptr(dpy), ptr(surface)));
+      if (destroyed && surface != null) WINDOWS.remove(new WindowKey(addr(ptr(dpy)), surface.getNativeHandle()));
+      return destroyed;
+    }
   }
 
   @Implementation
@@ -409,9 +432,17 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
 
   @Implementation
   protected static boolean eglSwapBuffers(EGLDisplay dpy, EGLSurface surface) {
-    awaitDisplay(surface);
+    MemorySegment display = ptr(dpy), target = ptr(surface);
+    Window window = WINDOWS.get(new WindowKey(display.address(), target.address()));
+    if (window != null) awaitDisplay(window);
     if (!on()) return ShadowEGL14.eglSwapBuffers(dpy, surface);
-    return ok(Gl.call("eglSwapBuffers", "IPP", ptr(dpy), ptr(surface)));
+    Bitmap frame = window == null || window.frame == null ? null : window.frame.read(display, target);
+    boolean swapped = ok(Gl.call("eglSwapBuffers", "IPP", display, target));
+    if (frame != null) {
+      if (swapped) VideoSurfaces.publish(window.frame.texture(), frame);
+      else frame.recycle();
+    }
+    return swapped;
   }
 
   @Implementation

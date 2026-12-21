@@ -686,6 +686,8 @@ void *bionic_lookup(const char *name) {
   if (looper) return looper;
   void *atrace = atrace_lookup(name);
   if (atrace) return atrace;
+  void *nativewindow = nativewindow_lookup(name);
+  if (nativewindow) return nativewindow;
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (!strcmp(table[i].name, name)) return table[i].fn;
   }

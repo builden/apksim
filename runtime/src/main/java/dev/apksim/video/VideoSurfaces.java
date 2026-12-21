@@ -4,6 +4,9 @@ import android.graphics.Bitmap;
 import android.graphics.SurfaceTexture;
 import android.view.TextureView;
 import android.view.View;
+import java.lang.foreign.MemorySegment;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.robolectric.util.ReflectionHelpers;
@@ -16,7 +19,7 @@ import org.robolectric.util.ReflectionHelpers;
 public final class VideoSurfaces {
   private VideoSurfaces() {}
 
-  private static final class Entry {
+  static final class Entry {
     final View view;
     volatile Bitmap picture;
     /** Pictures published to this surface so far (the totals below are process-wide, this one is the view's own). */
@@ -132,6 +135,10 @@ public final class VideoSurfaces {
     ENTRIES.remove(surface);
   }
 
+  static Entry entry(SurfaceTexture surface) {
+    return surface == null ? null : ENTRIES.get(surface);
+  }
+
   static Bitmap picture(SurfaceTexture surface) {
     Entry e = surface == null ? null : ENTRIES.get(surface);
     return e == null ? null : e.picture;
@@ -179,8 +186,12 @@ public final class VideoSurfaces {
 
   /** Shows [picture] (null clears) and, as SurfaceTexture would, tells the view's listener on the main thread. */
   public static void publish(SurfaceTexture surface, Bitmap picture) {
-    Entry e = ENTRIES.get(surface);
-    if (e == null) return;
+    publish(surface, entry(surface), picture);
+  }
+
+  /** Already attached producers keep their entry so they cannot publish to a later attachment of the same texture. */
+  static boolean publish(SurfaceTexture surface, Entry e, Bitmap picture) {
+    if (e == null || ENTRIES.get(surface) != e) return false;
     if (picture != null) {
       published.incrementAndGet();
       e.pictures.incrementAndGet();
@@ -195,5 +206,20 @@ public final class VideoSurfaces {
       }
       e.view.invalidate();
     });
+    return true;
+  }
+
+  /** Makes an Android bitmap from tightly packed RGBA bytes, with an opaque alpha channel for RGBX sources. */
+  public static Bitmap rgbaBitmap(MemorySegment pixels, int width, int height, boolean bottomUp, boolean opaque) {
+    IntBuffer rgba = pixels.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+    int[] argb = new int[width * height];
+    for (int y = 0; y < height; y++) {
+      int row = (bottomUp ? height - 1 - y : y) * width;
+      for (int x = 0; x < width; x++) {
+        int p = rgba.get();
+        argb[row + x] = (opaque ? 0xff000000 : p & 0xff000000) | (p & 0x0000ff00) | ((p & 0xff) << 16) | ((p >>> 16) & 0xff);
+      }
+    }
+    return Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888);
   }
 }

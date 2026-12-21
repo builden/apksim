@@ -104,8 +104,8 @@ public class ShadowSimSurfaceView extends ShadowSurfaceView {
 
   /**
    * GLSurfaceView on this surface: its own code runs, so its GL thread makes an EGL context when the surface comes up and
-   * calls the renderer, at the display's rate (ShadowSimEGL14.eglSwapBuffers). What it draws is not shown: a window
-   * surface is a pbuffer (docs/internals/rendering.md "GLES"). An object has one shadow, so Robolectric's
+   * calls the renderer, at the display's rate (ShadowSimEGL14.eglSwapBuffers). A real EGL window pbuffer publishes
+   * pixels to this view (docs/internals/rendering.md "GLES"). An object has one shadow, so Robolectric's
    * ShadowGLSurfaceView, which extends its own ShadowSurfaceView, threw ClassCastException from the constructor (issue
    * 898); it makes onPause and onResume do nothing, which the GL thread here must hear. In a test run no surface comes up
    * (Robolectric's holder), and the thread waits until the view leaves its window.

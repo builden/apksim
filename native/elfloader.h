@@ -153,3 +153,5 @@ void *alooper_lookup(const char *name);
 // atrace.c: libandroid's ATrace_*, through dev.apksim.NativeTrace -> PerfettoTracer.
 void atrace_init(void *env);
 void *atrace_lookup(const char *name);
+void nativewindow_init(void *env);
+void *nativewindow_lookup(const char *name);

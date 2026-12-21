@@ -1,6 +1,9 @@
 package dev.apksim.replacedfixture;
 
 import android.app.Activity;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.os.Bundle;
@@ -11,6 +14,7 @@ import javax.microedition.khronos.opengles.GL10;
 public class GlActivity extends Activity implements GLSurfaceView.Renderer {
   private GLSurfaceView view;
   private boolean resumedOnce;
+  private boolean realGles;
   private int frames;
   private long first;
 
@@ -27,7 +31,9 @@ public class GlActivity extends Activity implements GLSurfaceView.Renderer {
   @Override
   public void onSurfaceCreated(GL10 gl, EGLConfig config) {
     Say.line("onSurfaceCreated on " + (Thread.currentThread() == getMainLooper().getThread() ? "the main thread" : "a GL thread"));
-    android.util.Log.i("replacedversion", String.valueOf(GLES20.glGetString(GLES20.GL_VERSION)));
+    String version = String.valueOf(GLES20.glGetString(GLES20.GL_VERSION));
+    realGles = version.startsWith("OpenGL ES");
+    android.util.Log.i("replacedversion", version);
   }
 
   @Override
@@ -50,6 +56,17 @@ public class GlActivity extends Activity implements GLSurfaceView.Renderer {
   }
 
   private void next() {
+    if (realGles) {
+      Bitmap pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+      try {
+        Canvas canvas = new Canvas(pixel);
+        canvas.translate(-view.getWidth() / 2f, -view.getHeight() / 2f);
+        view.draw(canvas);
+        if (pixel.getPixel(0, 0) != Color.GREEN) throw new AssertionError("GLES frame did not reach the SurfaceView");
+      } finally {
+        pixel.recycle();
+      }
+    }
     if (!resumedOnce) {
       resumedOnce = true;
       view.onPause();  // returns once the GL thread has stopped

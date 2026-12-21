@@ -70,7 +70,8 @@ def check_imports():
     # What the host exports is no answer: only the shim's names and the census's host-same ones are.
     mac, linux = compat["so"].answered(True), compat["so"].answered(False)
     assert {"malloc", "strtold", "sqrt"} <= mac & linux and "sqrtl" in linux - mac, (len(mac), len(linux))
-    assert not {"ANativeWindow_fromSurface", "setitimer", "JVM_Halt"} & (mac | linux)
+    assert {"ANativeWindow_fromSurface", "ANativeWindow_unlockAndPost"} <= mac & linux
+    assert not {"AHardwareBuffer_allocate", "setitimer", "JVM_Halt"} & (mac | linux)
 
 
 def check_inputs(apk, tmp, launcher):

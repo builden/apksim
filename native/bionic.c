@@ -1859,11 +1859,13 @@ void *bionic_lookup(const char *name) {
   if (looper) return looper;
   void *atrace = atrace_lookup(name);
   if (atrace) return atrace;
+  void *nativewindow = nativewindow_lookup(name);
+  if (nativewindow) return nativewindow;
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (!strcmp(table[i].name, name)) return table[i].fn;
   }
   // Only what the census says is as Android's. Anything else macOS, the JVM or Robolectric's library has under this
-  // name (sem_init, glGetString, ANativeWindow_fromSurface) is not bound: the import is a missing one.
+  // name (sem_init, glClear, AHardwareBuffer_allocate) is not bound: the import is a missing one.
   // From the system's own libraries, whatever else has one by that name (the JVM's and Robolectric's carry copies).
   if (census_host_same(name)) {
     static const char *const files[] = {"/usr/lib/libSystem.B.dylib", "/usr/lib/libz.1.dylib", "/usr/lib/libc++.1.dylib", "/usr/lib/libiconv.2.dylib"};

@@ -117,7 +117,7 @@ Mesa's llvmpipe with `EGL_PLATFORM=surfaceless`: pbuffers, no display server), c
 `scripts/gen-gles-shadows.py` from the framework jar's signatures, mapping Java to C as Android's bindings do
 (array+offset and Buffer arguments are pointers, an int where another overload has a Buffer is a buffer-object
 offset, GLsizeiptr widened to 64 bits); `ShadowSimEGL14` is by hand, and a window surface is a pbuffer of its size
-(nothing presents GLES to the Mac window). So `eglChooseConfig` asks the real EGL for pbuffer configs where the app asked
+(the view can display frames read back from the pbuffer). So `eglChooseConfig` asks the real EGL for pbuffer configs where the app asked
 for window ones or named no surface type (EGL's default is windows), and drops `EGL_RECORDABLE_ANDROID`: Mesa's
 surfaceless platform has no window configs, and WebRTC's `EglBase.create()` threw "Unable to find any matching EGL
 config" in every journey that showed a live camera. On a Mac `eglGetDisplay` asks for ANGLE's Metal display
@@ -155,7 +155,9 @@ renders through it.
 GLSurfaceView (issue 898) runs its own code on `ShadowSimSurfaceView`'s surface in running instances: the GL thread makes
 its context when the surface comes up, and the renderer's three callbacks run, through onPause and onResume. Without
 `--gles on` that is Robolectric's stand-in GL: calls are accepted and nothing is drawn. With it, ANGLE or Mesa draws into
-a pbuffer. Either way **the view stays blank**: nothing reads a window surface back (issue 900). For it:
+a pbuffer. Before a successful swap, `EglWindowFrame` reads the default draw framebuffer with its original EGL read
+surface, GL framebuffer and pixel pack state restored before returning. `VideoSurfaces` publishes the top-down bitmap for
+`SurfaceView` and `TextureView` to draw. Unattached EGL targets and ordinary pbuffers keep their previous behavior.
 - `eglSwapBuffers` of a window a view shows (a SurfaceHolder, or the Surface or SurfaceTexture of a SurfaceView or
   TextureView) waits for the display (`awaitDisplay`, the instance's `--max-fps`): a pbuffer's returns at once, so a
   view in its default continuous mode would keep a core busy. A video encoder's, an ImageReader's or a lone
@@ -175,16 +177,14 @@ a pbuffer. Either way **the view stays blank**: nothing reads a window surface b
 [Roadmap and acceptance tests](../public-roadmap.md#visible-gles-and-native-egl). Proposed steps,
 keeping the existing HWUI pipeline and loading graphics libraries only when needed.
 
-1. **Present a window frame** (issue 900). Associate the EGL window handle with the attached
-   `SurfaceTexture` and its buffer size. Start with a readback of the default framebuffer at swap,
-   preserving the app's GL state. Publish through `VideoSurfaces` so the view, `shot`, recording and
-   browser stream see the same content. Check row order, alpha, transforms, clipping and overlays.
-   Leave true offscreen pbuffers alone. Use a headless running instance for the view test given
-   the instrumentation SurfaceHolder behavior above.
-2. **Share surface ownership** (issue 899). Give `ANativeWindow_fromSurface` a reference-counted
-   handle with dimensions, format, stride and buffer geometry. Exercise lock and unlock-and-post
-   without EGL first. Bound the buffers in flight, release them after the last reader and reject
-   stale posts after detach. Stress resize, context loss and teardown alongside video playback.
+1. **Present a window frame** (issue 900). The Java path reads back a window pbuffer at swap. The
+   `replaced-class-check.sh` test samples the rendered `GLSurfaceView` with a real GLES backend.
+   Resize still needs EGL surface recreation. Check alpha, transforms, clipping, overlays and capture parity,
+   and measure the cost of continuous readback.
+2. **Share surface ownership** (issue 899). `ANativeWindow_fromSurface` returns a reference-counted
+   handle to the current attachment. It supports buffer geometry and CPU posting in RGBA8888, RGBX8888 and RGB565.
+   The replacement fixture tests the stride and format, posting on a native worker, and rejection of a late post after
+   detach. Test concurrent video playback and EGL context loss as the graphics bridge grows.
 3. **Expose EGL and GLES to APK libraries.** Route ELF imports, dynamic lookup and
    `eglGetProcAddress` through the same backend as Java. Adapt window configs and swaps, share
    thread-local current context state across JNI and preserve the Mac serialization and wait

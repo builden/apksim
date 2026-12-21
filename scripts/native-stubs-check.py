@@ -93,9 +93,14 @@ def checks(path):
     check("an error number sets no errno", errno[0], 0)
 
     # A name the shim has nothing for: the host's only where scripts/native-census.tsv says it is as Android's.
-    refused = [b"setitimer", b"ANativeWindow_fromSurface", b"mach_absolute_time" if sys.platform == "darwin" else b"gnu_get_libc_version"]
+    refused = [b"setitimer", b"AHardwareBuffer_allocate", b"mach_absolute_time" if sys.platform == "darwin" else b"gnu_get_libc_version"]
     check("the host's sqrt is bound", lib.bionic_lookup(b"sqrt") is not None, True)
     check("setitimer and what Android has not are refused", [lib.bionic_lookup(n) for n in refused], [None] * 3)
+    acquire_window = lib.bionic_lookup(b"ANativeWindow_fromSurface")
+    check("ANativeWindow_fromSurface comes from the shim", acquire_window is not None, True)
+    if acquire_window:
+        check("ANativeWindow_fromSurface without a Surface is NULL",
+              C.CFUNCTYPE(C.c_void_p, C.c_void_p, C.c_void_p)(acquire_window)(None, None), None)
     same = host_same()
     lost = [n for n in same if lib.bionic_lookup(n.encode()) is None]
     check(f"the census's {len(same)} host-same names are there", lost, [])
@@ -126,7 +131,7 @@ def checks(path):
     many = [lib.missing_stub(b"filler_%d" % i) for i in range(600)]
     check("every name has a stub", all(many), True)
     check("a function past the last slot is -1", call("filler_599"), MINUS_ONE)
-    check("one that returns a pointer is still NULL", call("ANativeWindow_fromSurface", 0, 0), 0)
+    check("one that returns a pointer is still NULL", call("AHardwareBuffer_toHardwareBuffer", 0, 0), 0)
     check("an error number is still one", call("pthread_mutexattr_getprotocol", 0, 0), 38)
     return failed
 

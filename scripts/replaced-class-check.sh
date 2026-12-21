@@ -2,11 +2,11 @@
 # Checks that the framework's own subclasses of the classes apksim replaces the shadow of work in a running instance
 # (testapks/replaced-class-fixture; issue 898: each ended the app with ClassCastException): a GLSurfaceView (its renderer
 # called on its GL thread, at the display's rate, through a pause and a resume; twice, the second time on a real GLES with
-# --gles on where there is one), a VideoView playing a file to its end, an ActivityGroup, and a TabActivity with a tab that
+# --gles on where there is one, checking a green pixel on the view), a VideoView playing a file to its end, an ActivityGroup, and a TabActivity with a tab that
 # is an activity; and an app's own EGL code on a SurfaceView (EglActivity: what its config says, which swaps wait for the
 # display). Each runs as the start activity and finishes by itself (exit 0). Then GLSurfaceView, VideoView and
-# TabActivity in a test run (--instrument replaced-class-fixture-test.apk). What GLSurfaceView and VideoView would
-# show is not checked: neither has a picture here. scripts/stub-census.sh finds the next such class without running it.
+# TabActivity in a test run (--instrument replaced-class-fixture-test.apk). VideoView plays without a picture in this fixture.
+# scripts/stub-census.sh finds the next such class without running it.
 #   scripts/replaced-class-check.sh                                                      the Mac (a built checkout)
 #   APKSIM="docker run ... -v DIR:/work IMAGE" OUTDIR=DIR scripts/replaced-class-check.sh  the Linux image
 set -euo pipefail
@@ -55,6 +55,8 @@ ten frames for a view's Surface take most of a second true
 ten frames for its SurfaceHolder take most of a second true"
 check EGL EglActivity "$EGL" --max-fps 10
 check EGL-gles-on EglActivity "$EGL" --max-fps 10 --gles on
+check NativeWindow NativeWindowActivity "native window posted RGBX and restored the view geometry
+native window posted RGB 565 after replacement and discarded the old buffer" --device 192x192 --status-bar off --nav-bar off
 check VideoView VideoActivity "VideoView made
 prepared, 3000 ms
 playing true, position moved true

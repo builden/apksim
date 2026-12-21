@@ -267,7 +267,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   - *Not done*: `glob` with `GLOB_ALTDIRFUNC` on the Mac (the app's `readdir` gives Android's structs: it fails with ENOSYS); `%Lf` of an x86_64 app prints
     the x87's number on Linux; the rest of the long double functions on the Mac (`sqrtl`, `fmodl`, ...) and x86_64 Linux are refused.
 - **Flutter, what is left** (`scripts/so-imports.py` on the four corpus apps, December 2026, less what the loader
-  binds): EGL, GLES and `ANativeWindow_*` (C2). `elf_load` refuses `libflutter.so` with a DT_NEEDED on `libEGL.so`
+  binds): native EGL and GLES (C2). `elf_load` refuses `libflutter.so` with a DT_NEEDED on `libEGL.so`
   before its constructors run (issue 845). Log why as well as returning a load error: ReLinker catches it and can
   report a missing ABI instead. Checked on the Mac with the corpus's trudido, default and `--gles on`: the native
   EGL diagnostic and exit 10. Before, Impeller used a NULL config after the EGL stubs failed (SIGSEGV).
@@ -298,8 +298,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   order: a loaded library of that base name; the APK's own; a handle for the NDK's public libraries (`is_system_lib`; by
   name, or under /system or /apex), whose `dlsym` finds the shim's and host's functions ahead of an app library's of the
   same name. `RTLD_NOLOAD` (4) loads nothing. Libraries nothing here implements a function of
-  (`elf_system_lib`: Vulkan, AAudio, OpenSL ES, OpenMAX AL, NNAPI, media, camera2, AMidi, binder, ICU, sync,
-  nativewindow) are NULL to dlopen, with a line on stderr, since an app that probes for one has another path, and still
+  (`elf_system_lib`: Vulkan, AAudio, OpenSL ES, OpenMAX AL, NNAPI, media, camera2, AMidi, binder, ICU, sync)
+  are NULL to dlopen, with a line on stderr, since an app that probes for one has another path, and still
   load as a DT_NEEDED, with stubs (the APK's own copy first). Before, every name gave a handle. EGL and GLES keep
   theirs (`glGetString` and `eglGetCurrentContext` work). `libcfixture.c` `dlopen`,
   `unimplemented`.
@@ -355,6 +355,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - `crashnotes.c` (Mac and Linux): what a native crash's summary says besides the signal: a library's unimplemented
   imports, the last of them called, and on macOS the line for a library's own system call (host.md "Fatal signals").
 - `jnigraphics.c` (Mac and Linux): libjnigraphics' `AndroidBitmap_*` for ELF code, through `NativeBitmaps` (see "Video").
+- `nativewindow.c` (Mac and Linux): `ANativeWindow_fromSurface` shares a reference-counted opaque handle for a view's
+  current surface attachment. A CPU producer can query dimensions and format, set buffer geometry, and lock a packed
+  RGBA8888, RGBX8888 or RGB565 buffer. The lock expands the dirty rectangle to the entire buffer. One buffer per handle
+  is kept alive until the producer posts it, with a 64 MiB per-buffer limit. The post submits a copied bitmap through
+  `VideoSurfaces` while that attachment is live. `NativeWindowActivity` verifies a post from a native worker, window
+  replacement and drawing both RGBX8888 and RGB565. Native EGL, hardware buffers and parcel APIs remain separate work.
 - `atrace.c` (Mac and Linux): libandroid's `<android/trace.h>` (`ATrace_isEnabled`, `ATrace_beginSection`, `ATrace_endSection`, `ATrace_beginAsyncSection`, `ATrace_endAsyncSection`, `ATrace_setCounter`), through `NativeTrace` into `PerfettoTracer`; `ATrace_isEnabled` is a single atomic load when tracing is off.
 
 ## Libraries that make their own system calls

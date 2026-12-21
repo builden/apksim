@@ -30,8 +30,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * foreign function API.
  *
  * <p>Used in test runs (Instrument), or with {@code -Dapksim.gles=true}; otherwise, and where no library is found, the
- * shadows fall back to Robolectric's stand-ins. A Mac window has no GLES surface to present to, so
- * eglCreateWindowSurface is not supported.
+ * shadows fall back to Robolectric's stand-ins. A window surface is backed by a pbuffer, with pixels read back for
+ * Android views by {@link EglWindowFrame}.
  */
 public final class Gl {
   private Gl() {}

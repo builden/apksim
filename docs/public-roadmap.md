@@ -42,10 +42,9 @@ project forward. The linked issues track current work and discussion.
 
 ### Visible GLES and native EGL
 
-With `--gles on`, Java OpenGL ES (GLES) already draws offscreen through ANGLE on Metal
-on a Mac and Mesa in Linux CI. The view stays blank because the frame never reaches it.
-Apps that draw from C or C++ also need an Android window and native EGL calls to create
-a graphics context and present frames. We can check these pieces independently.
+With `--gles on`, Java OpenGL ES (GLES) draws through ANGLE on Metal on a Mac and Mesa in Linux CI.
+Android views can display these frames, and native code can post CPU buffers through `ANativeWindow`.
+Apps rendering with C or C++ EGL still need native context creation and GPU frame presentation.
 
 | Milestone | What proves it works |
 |---|---|
