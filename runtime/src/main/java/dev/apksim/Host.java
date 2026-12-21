@@ -178,6 +178,7 @@ public class Host {
 
   @Test
   public void run() throws Exception {
+    Watchdog.turn(true);
     current = this;
     mainThread = Thread.currentThread();
     Timing.mark("framework-ready");

@@ -40,9 +40,9 @@ option ends with droidsim's statuses, not these ([droidsim as the engine](droids
 ## `--timeout SEC`
 
 Ends the run with status 124 after `SEC` seconds, counted from the start of the launch (a warm launch: from the
-hand-off), whatever the app is doing. The line under `[apksim] exit 124: --timeout SEC reached` is the main thread's
-stack once Host's loop has started (a limit that ends the run earlier, during translation or a download, has only the line),
-which says what the app was doing. An app that restarts its own process starts a new clock. Nothing waits for the app: `Thread.sleep` or a lock cannot be asked to stop.
+hand-off), whatever the app is doing. Once Application setup has started, `[apksim] exit 124: --timeout SEC reached`
+includes the main thread's stack and the name of any APK library it was loading. A timeout before Application setup
+has only the exit line. An app that restarts its own process starts a new clock. Nothing waits for the app: `Thread.sleep` or a lock cannot be asked to stop.
 
 ```bash
 apksim --headless --timeout 120 --control 7400 app.apk     # a CI step cannot hang for more than two minutes
@@ -50,8 +50,8 @@ apksim --headless --timeout 120 --control 7400 app.apk     # a CI step cannot ha
 
 ## `--anr-timeout N` (default 5, 0 off)
 
-A device shows "Application Not Responding" when an app blocks its main thread; here a main thread that has not
-finished a turn of Host's loop for `N` seconds ends the run with status 11. The line is
+A device shows "Application Not Responding" when an app blocks its main thread. The watchdog monitors the main
+thread during Application setup, during the first Activity launch and in Host's loop. It ends a stalled run with status 11. The line is
 `[apksim] exit 11: the main thread did not answer for 5006 ms (--anr-timeout 5)`, followed by every thread's name,
 state and stack, the main thread first.
 
@@ -59,7 +59,7 @@ state and stack, the main thread first.
   does on the main thread itself (`settle`, `wait-tree` and `wait until` run between turns; `shot`, `wshot`, `record`, `rec`,
   `memory`, `selftest`, `diff` and `debug` are not counted against the app).
 - Through the turn that draws the first frame the limit is at least 30 s: a cold launch of a large app translates its classes on that
-  thread.
+  thread. An ANR while loading an APK library also names the library.
 - Serve and beam sessions run with the default; a session cannot change it.
 - Off with `--debug PORT`, or `--jvm` with a `jdwp` agent: a breakpoint is not an ANR.
 - Test runs (`--instrument`) have their own timeouts (`instrument.py --timeout`) and no watchdog.
@@ -67,3 +67,5 @@ state and stack, the main thread first.
 The test app's `apksim://anr?kind=sleep|spin&ms=N` blocks the main thread 600 ms after it opens;
 `scripts/check-exit-statuses.sh` checks both options, a stall below the limit, an idle app, `--anr-timeout 0` and a
 debugger.
+`scripts/check-startup-watchdog.sh` verifies the exit statuses and diagnostics before the first frame, using a
+test APK with a blocked native initializer.

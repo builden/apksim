@@ -338,6 +338,7 @@ public class SimRunner extends RobolectricTestRunner {
       ShadowSimProcess.starting();
       Device.configured = false;
       DeviceSettings.seed();
+      if (!TestActivities.testRun() && System.getProperty("apksim.package") != null) Watchdog.turn(true);
       try {
         super.setUpApplicationState(testName, withRunnerApplication(config), manifest);
       } catch (Throwable crash) {

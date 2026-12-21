@@ -1,5 +1,6 @@
 package dev.apksim;
 
+import java.nio.file.Path;
 import java.util.Map;
 
 /**
@@ -9,8 +10,8 @@ import java.util.Map;
  *   <li>{@code --timeout SEC} ({@code -Dapksim.timeout}): the whole run took longer than SEC seconds, counted from
  *       the hand-off (a warm launch) or the JVM's start. Status {@link #TIMEOUT}, as timeout(1) gives. The app, Host
  *       and anything else is stopped as it stands; the line says what the app was doing (the main thread's stack).</li>
- *   <li>{@code --anr-timeout N} ({@code -Dapksim.anrTimeout}, default 5, 0 off): the main thread went N seconds
- *       without finishing a turn of Host's loop. A device's "Application Not Responding" has the same cause (an app
+ *   <li>{@code --anr-timeout N} ({@code -Dapksim.anrTimeout}, default 5, 0 off): the application's main thread went N seconds
+ *       without finishing startup or a turn of Host's loop. A device's "Application Not Responding" has the same cause (an app
  *       that blocks the main thread) and apksim ends the run with every thread's stack, status {@link #ANR}.
  *       Host's loop calls {@link #turn} when a turn starts and {@link #idle} when it parks for the next message, so a
  *       quiet app is never late; {@link #hold} brackets what Host itself does on the main thread that can take
@@ -35,6 +36,7 @@ final class Watchdog {
   private static volatile int held;
   private static volatile boolean firstFrame = true;
   private static volatile Thread main;
+  private static volatile String loadingLibrary;
   private static volatile boolean started;
   private static final java.util.concurrent.atomic.AtomicBoolean CLAIMED = new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -57,7 +59,7 @@ final class Watchdog {
     });
   }
 
-  /** Host's loop starts a turn. The first call (on the main thread) starts the ANR watch, unless it is off. */
+  /** The main thread enters startup or starts a Host turn. The first call starts the ANR watch, unless it is off. */
   static void turn(boolean awaitingFirstFrame) {
     // Publish the new start before dropping the floor. The poller rechecks
     // busySince, so it cannot apply the shorter limit to the preceding turn.
@@ -65,6 +67,17 @@ final class Watchdog {
     if (!awaitingFirstFrame && firstFrame) firstFrame = false;
     if (main == null) main = Thread.currentThread();
     if (!started) start();
+  }
+
+  static String beginNativeLoad(Path file) {
+    if (Thread.currentThread() != main) return null;
+    String previous = loadingLibrary;
+    loadingLibrary = file.getFileName().toString();
+    return previous;
+  }
+
+  static void endNativeLoad(String previous) {
+    if (Thread.currentThread() == main) loadingLibrary = previous;
   }
 
   /** The main thread parks, waiting for a message, a vsync or input: it answers whatever comes. */
@@ -136,6 +149,8 @@ final class Watchdog {
     guard.start();
     Thread m = main;
     StringBuilder s = new StringBuilder(reason);
+    String library = loadingLibrary;
+    if (library != null) s.append(" while loading ").append(library);
     try {
       if (m != null) appendStack(s, m, m.getStackTrace());
       if (allThreads) {

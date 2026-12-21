@@ -182,7 +182,13 @@ final class ElfLoader {
     // takes it from the host's libraries again.
     nativeSetFallthrough(Boolean.getBoolean("apksim.nativeFallthrough"));
     long space = loader == null ? 0 : SPACES.computeIfAbsent(loader, l -> ++spaces);
-    long handle = nativeLoad(so.toString(), dir.toString(), space, loader);
+    String previous = Watchdog.beginNativeLoad(so);
+    long handle;
+    try {
+      handle = nativeLoad(so.toString(), dir.toString(), space, loader);
+    } finally {
+      Watchdog.endNativeLoad(previous);
+    }
     OPENED_BY.put(name, new java.lang.ref.WeakReference<>(of));
     bindJavaSymbols(handle, of);
   }
