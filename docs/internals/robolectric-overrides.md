@@ -175,6 +175,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `ZipFile` for >2 GB archives or 64-bit per-entry fields (`-Dapksim.mappedZip=false` disables). `ZipFileRO` drops the
   throwing `finalize()`; `FileMap.createFromHandle` reads entries directly from `ZipArchiveHandle.readEntryBytes`, and
   `MappedResources.table` slices stored `resources.arsc` or inflates deflated ones straight from the mapped archive.
+  The fallback uses the file's long length and unsigned ZIP32 directory offset. The sparse archive in
+  `check-mapped-resources.sh` puts its resource table past 2 GiB and checks it against the small copy.
   Re-copy and re-apply on Robolectric upgrades.
 - `MappedResources`, `org.robolectric.res.android.CppApkAssets` and `ResourceString` (apksim's copies of
   Robolectric 4.18.1's, ahead of them on the class path): a `resources.arsc` is a mapped file, not a `byte[]` on the

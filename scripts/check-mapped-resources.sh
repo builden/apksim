@@ -2,7 +2,7 @@
 # Checks resource tables mapped from a file (dev.apksim.MappedResources) against the same tables read into an array,
 # on a plain JVM (dev.apksim.MappedResourcesCheck): string decoding from a buffer with no array, then the framework
 # jar's table (deflated: inflated once into a cache folder, then mapped from there) and each APK's given (stored:
-# mapped in place), whose every string must be the same either way, and with a cache folder that cannot be written;
+# mapped in place), including a sparse APK whose resource table starts past 2 GiB, and with a cache folder that cannot be written;
 # and the framework table's re-parse for a second language (MappedResourcesCheck --system-locales).
 # Exits 1 if any check fails.
 # Usage: check-mapped-resources.sh [APK...]. Needs work/apksim.jar (scripts/build.sh).
@@ -18,12 +18,20 @@ APKS=("$@")
 # The first APK's table again, deflated, as APKs built for older Android versions have it: inflated into the APK's
 # cache entry and mapped from there, with the same strings.
 if [[ $# -gt 0 ]]; then
-  python3 - "$1" "$TMP/deflated.apk" <<'PY'
+  python3 - "$1" "$TMP/deflated.apk" "$TMP/large.apk" <<'PY'
 import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as src, zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as out:
-    out.writestr("resources.arsc", src.read("resources.arsc"))
+with zipfile.ZipFile(sys.argv[1]) as src:
+    arsc = src.read("resources.arsc")
+with zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED) as out:
+    out.writestr("resources.arsc", arsc)
+# ZIP32 offsets are unsigned. Leave a hole so the >2 GiB archive takes only the resource table's disk space.
+zipfile.ZIP64_LIMIT = (1 << 32) - 2
+with open(sys.argv[3], "w+b") as sparse:
+    sparse.seek(1 << 31)
+    with zipfile.ZipFile(sparse, "w", allowZip64=False) as out:
+        out.writestr("resources.arsc", arsc)
 PY
-  APKS+=("$TMP/deflated.apk")
+  APKS+=("$TMP/deflated.apk" "$TMP/large.apk")
 fi
 FIRST="$(run)"; echo "$FIRST"
 ls "$TMP"/cache/framework/resources-*.arsc > /dev/null || { echo "FAIL: the framework's table was not inflated into the cache"; exit 1; }
@@ -51,7 +59,9 @@ if [[ $# -gt 0 ]]; then
   ls "$TMP"/apk/arsc/resources-*.arsc > /dev/null || { echo "FAIL: the deflated APK table was not inflated into the APK's cache entry"; FAIL=1; }
   STORED="$(grep "^$(basename "$1") " <<<"$FIRST" | sed 's/.* strings=/strings=/')"
   DEFLATED="$(grep '^deflated.apk ' <<<"$FIRST" | sed 's/.* strings=/strings=/')"
+  LARGE="$(grep '^large.apk ' <<<"$FIRST" | sed 's/.* strings=/strings=/')"
   [[ -n "$STORED" && "$STORED" == "$DEFLATED" ]] || { echo "FAIL: the deflated copy of $(basename "$1")'s table reads differently"; FAIL=1; }
+  [[ -n "$STORED" && "$STORED" == "$LARGE" ]] || { echo "FAIL: a resource table past 2 GiB reads differently"; FAIL=1; }
 fi
 [[ $FAIL == 0 ]] && echo "mapped resource tables: ok"
 exit $FAIL
