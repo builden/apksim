@@ -50,7 +50,11 @@ def shim_symbols(mac, arch="arm64"):
     it asks and the tables they walk, so that a name (or a table, or a lookup) added there needs no change here."""
     root = ROOT / ("native/bionic.c" if mac else "native/linux/bionic_linux.c")
     defined = {"__APPLE__", "__aarch64__"} if mac else {"__linux__", "__x86_64__" if arch == "x86_64" else "__aarch64__"}
-    sources = {f: compiled(f.read_text(), defined) for f in [root, *sorted((ROOT / "native").glob("*.c"))]}
+    def source(path):
+        text = re.sub(r'^\s*#include "([\w-]+\.inc)"$', lambda m: path.with_name(m[1]).read_text(), path.read_text(), flags=re.M)
+        return compiled(text, defined)
+
+    sources = {f: source(f) for f in [root, *sorted((ROOT / "native").glob("*.c"))]}
     names, todo, seen = set(), ["bionic_lookup"], set()
     while todo:
         fn = todo.pop()

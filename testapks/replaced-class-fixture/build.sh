@@ -25,7 +25,9 @@ for pair in arm64-v8a:aarch64 x86_64:x86_64; do
   mkdir -p "$OUT/lib/$abi"
   "$BIN/clang" --target="$arch-linux-android26" -O2 -fPIC -shared -Wall -Werror -Wl,-z,max-page-size=16384 \
     -o "$OUT/lib/$abi/libwindowfixture.so" "$HERE/windowfixture.c" -landroid -ldl
-  "$BIN/llvm-strip" --strip-unneeded "$OUT/lib/$abi/libwindowfixture.so"
+  "$BIN/clang" --target="$arch-linux-android26" -O2 -fPIC -shared -Wall -Werror -Wl,-z,max-page-size=16384 \
+    -o "$OUT/lib/$abi/libeglfixture.so" "$HERE/eglfixture.c" -landroid -lEGL -lGLESv3
+  "$BIN/llvm-strip" --strip-unneeded "$OUT/lib/$abi/libwindowfixture.so" "$OUT/lib/$abi/libeglfixture.so"
 done
 (cd "$OUT" && zip -q -X replaced-class-fixture.apk lib/*/*.so)
 # The test APK: its own class only.

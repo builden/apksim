@@ -1,0 +1,99 @@
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <android/native_window_jni.h>
+#include <pthread.h>
+
+static GLuint shader(GLenum type, const char *source) {
+  GLuint value = glCreateShader(type);
+  glShaderSource(value, 1, &source, NULL);
+  glCompileShader(value);
+  GLint compiled = 0;
+  glGetShaderiv(value, GL_COMPILE_STATUS, &compiled);
+  return compiled ? value : 0;
+}
+
+static int triangle(void) {
+  GLuint vertex = shader(GL_VERTEX_SHADER, "#version 300 es\nlayout(location=0) in vec2 p; void main() { gl_Position=vec4(p,0,1); }");
+  GLuint fragment = shader(GL_FRAGMENT_SHADER, "#version 300 es\nprecision mediump float; out vec4 c; void main() { c=vec4(0,1,0,1); }");
+  if (!vertex || !fragment) return 0;
+  GLuint program = glCreateProgram();
+  glAttachShader(program, vertex);
+  glAttachShader(program, fragment);
+  glLinkProgram(program);
+  GLint linked = 0;
+  glGetProgramiv(program, GL_LINK_STATUS, &linked);
+  if (!linked) return 0;
+  glUseProgram(program);
+  static const GLfloat vertices[] = {-.25f, -.25f, .25f, -.25f, 0, .25f};
+  GLuint buffer;
+  glGenBuffers(1, &buffer);
+  glBindBuffer(GL_ARRAY_BUFFER, buffer);
+  glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, NULL);
+  glEnableVertexAttribArray(0);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  return glGetError() == GL_NO_ERROR;
+}
+
+static const char *draw(ANativeWindow *window) {
+  EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+  if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) return "native eglInitialize failed";
+  if (!eglBindAPI(EGL_OPENGL_ES_API)) return "native eglBindAPI failed";
+  EGLConfig config;
+  EGLint count = 0;
+  const EGLint attributes[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
+                               EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE};
+  if (!eglChooseConfig(display, attributes, &config, 1, &count) || count != 1) return "native eglChooseConfig failed";
+  EGLint type = 0;
+  if (!eglGetConfigAttrib(display, config, EGL_SURFACE_TYPE, &type) || !(type & EGL_WINDOW_BIT)) return "config has no window bit";
+  const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
+  if (context == EGL_NO_CONTEXT) return "native context creation failed";
+  EGLSurface target = eglCreateWindowSurface(display, config, window, NULL);
+  if (target == EGL_NO_SURFACE || !eglMakeCurrent(display, target, target, context)) return "native eglMakeCurrent failed";
+  if (eglGetCurrentContext() != context || eglGetCurrentSurface(EGL_DRAW) != target) return "native EGL current state was lost";
+  EGLint width = 0, height = 0;
+  if (!eglQuerySurface(display, target, EGL_WIDTH, &width) || !eglQuerySurface(display, target, EGL_HEIGHT, &height)
+      || width != 64 || height != 64) return "native EGL window geometry was lost";
+  PFNGLCLEARCOLORPROC clear_color = (PFNGLCLEARCOLORPROC)eglGetProcAddress("glClearColor");
+  if (!clear_color || eglGetProcAddress("glApksimUnknownExtension")) return "native eglGetProcAddress did not resolve GLES";
+  GLint extensions = 0;
+  glGetIntegerv(GL_NUM_EXTENSIONS, &extensions);
+  if (!glGetString(GL_VERSION) || extensions <= 0 || !glGetStringi(GL_EXTENSIONS, 0)) return "native GLES queries did not see ES3";
+  clear_color(0, 0, 1, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glEnable(GL_SCISSOR_TEST);
+  glScissor(0, 0, width, height / 2);
+  clear_color(1, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glDisable(GL_SCISSOR_TEST);
+  glViewport(0, 0, width, height);
+  if (!triangle() || !eglSwapBuffers(display, target)) return "native EGL did not draw and swap its frame";
+  if (!eglReleaseThread() || eglGetCurrentContext() != EGL_NO_CONTEXT || glGetString(GL_VERSION))
+    return "native EGL did not clear its thread state";
+  if (!eglDestroySurface(display, target) || !eglDestroyContext(display, context) || !eglTerminate(display))
+    return "native EGL teardown failed";
+  return "ok";
+}
+
+typedef struct { ANativeWindow *window; const char *result; } Frame;
+
+static void *render_thread(void *arg) {
+  Frame *frame = arg;
+  frame->result = draw(frame->window);
+  ANativeWindow_release(frame->window);
+  return NULL;
+}
+
+JNIEXPORT jstring JNICALL Java_dev_apksim_replacedfixture_NativeEglActivity_render(JNIEnv *env, jclass klass, jobject surface) {
+  ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+  if (!window) return (*env)->NewStringUTF(env, "native window creation failed");
+  Frame frame = {.window = window};
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, render_thread, &frame)) {
+    ANativeWindow_release(window);
+    return (*env)->NewStringUTF(env, "native EGL thread creation failed");
+  }
+  if (pthread_join(thread, NULL)) return (*env)->NewStringUTF(env, "native EGL thread join failed");
+  return (*env)->NewStringUTF(env, frame.result);
+}

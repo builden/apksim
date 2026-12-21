@@ -140,11 +140,12 @@ with or without the lock, but with it an unrelated context's `glClear` waits tho
 macOS stops writing a program's crash reports when there are many of them (that run's abort left none): what it found is then only in the unified log
 (`/usr/bin/log show --predicate 'process == "ReportCrash"'`: "ASI found", "Log limit exceeded").
 Without a library the shadows fall back to Robolectric's stand-ins.
-Native `glGetString` (issue 811): `ShadowSimEGL14` sets the thread's function pointer in `jnigraphics.c` on a
-successful make-current and clears it on unbind or release. ANGLE or Mesa owns the returned strings. With the
-stand-in, only GL_VERSION is known (the requested ES version, labelled as a stub). macOS's desktop GL entry
-points assume a CGL context and crashed on this call: `bionic_lookup` keeps other unimplemented gl* calls out
-of desktop GL too. `GlesTest` compares the Java and native version strings on a pbuffer and checks unbinding.
+Native EGL with `--gles on` uses the same EGL contexts and window frame readback through `NativeEgl`. Its
+GLES 2.0/3.0 core signatures come from the NDK (`scripts/gen-native-gles.py`). ELF imports and `eglGetProcAddress`
+use upcalls to the same `Gl.call` lock as the Java API. The native fixture creates a window pbuffer, draws a
+triangle on a native worker, checks the active ES3 extensions and verifies the resulting pixels. With the
+stand-in, `glGetString` still reports the requested ES version (issue 811). Calls for GLES extensions outside
+the core table and EGL's hardware-buffer and image extensions still need separate support.
 The legacy `javax.microedition.khronos.egl.EGL10` (`EGLContext.getEGL()`) works too (issue 574): apksim.jar carries its
 own `com.google.android.gles_jni.EGLImpl` and `EGLContextImpl` ahead of the framework's (that jar's EGLImpl is not
 instrumented, so its natives cannot be shadowed, and its class initializer, like GLImpl's, called one nothing
@@ -185,13 +186,10 @@ keeping the existing HWUI pipeline and loading graphics libraries only when need
    handle to the current attachment. It supports buffer geometry and CPU posting in RGBA8888, RGBX8888 and RGB565.
    The replacement fixture tests the stride and format, posting on a native worker, and rejection of a late post after
    detach. Test concurrent video playback and EGL context loss as the graphics bridge grows.
-3. **Expose EGL and GLES to APK libraries.** Route ELF imports, dynamic lookup and
-   `eglGetProcAddress` through the same backend as Java. Adapt window configs and swaps, share
-   thread-local current context state across JNI and preserve the Mac serialization and wait
-   rules above. Check that native `glGetIntegerv(GL_NUM_EXTENSIONS)` and `glGetStringi` see the
-   current context (issue 897). Test both Java-bound and native-created contexts. Trace
-   `eglCreateImageKHR` and `eglDestroyImageKHR` when an app uses EGL images. Run the
-   existing offscreen, WebRTC and concurrent context checks on the applicable hosts.
+3. **Expose EGL and GLES to APK libraries.** The basic EGL window path and core GLES commands run on ANGLE with
+   the same Mac serialization as Java. The NDK fixture verifies the active context's extension queries (issue 897)
+   and native worker teardown. Next verify app lifecycle and alternate backends, and trace EGL image functions for
+   apps that use them. The native pbuffer presentation remains conditional on `--gles on` and a supported backend.
 4. **Measure presentation separately.** The [HWUI experiment](hwui-gpu-spike.md) measured
    9–11 ms for ANGLE readback in a different workload. Measure the new path against the 8.33 ms
    budget at 120 Hz. Probe the shipped ANGLE for `EGL_ANGLE_iosurface_client_buffer`, then compare

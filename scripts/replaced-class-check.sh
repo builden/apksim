@@ -45,6 +45,7 @@ check GLSurfaceView GlActivity "$GL"
 check "GLSurfaceView-gles-on" GlActivity "$GL" --gles on
 if grep -q "^I/replacedversion: OpenGL ES" "$OUT/replaced-GLSurfaceView-gles-on.log"; then
   echo "     on $(sed -n 's/^I\/replacedversion: //p' "$OUT/replaced-GLSurfaceView-gles-on.log" | head -1)"
+  check NativeEGL NativeEglActivity "native EGL presented an ES3 frame to the view" --gles on --device 192x192 --status-bar off --nav-bar off
 else
   echo "     no GLES library here: the second run was the stand-in again"
 fi

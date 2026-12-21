@@ -313,10 +313,11 @@ def selftest_baseline(stale_ok=False):
     for mac in (True, False):
         # One name of each lookup bionic_lookup asks, one the census takes from the host, and GL: only what a table serves.
         got = so.answered(mac)
-        want = {"__errno", "glGetString", "AndroidBitmap_lockPixels", "AAssetManager_open", "ALooper_pollOnce"}
+        want = {"__errno", "eglCreateWindowSurface", "glGetString", "glDrawArrays", "AndroidBitmap_lockPixels",
+                "AAssetManager_open", "ALooper_pollOnce"}
         want |= {"epoll_wait", "__system_property_get", "getaddrinfo"} if mac else set()
-        miss = so.missing({"x.so": ([], ["glGetString", "glDrawArrays", "malloc"], [], set())}, got)
-        good = want <= got and miss == {"x.so": ["glDrawArrays"]}
+        miss = so.missing({"x.so": ([], ["glGetString", "glDrawArrays", "glUnknownExtension", "malloc"], [], set())}, got)
+        good = want <= got and miss == {"x.so": ["glUnknownExtension"]}
         print("selftest loader names %-5s %d names: %s" % ("mac" if mac else "linux", len(got), "ok" if good else "WRONG %s %s" % (want - got, miss)))
         ok &= good
     return not ok

@@ -1270,11 +1270,10 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   for (const uint64_t *e = d; e[0] != DT_NULL; e += 2) {
     if (e[0] != DT_NEEDED) continue;
     const char *dep = m->strtab + e[1];
-    // Impeller proceeds with an invalid config after the EGL stubs fail, then crashes in libflutter (#845).
-    // Refuse only the engine that needs native EGL. Merely packaging Flutter or using Java EGL is harmless.
+    // Impeller needs Flutter-specific EGL integration. An invalid EGL config once crashed libflutter (#845).
     if (!strcmp(base_name, "libflutter.so") && !strcmp(dep, "libEGL.so")) {
       snprintf(err, errlen, APK_ENTRY " needs native EGL (eglGetDisplay, eglInitialize) for Flutter rendering, "
-               "which apksim does not support. --gles on provides Java offscreen rendering only", base_name);
+               "which needs integration beyond the core --gles on path", base_name);
       // ReLinker catches UnsatisfiedLinkError and can replace it with a misleading missing-library message.
       fprintf(stderr, "[apksim] %s\n", err);
     } else {

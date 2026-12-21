@@ -139,6 +139,26 @@ public final class VideoSurfaces {
     return surface == null ? null : ENTRIES.get(surface);
   }
 
+  /** A producer holds this attachment even if the view replaces it or reuses the texture. */
+  public static final class Attachment {
+    private final SurfaceTexture texture;
+    private final Entry entry;
+
+    private Attachment(SurfaceTexture texture, Entry entry) {
+      this.texture = texture;
+      this.entry = entry;
+    }
+
+    public boolean active() { return entry(texture) == entry; }
+
+    public boolean publish(Bitmap picture) { return VideoSurfaces.publish(texture, entry, picture); }
+  }
+
+  public static Attachment attachment(SurfaceTexture texture) {
+    Entry attached = entry(texture);
+    return attached == null ? null : new Attachment(texture, attached);
+  }
+
   static Bitmap picture(SurfaceTexture surface) {
     Entry e = surface == null ? null : ENTRIES.get(surface);
     return e == null ? null : e.picture;

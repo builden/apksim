@@ -1,7 +1,6 @@
 package dev.apksim.gl;
 
 import android.graphics.Bitmap;
-import android.graphics.SurfaceTexture;
 import android.opengl.EGL14;
 import android.opengl.GLES30;
 import dev.apksim.video.VideoSurfaces;
@@ -10,9 +9,9 @@ import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 
 /** Copies the default framebuffer of an EGL window pbuffer into the view showing it. */
-record EglWindowFrame(SurfaceTexture texture, int width, int height) {
+record EglWindowFrame(VideoSurfaces.Attachment attachment, int width, int height) {
   Bitmap read(MemorySegment display, MemorySegment surface) {
-    if (VideoSurfaces.viewOf(texture) == null
+    if (!attachment.active()
         || !display.equals(Gl.call("eglGetCurrentDisplay", "P"))
         || !surface.equals(Gl.call("eglGetCurrentSurface", "PI", EGL14.EGL_DRAW))) return null;
 

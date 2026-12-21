@@ -12,7 +12,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** Window ownership and software buffers for the NDK bridge in native/nativewindow.c. */
-final class NativeWindows {
+public final class NativeWindows {
   private static final int RGBA_8888 = 1, RGBX_8888 = 2, RGB_565 = 4;
   // Android errno values.
   private static final int NO_MEMORY = -12, BUSY = -16, NO_DEVICE = -19, INVALID = -22;
@@ -94,6 +94,18 @@ final class NativeWindows {
   private static Window attached(long handle) {
     Window window = WINDOWS.get(handle);
     return window != null && window.references > 0 && window.attached() ? window : null;
+  }
+
+  /** An EGL surface keeps the attachment after the app releases its original native window reference. */
+  public record EglTarget(VideoSurfaces.Attachment attachment, int width, int height) {}
+
+  public static synchronized EglTarget eglTarget(long handle) {
+    Window window = attached(handle);
+    if (window == null) return null;
+    Geometry geometry = window.geometry();
+    VideoSurfaces.Attachment attachment = VideoSurfaces.attachment(window.texture);
+    return attachment != null && window.attached() && geometry.width > 0 && geometry.height > 0
+        ? new EglTarget(attachment, geometry.width, geometry.height) : null;
   }
 
   static synchronized int width(long handle) {

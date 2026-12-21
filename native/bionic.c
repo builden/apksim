@@ -1851,6 +1851,8 @@ void *bionic_lookup(const char *name) {
   if (wide) return wide;
   void *libc = libc_lookup(name);
   if (libc) return libc;
+  void *egl = nativeegl_lookup(name);
+  if (egl) return egl;
   void *graphics = jnigraphics_lookup(name);
   if (graphics) return graphics;
   void *assets = assets_lookup(name);

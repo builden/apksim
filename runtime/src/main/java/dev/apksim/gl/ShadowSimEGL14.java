@@ -49,11 +49,11 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
     return true;
   }
 
-  private static <T extends EGLObjectHandle> T handle(Class<T> type, long h) {
+  static <T extends EGLObjectHandle> T handle(Class<T> type, long h) {
     return ReflectionHelpers.callConstructor(type, ClassParameter.from(long.class, h));
   }
 
-  private static MemorySegment ptr(EGLObjectHandle h) {
+  static MemorySegment ptr(EGLObjectHandle h) {
     return h == null ? MemorySegment.NULL : MemorySegment.ofAddress(h.getNativeHandle());
   }
 
@@ -354,6 +354,11 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
         height = frame.height();
       }
     }
+    return createWindowSurface(dpy, config, VideoSurfaces.attachment(texture), width, height, view != null || holder != null);
+  }
+
+  static EGLSurface createWindowSurface(EGLDisplay dpy, EGLConfig config, VideoSurfaces.Attachment attachment,
+      int width, int height, boolean paced) {
     boolean real = on();
     synchronized (WINDOWS) {
       // shortcut: the pbuffer keeps its size until surface recreation, resize it when native windows can resize.
@@ -361,8 +366,8 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
           new int[] {EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE}, 0)
           : handle(EGLSurface.class, STAND_IN_WINDOWS.incrementAndGet());
       if (surface.getNativeHandle() != 0 && System.getProperty("apksim.instrument") == null
-          && (view != null || holder != null)) {
-        EglWindowFrame frame = real && view != null ? new EglWindowFrame(texture, width, height) : null;
+          && paced) {
+        EglWindowFrame frame = real && attachment != null ? new EglWindowFrame(attachment, width, height) : null;
         WINDOWS.put(new WindowKey(addr(ptr(dpy)), surface.getNativeHandle()), new Window(frame));
       }
       return surface;
@@ -439,8 +444,7 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
     Bitmap frame = window == null || window.frame == null ? null : window.frame.read(display, target);
     boolean swapped = ok(Gl.call("eglSwapBuffers", "IPP", display, target));
     if (frame != null) {
-      if (swapped) VideoSurfaces.publish(window.frame.texture(), frame);
-      else frame.recycle();
+      if (!swapped || !window.frame.attachment().publish(frame)) frame.recycle();
     }
     return swapped;
   }

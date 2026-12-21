@@ -1,7 +1,9 @@
-// Public Android native window ABI. The opaque window pointer is a handle owned by NativeWindows.
+// Public Android native window and graphics ABI. NativeWindows owns the opaque window handle,
+// and NativeEgl supplies shared EGL/GLES entrypoints when a graphics backend is enabled.
 #include <errno.h>
 #include <jni.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +20,8 @@ typedef struct { int32_t left, top, right, bottom; } WindowRect;  // ARect
 
 static JavaVM *vm;
 static jclass helper;
+static jclass egl_helper;
+static jmethodID m_gl_resolve;
 static jmethodID m_from_surface, m_acquire, m_release, m_width, m_height, m_format, m_geometry, m_lock, m_post;
 static pthread_key_t attach_key;
 static pthread_once_t attach_once = PTHREAD_ONCE_INIT;
@@ -48,6 +52,13 @@ void nativewindow_init(void *jenv) {
       if (!*methods[i].id) break;
     }
     if (!(*env)->ExceptionCheck(env)) helper = (*env)->NewGlobalRef(env, c);
+    (*env)->DeleteLocalRef(env, c);
+  }
+  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
+  c = (*env)->FindClass(env, "dev/apksim/gl/NativeEgl");
+  if (c) {
+    m_gl_resolve = (*env)->GetStaticMethodID(env, c, "resolve", "(Ljava/lang/String;Ljava/lang/String;)J");
+    if (m_gl_resolve) egl_helper = (*env)->NewGlobalRef(env, c);
     (*env)->DeleteLocalRef(env, c);
   }
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionDescribe(env);
@@ -143,5 +154,43 @@ void *nativewindow_lookup(const char *name) {
   if (!strcmp(name, "ANativeWindow_setBuffersGeometry")) return geometry;
   if (!strcmp(name, "ANativeWindow_lock")) return lock_buffer;
   if (!strcmp(name, "ANativeWindow_unlockAndPost")) return post;
+  return NULL;
+}
+
+static void *get_proc(const char *name) { return name ? nativeegl_lookup(name) : NULL; }
+
+void *nativeegl_lookup(const char *name) {
+  if (!egl_helper || (strncmp(name, "egl", 3) && strncmp(name, "gl", 2))) return NULL;
+  if (!strcmp(name, "eglGetProcAddress")) return nativeegl_lookup("eglGetDisplay") ? get_proc : NULL;
+  static struct { const char *name, *signature; _Atomic(void *) address; } table[] = {
+    {"eglBindAPI", "II"}, {"eglChooseConfig", "IPPPIP"}, {"eglCreateContext", "PPPPP"},
+    {"eglCreatePbufferSurface", "PPPP"}, {"eglCreateWindowSurface", "PPPPP"}, {"eglDestroyContext", "IPP"},
+    {"eglDestroySurface", "IPP"}, {"eglGetConfigAttrib", "IPPIP"}, {"eglGetConfigs", "IPPIP"},
+    {"eglGetCurrentContext", "P"}, {"eglGetCurrentDisplay", "P"}, {"eglGetCurrentSurface", "PI"},
+    {"eglGetDisplay", "PP"}, {"eglGetError", "I"}, {"eglInitialize", "IPPP"}, {"eglMakeCurrent", "IPPPP"},
+    {"eglQueryAPI", "I"}, {"eglQueryContext", "IPPIP"}, {"eglQueryString", "PPI"}, {"eglQuerySurface", "IPPIP"},
+    {"eglReleaseThread", "I"}, {"eglSurfaceAttrib", "IPPII"}, {"eglSwapBuffers", "IPP"}, {"eglSwapInterval", "IPI"},
+    {"eglTerminate", "IP"}, {"eglWaitClient", "I"}, {"eglWaitGL", "I"}, {"eglWaitNative", "II"},
+    #include "gles-core.inc"
+  };
+  for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
+    if (strcmp(table[i].name, name)) continue;
+    void *address = atomic_load(&table[i].address);
+    if (address) return address;
+    JNIEnv *env = env_for_call();
+    if (!env) return NULL;
+    jstring symbol = (*env)->NewStringUTF(env, name);
+    jstring signature = symbol ? (*env)->NewStringUTF(env, table[i].signature) : NULL;
+    jlong bits = signature ? (*env)->CallStaticLongMethod(env, egl_helper, m_gl_resolve, symbol, signature) : 0;
+    if (symbol) (*env)->DeleteLocalRef(env, symbol);
+    if (signature) (*env)->DeleteLocalRef(env, signature);
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionDescribe(env);
+      return NULL;
+    }
+    address = (void *)(uintptr_t)bits;
+    if (address) atomic_store(&table[i].address, address);
+    return address;
+  }
   return NULL;
 }

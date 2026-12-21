@@ -44,7 +44,8 @@ project forward. The linked issues track current work and discussion.
 
 With `--gles on`, Java OpenGL ES (GLES) draws through ANGLE on Metal on a Mac and Mesa in Linux CI.
 Android views can display these frames, and native code can post CPU buffers through `ANativeWindow`.
-Apps rendering with C or C++ EGL still need native context creation and GPU frame presentation.
+Native C and C++ code can also create a basic EGL window surface and present core GLES 3.0 frames. Engine-specific
+extensions, app lifecycle and performance still need acceptance.
 
 | Milestone | What proves it works |
 |---|---|

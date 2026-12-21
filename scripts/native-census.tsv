@@ -911,18 +911,18 @@ dup	c	host-same	host-same
 dup2	c	shim	shim
 dup3	c	shim	shim
 duplocale	c	host-same	host-same
-eglBindAPI	EGL	missing	missing
+eglBindAPI	EGL	shim	shim
 eglBindTexImage	EGL	missing	missing
-eglChooseConfig	EGL	missing	missing
+eglChooseConfig	EGL	shim	shim
 eglClientWaitSync	EGL	missing	missing
 eglClientWaitSyncKHR	EGL	missing	missing
 eglCopyBuffers	EGL	missing	missing
-eglCreateContext	EGL	missing	missing
+eglCreateContext	EGL	shim	shim
 eglCreateImage	EGL	missing	missing
 eglCreateImageKHR	EGL	missing	missing
 eglCreateNativeClientBufferANDROID	EGL	missing	missing
 eglCreatePbufferFromClientBuffer	EGL	missing	missing
-eglCreatePbufferSurface	EGL	missing	missing
+eglCreatePbufferSurface	EGL	shim	shim
 eglCreatePixmapSurface	EGL	missing	missing
 eglCreatePlatformPixmapSurface	EGL	missing	missing
 eglCreatePlatformWindowSurface	EGL	missing	missing
@@ -931,57 +931,57 @@ eglCreateStreamKHR	EGL	missing	missing
 eglCreateStreamProducerSurfaceKHR	EGL	missing	missing
 eglCreateSync	EGL	missing	missing
 eglCreateSyncKHR	EGL	missing	missing
-eglCreateWindowSurface	EGL	missing	missing
-eglDestroyContext	EGL	missing	missing
+eglCreateWindowSurface	EGL	shim	shim
+eglDestroyContext	EGL	shim	shim
 eglDestroyImage	EGL	missing	missing
 eglDestroyImageKHR	EGL	missing	missing
 eglDestroyStreamKHR	EGL	missing	missing
-eglDestroySurface	EGL	missing	missing
+eglDestroySurface	EGL	shim	shim
 eglDestroySync	EGL	missing	missing
 eglDestroySyncKHR	EGL	missing	missing
-eglGetConfigAttrib	EGL	missing	missing
-eglGetConfigs	EGL	missing	missing
+eglGetConfigAttrib	EGL	shim	shim
+eglGetConfigs	EGL	shim	shim
 eglGetCurrentContext	EGL	shim	shim
-eglGetCurrentDisplay	EGL	missing	missing
-eglGetCurrentSurface	EGL	missing	missing
-eglGetDisplay	EGL	missing	missing
-eglGetError	EGL	missing	missing
+eglGetCurrentDisplay	EGL	shim	shim
+eglGetCurrentSurface	EGL	shim	shim
+eglGetDisplay	EGL	shim	shim
+eglGetError	EGL	shim	shim
 eglGetNativeClientBufferANDROID	EGL	missing	missing
 eglGetPlatformDisplay	EGL	missing	missing
-eglGetProcAddress	EGL	missing	missing
+eglGetProcAddress	EGL	shim	shim
 eglGetStreamFileDescriptorKHR	EGL	missing	missing
 eglGetSyncAttrib	EGL	missing	missing
 eglGetSyncAttribKHR	EGL	missing	missing
 eglGetSystemTimeFrequencyNV	EGL	missing	missing
 eglGetSystemTimeNV	EGL	missing	missing
-eglInitialize	EGL	missing	missing
+eglInitialize	EGL	shim	shim
 eglLockSurfaceKHR	EGL	missing	missing
-eglMakeCurrent	EGL	missing	missing
+eglMakeCurrent	EGL	shim	shim
 eglPresentationTimeANDROID	EGL	missing	missing
-eglQueryAPI	EGL	missing	missing
-eglQueryContext	EGL	missing	missing
+eglQueryAPI	EGL	shim	shim
+eglQueryContext	EGL	shim	shim
 eglQueryStreamKHR	EGL	missing	missing
 eglQueryStreamTimeKHR	EGL	missing	missing
 eglQueryStreamu64KHR	EGL	missing	missing
-eglQueryString	EGL	missing	missing
-eglQuerySurface	EGL	missing	missing
+eglQueryString	EGL	shim	shim
+eglQuerySurface	EGL	shim	shim
 eglReleaseTexImage	EGL	missing	missing
-eglReleaseThread	EGL	missing	missing
+eglReleaseThread	EGL	shim	shim
 eglSetDamageRegionKHR	EGL	missing	missing
 eglSignalSyncKHR	EGL	missing	missing
 eglStreamAttribKHR	EGL	missing	missing
 eglStreamConsumerAcquireKHR	EGL	missing	missing
 eglStreamConsumerGLTextureExternalKHR	EGL	missing	missing
 eglStreamConsumerReleaseKHR	EGL	missing	missing
-eglSurfaceAttrib	EGL	missing	missing
-eglSwapBuffers	EGL	missing	missing
+eglSurfaceAttrib	EGL	shim	shim
+eglSwapBuffers	EGL	shim	shim
 eglSwapBuffersWithDamageKHR	EGL	missing	missing
-eglSwapInterval	EGL	missing	missing
-eglTerminate	EGL	missing	missing
+eglSwapInterval	EGL	shim	shim
+eglTerminate	EGL	shim	shim
 eglUnlockSurfaceKHR	EGL	missing	missing
-eglWaitClient	EGL	missing	missing
-eglWaitGL	EGL	missing	missing
-eglWaitNative	EGL	missing	missing
+eglWaitClient	EGL	shim	shim
+eglWaitGL	EGL	shim	shim
+eglWaitNative	EGL	shim	shim
 eglWaitSync	EGL	missing	missing
 eglWaitSyncKHR	EGL	missing	missing
 endgrent	c	host-differs	host-differs		the Mac's or the image's user database (getpwuid, getpwnam, getgrgid and getgrnam are shims)
@@ -1275,70 +1275,70 @@ getwc	c	shim	shim
 getwchar	c	host-same	host-same
 getxattr	c	host-differs	host-same	mac: long (char const*, char const*, void*, unsigned long) against long (char const*, char const*, void*, unsigned long, unsigned int, int)	Mac: macOS has more arguments (a position, options)
 glActiveShaderProgram	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glActiveTexture	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glActiveTexture	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glAlphaFunc	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glAlphaFuncx	GLESv1_CM	missing	missing
 glAlphaFuncxOES	GLESv1_CM	missing	missing
-glAttachShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glAttachShader	GLESv2,GLESv3	shim	shim
 glBeginPerfMonitorAMD	GLESv2	missing	missing
-glBeginQuery	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBeginTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindAttribLocation	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindBuffer	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindBufferBase	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindBufferRange	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindFramebuffer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBeginQuery	GLESv3	shim	shim
+glBeginTransformFeedback	GLESv3	shim	shim
+glBindAttribLocation	GLESv2,GLESv3	shim	shim
+glBindBuffer	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glBindBufferBase	GLESv3	shim	shim
+glBindBufferRange	GLESv3	shim	shim
+glBindFramebuffer	GLESv2,GLESv3	shim	shim
 glBindFramebufferOES	GLESv1_CM	missing	missing
 glBindImageTexture	GLESv3	missing	missing
 glBindProgramPipeline	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindRenderbuffer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBindRenderbuffer	GLESv2,GLESv3	shim	shim
 glBindRenderbufferOES	GLESv1_CM	missing	missing
-glBindSampler	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindTexture	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBindVertexArray	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBindSampler	GLESv3	shim	shim
+glBindTexture	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glBindTransformFeedback	GLESv3	shim	shim
+glBindVertexArray	GLESv3	shim	shim
 glBindVertexArrayOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
 glBindVertexBuffer	GLESv3	missing	missing
 glBlendBarrier	GLESv3	missing	missing
 glBlendBarrierKHR	GLESv3	missing	missing
-glBlendColor	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBlendEquation	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBlendColor	GLESv2,GLESv3	shim	shim
+glBlendEquation	GLESv2,GLESv3	shim	shim
 glBlendEquationOES	GLESv1_CM	missing	missing
-glBlendEquationSeparate	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBlendEquationSeparate	GLESv2,GLESv3	shim	shim
 glBlendEquationSeparateOES	GLESv1_CM	missing	missing
 glBlendEquationSeparatei	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glBlendEquationSeparateiEXT	GLESv3	missing	missing
 glBlendEquationi	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glBlendEquationiEXT	GLESv3	missing	missing
-glBlendFunc	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBlendFuncSeparate	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBlendFunc	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glBlendFuncSeparate	GLESv2,GLESv3	shim	shim
 glBlendFuncSeparateOES	GLESv1_CM	missing	missing
 glBlendFuncSeparatei	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glBlendFuncSeparateiEXT	GLESv3	missing	missing
 glBlendFunci	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glBlendFunciEXT	GLESv3	missing	missing
-glBlitFramebuffer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glBufferData	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBlitFramebuffer	GLESv3	shim	shim
+glBufferData	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glBufferStorageEXT	GLESv3	missing	missing
 glBufferStorageExternalEXT	GLESv3	missing	missing
-glBufferSubData	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCheckFramebufferStatus	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glBufferSubData	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glCheckFramebufferStatus	GLESv2,GLESv3	shim	shim
 glCheckFramebufferStatusOES	GLESv1_CM	missing	missing
-glClear	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClearBufferfi	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClearBufferfv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClearBufferiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClearBufferuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClearColor	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glClear	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glClearBufferfi	GLESv3	shim	shim
+glClearBufferfv	GLESv3	shim	shim
+glClearBufferiv	GLESv3	shim	shim
+glClearBufferuiv	GLESv3	shim	shim
+glClearColor	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glClearColorx	GLESv1_CM	missing	missing
 glClearColorxOES	GLESv1_CM	missing	missing
-glClearDepthf	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glClearDepthf	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glClearDepthfOES	GLESv1_CM	missing	missing
 glClearDepthx	GLESv1_CM	missing	missing
 glClearDepthxOES	GLESv1_CM	missing	missing
-glClearStencil	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glClearStencil	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glClientActiveTexture	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glClientWaitSync	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glClientWaitSync	GLESv3	shim	shim
 glClipPlanef	GLESv1_CM	missing	missing
 glClipPlanefIMG	GLESv1_CM	missing	missing
 glClipPlanefOES	GLESv1_CM	missing	missing
@@ -1349,31 +1349,31 @@ glColor4f	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL co
 glColor4ub	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glColor4x	GLESv1_CM	missing	missing
 glColor4xOES	GLESv1_CM	missing	missing
-glColorMask	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glColorMask	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glColorMaski	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glColorMaskiEXT	GLESv3	missing	missing
 glColorPointer	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glColorPointerBounds	GLESv1_CM	missing	missing
-glCompileShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCompressedTexImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCompressedTexImage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCompileShader	GLESv2,GLESv3	shim	shim
+glCompressedTexImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glCompressedTexImage3D	GLESv3	shim	shim
 glCompressedTexImage3DOES	GLESv2,GLESv3	missing	missing
-glCompressedTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCompressedTexSubImage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCompressedTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glCompressedTexSubImage3D	GLESv3	shim	shim
 glCompressedTexSubImage3DOES	GLESv2,GLESv3	missing	missing
-glCopyBufferSubData	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCopyBufferSubData	GLESv3	shim	shim
 glCopyImageSubData	GLESv3	missing	missing
 glCopyImageSubDataEXT	GLESv3	missing	missing
-glCopyTexImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCopyTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCopyTexSubImage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCopyTexImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glCopyTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glCopyTexSubImage3D	GLESv3	shim	shim
 glCopyTexSubImage3DOES	GLESv2,GLESv3	missing	missing
 glCoverageMaskNV	GLESv2	missing	missing
 glCoverageOperationNV	GLESv2	missing	missing
-glCreateProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCreateShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCreateProgram	GLESv2,GLESv3	shim	shim
+glCreateShader	GLESv2,GLESv3	shim	shim
 glCreateShaderProgramv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glCullFace	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glCullFace	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glCurrentPaletteMatrixOES	GLESv1_CM	missing	missing
 glDebugMessageCallback	GLESv3	missing	missing
 glDebugMessageCallbackKHR	GLESv3	missing	missing
@@ -1381,49 +1381,49 @@ glDebugMessageControl	GLESv3	missing	missing
 glDebugMessageControlKHR	GLESv3	missing	missing
 glDebugMessageInsert	GLESv3	missing	missing
 glDebugMessageInsertKHR	GLESv3	missing	missing
-glDeleteBuffers	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDeleteBuffers	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glDeleteFencesNV	GLESv1_CM,GLESv2	missing	missing
-glDeleteFramebuffers	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDeleteFramebuffers	GLESv2,GLESv3	shim	shim
 glDeleteFramebuffersOES	GLESv1_CM	missing	missing
 glDeletePerfMonitorsAMD	GLESv2	missing	missing
-glDeleteProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDeleteProgram	GLESv2,GLESv3	shim	shim
 glDeleteProgramPipelines	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteQueries	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteRenderbuffers	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDeleteQueries	GLESv3	shim	shim
+glDeleteRenderbuffers	GLESv2,GLESv3	shim	shim
 glDeleteRenderbuffersOES	GLESv1_CM	missing	missing
-glDeleteSamplers	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteSync	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteTextures	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteTransformFeedbacks	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDeleteVertexArrays	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDeleteSamplers	GLESv3	shim	shim
+glDeleteShader	GLESv2,GLESv3	shim	shim
+glDeleteSync	GLESv3	shim	shim
+glDeleteTextures	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glDeleteTransformFeedbacks	GLESv3	shim	shim
+glDeleteVertexArrays	GLESv3	shim	shim
 glDeleteVertexArraysOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
-glDepthFunc	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDepthMask	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDepthRangef	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDepthFunc	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glDepthMask	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glDepthRangef	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glDepthRangefOES	GLESv1_CM	missing	missing
 glDepthRangex	GLESv1_CM	missing	missing
 glDepthRangexOES	GLESv1_CM	missing	missing
-glDetachShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDisable	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDetachShader	GLESv2,GLESv3	shim	shim
+glDisable	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glDisableClientState	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glDisableDriverControlQCOM	GLESv1_CM,GLESv2	missing	missing
-glDisableVertexAttribArray	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDisableVertexAttribArray	GLESv2,GLESv3	shim	shim
 glDisablei	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glDisableiEXT	GLESv3	missing	missing
 glDiscardFramebufferEXT	GLESv1_CM,GLESv2	missing	missing
 glDispatchCompute	GLESv3	missing	missing
 glDispatchComputeIndirect	GLESv3	missing	missing
-glDrawArrays	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDrawArrays	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glDrawArraysIndirect	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDrawArraysInstanced	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDrawBuffers	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDrawElements	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDrawArraysInstanced	GLESv3	shim	shim
+glDrawBuffers	GLESv3	shim	shim
+glDrawElements	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glDrawElementsBaseVertex	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glDrawElementsIndirect	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDrawElementsInstanced	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDrawElementsInstanced	GLESv3	shim	shim
 glDrawElementsInstancedBaseVertex	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glDrawRangeElements	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glDrawRangeElements	GLESv3	shim	shim
 glDrawRangeElementsBaseVertex	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glDrawTexfOES	GLESv1_CM	missing	missing
 glDrawTexfvOES	GLESv1_CM	missing	missing
@@ -1436,16 +1436,16 @@ glDrawTexxvOES	GLESv1_CM	missing	missing
 glEGLImageTargetRenderbufferStorageOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
 glEGLImageTargetTexStorageEXT	GLESv3	missing	missing
 glEGLImageTargetTexture2DOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
-glEnable	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glEnable	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glEnableClientState	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glEnableDriverControlQCOM	GLESv1_CM,GLESv2	missing	missing
-glEnableVertexAttribArray	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glEnableVertexAttribArray	GLESv2,GLESv3	shim	shim
 glEnablei	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glEnableiEXT	GLESv3	missing	missing
 glEndPerfMonitorAMD	GLESv2	missing	missing
-glEndQuery	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glEndQuery	GLESv3	shim	shim
 glEndTilingQCOM	GLESv1_CM,GLESv2	missing	missing
-glEndTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glEndTransformFeedback	GLESv3	shim	shim
 glExtGetBufferPointervQCOM	GLESv1_CM,GLESv2	missing	missing
 glExtGetBuffersQCOM	GLESv1_CM,GLESv2	missing	missing
 glExtGetFramebuffersQCOM	GLESv1_CM,GLESv2	missing	missing
@@ -1458,11 +1458,11 @@ glExtGetTexSubImageQCOM	GLESv1_CM,GLESv2	missing	missing
 glExtGetTexturesQCOM	GLESv1_CM,GLESv2	missing	missing
 glExtIsProgramBinaryQCOM	GLESv1_CM,GLESv2	missing	missing
 glExtTexObjectStateOverrideiQCOM	GLESv1_CM,GLESv2	missing	missing
-glFenceSync	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glFinish	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFenceSync	GLESv3	shim	shim
+glFinish	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glFinishFenceNV	GLESv1_CM,GLESv2	missing	missing
-glFlush	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glFlushMappedBufferRange	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFlush	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glFlushMappedBufferRange	GLESv3	shim	shim
 glFogf	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glFogfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glFogx	GLESv1_CM	missing	missing
@@ -1470,51 +1470,51 @@ glFogxOES	GLESv1_CM	missing	missing
 glFogxv	GLESv1_CM	missing	missing
 glFogxvOES	GLESv1_CM	missing	missing
 glFramebufferParameteri	GLESv3	missing	missing
-glFramebufferRenderbuffer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFramebufferRenderbuffer	GLESv2,GLESv3	shim	shim
 glFramebufferRenderbufferOES	GLESv1_CM	missing	missing
 glFramebufferTexture	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glFramebufferTexture2D	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFramebufferTexture2D	GLESv2,GLESv3	shim	shim
 glFramebufferTexture2DMultisampleEXT	GLESv2,GLESv3	missing	missing
 glFramebufferTexture2DMultisampleIMG	GLESv1_CM,GLESv2	missing	missing
 glFramebufferTexture2DOES	GLESv1_CM	missing	missing
 glFramebufferTexture3DOES	GLESv2,GLESv3	missing	missing
 glFramebufferTextureEXT	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glFramebufferTextureLayer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFramebufferTextureLayer	GLESv3	shim	shim
 glFramebufferTextureMultisampleMultiviewOVR	GLESv3	missing	missing
 glFramebufferTextureMultiviewOVR	GLESv3	missing	missing
-glFrontFace	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glFrontFace	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glFrustumf	GLESv1_CM	missing	missing
 glFrustumfOES	GLESv1_CM	missing	missing
 glFrustumx	GLESv1_CM	missing	missing
 glFrustumxOES	GLESv1_CM	missing	missing
-glGenBuffers	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGenBuffers	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glGenFencesNV	GLESv1_CM,GLESv2	missing	missing
-glGenFramebuffers	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGenFramebuffers	GLESv2,GLESv3	shim	shim
 glGenFramebuffersOES	GLESv1_CM	missing	missing
 glGenPerfMonitorsAMD	GLESv2	missing	missing
 glGenProgramPipelines	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGenQueries	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGenRenderbuffers	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGenQueries	GLESv3	shim	shim
+glGenRenderbuffers	GLESv2,GLESv3	shim	shim
 glGenRenderbuffersOES	GLESv1_CM	missing	missing
-glGenSamplers	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGenTextures	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGenTransformFeedbacks	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGenVertexArrays	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGenSamplers	GLESv3	shim	shim
+glGenTextures	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGenTransformFeedbacks	GLESv3	shim	shim
+glGenVertexArrays	GLESv3	shim	shim
 glGenVertexArraysOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
-glGenerateMipmap	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGenerateMipmap	GLESv2,GLESv3	shim	shim
 glGenerateMipmapOES	GLESv1_CM	missing	missing
-glGetActiveAttrib	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetActiveUniform	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetActiveUniformBlockName	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetActiveUniformBlockiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetActiveUniformsiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetAttachedShaders	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetAttribLocation	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetActiveAttrib	GLESv2,GLESv3	shim	shim
+glGetActiveUniform	GLESv2,GLESv3	shim	shim
+glGetActiveUniformBlockName	GLESv3	shim	shim
+glGetActiveUniformBlockiv	GLESv3	shim	shim
+glGetActiveUniformsiv	GLESv3	shim	shim
+glGetAttachedShaders	GLESv2,GLESv3	shim	shim
+glGetAttribLocation	GLESv2,GLESv3	shim	shim
 glGetBooleani_v	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetBooleanv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetBufferParameteri64v	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetBufferParameteriv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetBufferPointerv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetBooleanv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGetBufferParameteri64v	GLESv3	shim	shim
+glGetBufferParameteriv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGetBufferPointerv	GLESv3	shim	shim
 glGetBufferPointervOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
 glGetClipPlanef	GLESv1_CM	missing	missing
 glGetClipPlanefOES	GLESv1_CM	missing	missing
@@ -1524,21 +1524,21 @@ glGetDebugMessageLog	GLESv3	missing	missing
 glGetDebugMessageLogKHR	GLESv3	missing	missing
 glGetDriverControlStringQCOM	GLESv1_CM,GLESv2	missing	missing
 glGetDriverControlsQCOM	GLESv1_CM,GLESv2	missing	missing
-glGetError	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetError	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glGetFenceivNV	GLESv1_CM,GLESv2	missing	missing
 glGetFixedv	GLESv1_CM	missing	missing
 glGetFixedvOES	GLESv1_CM	missing	missing
-glGetFloatv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetFragDataLocation	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetFramebufferAttachmentParameteriv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetFloatv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGetFragDataLocation	GLESv3	shim	shim
+glGetFramebufferAttachmentParameteriv	GLESv2,GLESv3	shim	shim
 glGetFramebufferAttachmentParameterivOES	GLESv1_CM	missing	missing
 glGetFramebufferParameteriv	GLESv3	missing	missing
 glGetGraphicsResetStatus	GLESv3	missing	missing
-glGetInteger64i_v	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetInteger64v	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetIntegeri_v	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetIntegerv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetInternalformativ	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetInteger64i_v	GLESv3	shim	shim
+glGetInteger64v	GLESv3	shim	shim
+glGetIntegeri_v	GLESv3	shim	shim
+glGetIntegerv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGetInternalformativ	GLESv3	shim	shim
 glGetLightfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetLightxv	GLESv1_CM	missing	missing
 glGetLightxvOES	GLESv1_CM	missing	missing
@@ -1558,9 +1558,9 @@ glGetPerfMonitorGroupStringAMD	GLESv2	missing	missing
 glGetPerfMonitorGroupsAMD	GLESv2	missing	missing
 glGetPointerv	GLESv1_CM,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetPointervKHR	GLESv3	missing	missing
-glGetProgramBinary	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetProgramBinary	GLESv3	shim	shim
 glGetProgramBinaryOES	GLESv2,GLESv3	missing	missing
-glGetProgramInfoLog	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetProgramInfoLog	GLESv2,GLESv3	shim	shim
 glGetProgramInterfaceiv	GLESv3	missing	missing
 glGetProgramPipelineInfoLog	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetProgramPipelineiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
@@ -1568,24 +1568,24 @@ glGetProgramResourceIndex	GLESv3	missing	missing
 glGetProgramResourceLocation	GLESv3	missing	missing
 glGetProgramResourceName	GLESv3	missing	missing
 glGetProgramResourceiv	GLESv3	missing	missing
-glGetProgramiv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetQueryObjectuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetQueryiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetRenderbufferParameteriv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetProgramiv	GLESv2,GLESv3	shim	shim
+glGetQueryObjectuiv	GLESv3	shim	shim
+glGetQueryiv	GLESv3	shim	shim
+glGetRenderbufferParameteriv	GLESv2,GLESv3	shim	shim
 glGetRenderbufferParameterivOES	GLESv1_CM	missing	missing
 glGetSamplerParameterIiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetSamplerParameterIivEXT	GLESv3	missing	missing
 glGetSamplerParameterIuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetSamplerParameterIuivEXT	GLESv3	missing	missing
-glGetSamplerParameterfv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetSamplerParameteriv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetShaderInfoLog	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetShaderPrecisionFormat	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetShaderSource	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetShaderiv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetSamplerParameterfv	GLESv3	shim	shim
+glGetSamplerParameteriv	GLESv3	shim	shim
+glGetShaderInfoLog	GLESv2,GLESv3	shim	shim
+glGetShaderPrecisionFormat	GLESv2,GLESv3	shim	shim
+glGetShaderSource	GLESv2,GLESv3	shim	shim
+glGetShaderiv	GLESv2,GLESv3	shim	shim
 glGetString	GLESv1_CM,GLESv2,GLESv3	shim	shim
-glGetStringi	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetSynciv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetStringi	GLESv3	shim	shim
+glGetSynciv	GLESv3	shim	shim
 glGetTexEnvfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetTexEnviv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetTexEnvxv	GLESv1_CM	missing	missing
@@ -1599,46 +1599,46 @@ glGetTexParameterIiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs 
 glGetTexParameterIivEXT	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetTexParameterIuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glGetTexParameterIuivEXT	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetTexParameterfv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetTexParameteriv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetTexParameterfv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glGetTexParameteriv	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glGetTexParameterxv	GLESv1_CM	missing	missing
 glGetTexParameterxvOES	GLESv1_CM	missing	missing
-glGetTransformFeedbackVarying	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformBlockIndex	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformIndices	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformLocation	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformfv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformiv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetUniformuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetVertexAttribIiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetVertexAttribIuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetVertexAttribPointerv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetVertexAttribfv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glGetVertexAttribiv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glGetTransformFeedbackVarying	GLESv3	shim	shim
+glGetUniformBlockIndex	GLESv3	shim	shim
+glGetUniformIndices	GLESv3	shim	shim
+glGetUniformLocation	GLESv2,GLESv3	shim	shim
+glGetUniformfv	GLESv2,GLESv3	shim	shim
+glGetUniformiv	GLESv2,GLESv3	shim	shim
+glGetUniformuiv	GLESv3	shim	shim
+glGetVertexAttribIiv	GLESv3	shim	shim
+glGetVertexAttribIuiv	GLESv3	shim	shim
+glGetVertexAttribPointerv	GLESv2,GLESv3	shim	shim
+glGetVertexAttribfv	GLESv2,GLESv3	shim	shim
+glGetVertexAttribiv	GLESv2,GLESv3	shim	shim
 glGetnUniformfv	GLESv3	missing	missing
 glGetnUniformiv	GLESv3	missing	missing
 glGetnUniformuiv	GLESv3	missing	missing
-glHint	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glInvalidateFramebuffer	GLESv3	missing	missing
-glInvalidateSubFramebuffer	GLESv3	missing	missing
-glIsBuffer	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsEnabled	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glHint	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glInvalidateFramebuffer	GLESv3	shim	shim
+glInvalidateSubFramebuffer	GLESv3	shim	shim
+glIsBuffer	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glIsEnabled	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glIsEnabledi	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glIsEnablediEXT	GLESv3	missing	missing
 glIsFenceNV	GLESv1_CM,GLESv2	missing	missing
-glIsFramebuffer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glIsFramebuffer	GLESv2,GLESv3	shim	shim
 glIsFramebufferOES	GLESv1_CM	missing	missing
-glIsProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glIsProgram	GLESv2,GLESv3	shim	shim
 glIsProgramPipeline	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsQuery	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsRenderbuffer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glIsQuery	GLESv3	shim	shim
+glIsRenderbuffer	GLESv2,GLESv3	shim	shim
 glIsRenderbufferOES	GLESv1_CM	missing	missing
-glIsSampler	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsShader	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsSync	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsTexture	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glIsVertexArray	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glIsSampler	GLESv3	shim	shim
+glIsShader	GLESv2,GLESv3	shim	shim
+glIsSync	GLESv3	shim	shim
+glIsTexture	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glIsTransformFeedback	GLESv3	shim	shim
+glIsVertexArray	GLESv3	shim	shim
 glIsVertexArrayOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
 glLightModelf	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glLightModelfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
@@ -1652,10 +1652,10 @@ glLightx	GLESv1_CM	missing	missing
 glLightxOES	GLESv1_CM	missing	missing
 glLightxv	GLESv1_CM	missing	missing
 glLightxvOES	GLESv1_CM	missing	missing
-glLineWidth	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glLineWidth	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glLineWidthx	GLESv1_CM	missing	missing
 glLineWidthxOES	GLESv1_CM	missing	missing
-glLinkProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glLinkProgram	GLESv2,GLESv3	shim	shim
 glLoadIdentity	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glLoadMatrixf	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glLoadMatrixx	GLESv1_CM	missing	missing
@@ -1663,7 +1663,7 @@ glLoadMatrixxOES	GLESv1_CM	missing	missing
 glLoadPaletteFromModelViewMatrixOES	GLESv1_CM	missing	missing
 glLogicOp	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glMapBufferOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
-glMapBufferRange	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glMapBufferRange	GLESv3	shim	shim
 glMaterialf	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glMaterialfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glMaterialx	GLESv1_CM	missing	missing
@@ -1700,8 +1700,8 @@ glOrthox	GLESv1_CM	missing	missing
 glOrthoxOES	GLESv1_CM	missing	missing
 glPatchParameteri	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glPatchParameteriEXT	GLESv3	missing	missing
-glPauseTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glPixelStorei	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glPauseTransformFeedback	GLESv3	shim	shim
+glPixelStorei	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glPointParameterf	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glPointParameterfv	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glPointParameterx	GLESv1_CM	missing	missing
@@ -1713,7 +1713,7 @@ glPointSizePointerOES	GLESv1_CM	missing	missing
 glPointSizePointerOESBounds	GLESv1_CM	missing	missing
 glPointSizex	GLESv1_CM	missing	missing
 glPointSizexOES	GLESv1_CM	missing	missing
-glPolygonOffset	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glPolygonOffset	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glPolygonOffsetx	GLESv1_CM	missing	missing
 glPolygonOffsetxOES	GLESv1_CM	missing	missing
 glPopDebugGroup	GLESv3	missing	missing
@@ -1721,9 +1721,9 @@ glPopDebugGroupKHR	GLESv3	missing	missing
 glPopMatrix	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glPrimitiveBoundingBox	GLESv3	missing	missing
 glPrimitiveBoundingBoxEXT	GLESv3	missing	missing
-glProgramBinary	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glProgramBinary	GLESv3	shim	shim
 glProgramBinaryOES	GLESv2,GLESv3	missing	missing
-glProgramParameteri	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glProgramParameteri	GLESv3	shim	shim
 glProgramUniform1f	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glProgramUniform1fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glProgramUniform1i	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
@@ -1761,20 +1761,20 @@ glPushDebugGroup	GLESv3	missing	missing
 glPushDebugGroupKHR	GLESv3	missing	missing
 glPushMatrix	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glQueryMatrixxOES	GLESv1_CM	missing	missing
-glReadBuffer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glReadPixels	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glReadBuffer	GLESv3	shim	shim
+glReadPixels	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glReadnPixels	GLESv3	missing	missing
-glReleaseShaderCompiler	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glRenderbufferStorage	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glRenderbufferStorageMultisample	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glReleaseShaderCompiler	GLESv2,GLESv3	shim	shim
+glRenderbufferStorage	GLESv2,GLESv3	shim	shim
+glRenderbufferStorageMultisample	GLESv3	shim	shim
 glRenderbufferStorageMultisampleEXT	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glRenderbufferStorageMultisampleIMG	GLESv1_CM,GLESv2	missing	missing
 glRenderbufferStorageOES	GLESv1_CM	missing	missing
-glResumeTransformFeedback	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glResumeTransformFeedback	GLESv3	shim	shim
 glRotatef	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glRotatex	GLESv1_CM	missing	missing
 glRotatexOES	GLESv1_CM	missing	missing
-glSampleCoverage	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glSampleCoverage	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glSampleCoveragex	GLESv1_CM	missing	missing
 glSampleCoveragexOES	GLESv1_CM	missing	missing
 glSampleMaski	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
@@ -1782,26 +1782,26 @@ glSamplerParameterIiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs
 glSamplerParameterIivEXT	GLESv3	missing	missing
 glSamplerParameterIuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glSamplerParameterIuivEXT	GLESv3	missing	missing
-glSamplerParameterf	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glSamplerParameterfv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glSamplerParameteri	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glSamplerParameteriv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glSamplerParameterf	GLESv3	shim	shim
+glSamplerParameterfv	GLESv3	shim	shim
+glSamplerParameteri	GLESv3	shim	shim
+glSamplerParameteriv	GLESv3	shim	shim
 glScalef	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glScalex	GLESv1_CM	missing	missing
 glScalexOES	GLESv1_CM	missing	missing
-glScissor	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glScissor	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glSelectPerfMonitorCountersAMD	GLESv2	missing	missing
 glSetFenceNV	GLESv1_CM,GLESv2	missing	missing
 glShadeModel	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glShaderBinary	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glShaderSource	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glShaderBinary	GLESv2,GLESv3	shim	shim
+glShaderSource	GLESv2,GLESv3	shim	shim
 glStartTilingQCOM	GLESv1_CM,GLESv2	missing	missing
-glStencilFunc	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glStencilFuncSeparate	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glStencilMask	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glStencilMaskSeparate	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glStencilOp	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glStencilOpSeparate	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glStencilFunc	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glStencilFuncSeparate	GLESv2,GLESv3	shim	shim
+glStencilMask	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glStencilMaskSeparate	GLESv2,GLESv3	shim	shim
+glStencilOp	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glStencilOpSeparate	GLESv2,GLESv3	shim	shim
 glTestFenceNV	GLESv1_CM,GLESv2	missing	missing
 glTexBuffer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glTexBufferEXT	GLESv3	missing	missing
@@ -1823,96 +1823,96 @@ glTexGeniOES	GLESv1_CM	missing	missing
 glTexGenivOES	GLESv1_CM	missing	missing
 glTexGenxOES	GLESv1_CM	missing	missing
 glTexGenxvOES	GLESv1_CM	missing	missing
-glTexImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexImage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTexImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glTexImage3D	GLESv3	shim	shim
 glTexImage3DOES	GLESv2,GLESv3	missing	missing
 glTexParameterIiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glTexParameterIivEXT	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glTexParameterIuiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glTexParameterIuivEXT	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexParameterf	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexParameterfv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexParameteri	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexParameteriv	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTexParameterf	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glTexParameterfv	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glTexParameteri	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glTexParameteriv	GLESv1_CM,GLESv2,GLESv3	shim	shim
 glTexParameterx	GLESv1_CM	missing	missing
 glTexParameterxOES	GLESv1_CM	missing	missing
 glTexParameterxv	GLESv1_CM	missing	missing
 glTexParameterxvOES	GLESv1_CM	missing	missing
-glTexStorage2D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTexStorage2D	GLESv3	shim	shim
 glTexStorage2DMultisample	GLESv3	missing	missing
-glTexStorage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTexStorage3D	GLESv3	shim	shim
 glTexStorage3DMultisample	GLESv3	missing	missing
 glTexStorage3DMultisampleOES	GLESv3	missing	missing
-glTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glTexSubImage3D	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTexSubImage2D	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glTexSubImage3D	GLESv3	shim	shim
 glTexSubImage3DOES	GLESv2,GLESv3	missing	missing
-glTransformFeedbackVaryings	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glTransformFeedbackVaryings	GLESv3	shim	shim
 glTranslatef	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glTranslatex	GLESv1_CM	missing	missing
 glTranslatexOES	GLESv1_CM	missing	missing
-glUniform1f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform1fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform1i	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform1iv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform1ui	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform1uiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2i	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2iv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2ui	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform2uiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3i	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3iv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3ui	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform3uiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4i	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4iv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4ui	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniform4uiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformBlockBinding	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix2fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix2x3fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix2x4fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix3fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix3x2fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix3x4fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix4fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix4x2fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUniformMatrix4x3fv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glUnmapBuffer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glUniform1f	GLESv2,GLESv3	shim	shim
+glUniform1fv	GLESv2,GLESv3	shim	shim
+glUniform1i	GLESv2,GLESv3	shim	shim
+glUniform1iv	GLESv2,GLESv3	shim	shim
+glUniform1ui	GLESv3	shim	shim
+glUniform1uiv	GLESv3	shim	shim
+glUniform2f	GLESv2,GLESv3	shim	shim
+glUniform2fv	GLESv2,GLESv3	shim	shim
+glUniform2i	GLESv2,GLESv3	shim	shim
+glUniform2iv	GLESv2,GLESv3	shim	shim
+glUniform2ui	GLESv3	shim	shim
+glUniform2uiv	GLESv3	shim	shim
+glUniform3f	GLESv2,GLESv3	shim	shim
+glUniform3fv	GLESv2,GLESv3	shim	shim
+glUniform3i	GLESv2,GLESv3	shim	shim
+glUniform3iv	GLESv2,GLESv3	shim	shim
+glUniform3ui	GLESv3	shim	shim
+glUniform3uiv	GLESv3	shim	shim
+glUniform4f	GLESv2,GLESv3	shim	shim
+glUniform4fv	GLESv2,GLESv3	shim	shim
+glUniform4i	GLESv2,GLESv3	shim	shim
+glUniform4iv	GLESv2,GLESv3	shim	shim
+glUniform4ui	GLESv3	shim	shim
+glUniform4uiv	GLESv3	shim	shim
+glUniformBlockBinding	GLESv3	shim	shim
+glUniformMatrix2fv	GLESv2,GLESv3	shim	shim
+glUniformMatrix2x3fv	GLESv3	shim	shim
+glUniformMatrix2x4fv	GLESv3	shim	shim
+glUniformMatrix3fv	GLESv2,GLESv3	shim	shim
+glUniformMatrix3x2fv	GLESv3	shim	shim
+glUniformMatrix3x4fv	GLESv3	shim	shim
+glUniformMatrix4fv	GLESv2,GLESv3	shim	shim
+glUniformMatrix4x2fv	GLESv3	shim	shim
+glUniformMatrix4x3fv	GLESv3	shim	shim
+glUnmapBuffer	GLESv3	shim	shim
 glUnmapBufferOES	GLESv1_CM,GLESv2,GLESv3	missing	missing
-glUseProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glUseProgram	GLESv2,GLESv3	shim	shim
 glUseProgramStages	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glValidateProgram	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glValidateProgram	GLESv2,GLESv3	shim	shim
 glValidateProgramPipeline	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib1f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib1fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib2f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib2fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib3f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib3fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib4f	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttrib4fv	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glVertexAttrib1f	GLESv2,GLESv3	shim	shim
+glVertexAttrib1fv	GLESv2,GLESv3	shim	shim
+glVertexAttrib2f	GLESv2,GLESv3	shim	shim
+glVertexAttrib2fv	GLESv2,GLESv3	shim	shim
+glVertexAttrib3f	GLESv2,GLESv3	shim	shim
+glVertexAttrib3fv	GLESv2,GLESv3	shim	shim
+glVertexAttrib4f	GLESv2,GLESv3	shim	shim
+glVertexAttrib4fv	GLESv2,GLESv3	shim	shim
 glVertexAttribBinding	GLESv3	missing	missing
-glVertexAttribDivisor	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glVertexAttribDivisor	GLESv3	shim	shim
 glVertexAttribFormat	GLESv3	missing	missing
-glVertexAttribI4i	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttribI4iv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttribI4ui	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttribI4uiv	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glVertexAttribI4i	GLESv3	shim	shim
+glVertexAttribI4iv	GLESv3	shim	shim
+glVertexAttribI4ui	GLESv3	shim	shim
+glVertexAttribI4uiv	GLESv3	shim	shim
 glVertexAttribIFormat	GLESv3	missing	missing
-glVertexAttribIPointer	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glVertexAttribPointer	GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glVertexAttribIPointer	GLESv3	shim	shim
+glVertexAttribPointer	GLESv2,GLESv3	shim	shim
 glVertexBindingDivisor	GLESv3	missing	missing
 glVertexPointer	GLESv1_CM	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
 glVertexPointerBounds	GLESv1_CM	missing	missing
-glViewport	GLESv1_CM,GLESv2,GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
-glWaitSync	GLESv3	host-differs	missing		desktop OpenGL's, which needs a CGL context: the app's EGL one never is (native/elfloader.h, issue 811)
+glViewport	GLESv1_CM,GLESv2,GLESv3	shim	shim
+glWaitSync	GLESv3	shim	shim
 glWeightPointerOES	GLESv1_CM	missing	missing
 glWeightPointerOESBounds	GLESv1_CM	missing	missing
 glob	c	shim	shim

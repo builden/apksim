@@ -152,12 +152,18 @@ public final class Gl {
   }
 
   private static MethodHandle handle(String name, String sig) {
-    SymbolLookup lib = name.startsWith("egl") ? egl : gles;
-    MemorySegment fn = lib.find(name).orElseThrow(() -> new UnsupportedOperationException("GLES has no " + name));
+    MemorySegment fn = library(name).find(name).orElseThrow(() -> new UnsupportedOperationException("GLES has no " + name));
+    return LINKER.downcallHandle(fn, descriptor(sig));
+  }
+
+  private static SymbolLookup library(String name) { return name.startsWith("egl") ? egl : gles; }
+
+  static boolean has(String name) { return on() && library(name).find(name).isPresent(); }
+
+  static FunctionDescriptor descriptor(String sig) {
     MemoryLayout[] params = new MemoryLayout[sig.length() - 1];
     for (int i = 1; i < sig.length(); i++) params[i - 1] = layout(sig.charAt(i));
-    FunctionDescriptor d = sig.charAt(0) == 'V' ? FunctionDescriptor.ofVoid(params) : FunctionDescriptor.of(layout(sig.charAt(0)), params);
-    return LINKER.downcallHandle(fn, d);
+    return sig.charAt(0) == 'V' ? FunctionDescriptor.ofVoid(params) : FunctionDescriptor.of(layout(sig.charAt(0)), params);
   }
 
   private static MemoryLayout layout(char c) {
