@@ -113,6 +113,17 @@ public final class Main extends Activity {
       case "no-library":
         System.loadLibrary("notintheapk");
         break;
+      case "jni-onload":
+        System.loadLibrary("onload_valid");
+        for (int attempt = 0; attempt < 2; attempt++) {
+          try {
+            System.loadLibrary("onload_invalid");
+            throw new AssertionError("invalid JNI_OnLoad accepted on attempt " + (attempt + 1));
+          } catch (UnsatisfiedLinkError expected) {
+            if (!expected.getMessage().contains("JNI_OnLoad")) throw expected;
+          }
+        }
+        break;
       case "syscall":
         say("syscall returned " + Native.syscall());
         break;

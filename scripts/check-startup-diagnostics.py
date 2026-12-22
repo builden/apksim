@@ -81,6 +81,13 @@ def check(out):
     assert crashed["milestones"]["java_libraries_loaded"] == ["libgapsfixture.so"], crashed
     assert not crashed["unfinished"], crashed
 
+    onload = diagnose("jni-onload", "gaps-fixture/gaps-fixture.apk", 0,
+                      "--feature", "gapsfixture.jni-onload", "--exit-after-first-frame")
+    assert onload["milestones"]["java_libraries_loaded"] == ["libonload_valid.so"], onload
+    results = [(e["module"], e["result"]) for e in onload["events"]
+               if e["stage"] == "jni-onload" and e["state"] == "end"]
+    assert results == [("libonload_valid.so", 0x00010004), ("libonload_invalid.so", 0x00010008)], results
+
     observed = diagnose("frame", apk, 0, "--exit-after-first-frame")
     stages = {e["stage"] for e in observed["events"]}
     assert {"activity-resumed", "first-frame", "native-surface-submitted"} <= stages, observed

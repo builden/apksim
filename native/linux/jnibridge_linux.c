@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "../elfloader.h"
+#include "../jni_onload.h"
 
 static JavaVM *vm;
 static char search[1024];
@@ -119,20 +120,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass
     (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/UnsatisfiedLinkError"), err);
     return 0;
   }
-  // Once per library, at its first load from Java, even when it came in earlier as another's dependency: ART keeps its
-  // own list of libraries System.load'ed and runs JNI_OnLoad for one not on it (fbjni registers its natives there).
-  if (java_load && !m->jni_onload_done) {
-    m->jni_onload_done = 1;
-    jint (*onload)(JavaVM *, void *) = elf_find(m, "JNI_OnLoad");
-    if (onload) {
-      jobject outer = onload_loader;
-      onload_loader = space ? loader : NULL;
-      startup_trace("jni-onload", "begin", m, (const void *)onload, NULL, 0);
-      jint version = onload(vm, NULL);
-      startup_trace("jni-onload", "end", m, (const void *)onload, NULL, version);
-      onload_loader = outer;
-    }
-  }
+  if (java_load && !jni_onload(env, vm, m, &onload_loader, space ? loader : NULL)) return 0;
   return (jlong)m;
 }
 

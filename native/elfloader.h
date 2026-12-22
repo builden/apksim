@@ -70,6 +70,7 @@ typedef struct Module {
   // JNI_OnLoad has run: at the app's first System.load/loadLibrary of this library, as ART runs it, whether or not
   // the library was already in the process as another's DT_NEEDED (the linker never runs it).
   int jni_onload_done;
+  int32_t jni_onload_version;
 } Module;
 
 // Bounds of the address range all loaded ELF code lives in; read by the JNI bridge's assembly.

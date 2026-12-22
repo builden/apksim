@@ -34,6 +34,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   ran only for a library not loaded yet: libfbjni, which React Native's libreactnative needs and `HybridData` then loads,
   never registered its natives (`UnsatisfiedLinkError: NativeRunnable.run()` on the JS thread). `onloadfixture.c` /
   `NativeLoaderTest.jniOnLoadRunsForALibraryFirstLoadedAsADependency`.
+  The Java load accepts JNI versions 1.2, 1.4 and 1.6, as Android 17 does. `JNI_ERR` and other versions throw
+  `UnsatisfiedLinkError`. A repeat in the same loader reports the failure again without calling `JNI_OnLoad` twice.
+  `check-startup-diagnostics.py` verifies both outcomes and which library reaches the Java load milestone.
 - `dlsym(RTLD_NEXT, name)` (bionic's handle -1) finds the next definition after the calling library, never its own
   (issue 875): `s_dlsym` takes the caller from its return address and `elf_find_next` searches the libraries loaded
   after it (ahead of it in the newest-first `modules` list; the nearest wins), then its local group past it (its

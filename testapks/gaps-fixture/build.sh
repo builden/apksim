@@ -1,6 +1,6 @@
 #!/bin/bash
 # Rebuilds gaps-fixture.apk (AndroidManifest.xml) and gaps-fixture-quiet.apk (quiet/AndroidManifest.xml, the same code
-# and library) with javac, D8, aapt2 and the NDK's clang; unsigned: apksim does not check. The APKs are committed so
+# and libraries) with javac, D8, aapt2 and the NDK's clang; unsigned: apksim does not check. The APKs are committed so
 # scripts/known-gaps-check.py needs no Android SDK or NDK.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -23,6 +23,13 @@ for pair in arm64-v8a:aarch64 x86_64:x86_64; do
   "$CLANG/clang" --target="$arch-linux-android29" -O2 -fPIC -shared -Wall -Werror -Wl,-z,max-page-size=16384 \
     -Wl,--build-id=none -o "$OUT/dex/lib/$abi/libgapsfixture.so" "$HERE/native/gapsfixture.c"
   "$CLANG/llvm-strip" --strip-unneeded "$OUT/dex/lib/$abi/libgapsfixture.so"
+  for item in valid:0x00010004 invalid:0x00010008; do
+    name="libonload_${item%%:*}.so"
+    "$CLANG/clang" --target="$arch-linux-android29" -O2 -fPIC -shared -Wall -Werror -Wl,-z,max-page-size=16384 \
+      -Wl,--build-id=none -Wl,-soname,"$name" -DONLOAD_VERSION="${item#*:}" \
+      -o "$OUT/dex/lib/$abi/$name" "$HERE/native/onload.c"
+    "$CLANG/llvm-strip" --strip-unneeded "$OUT/dex/lib/$abi/$name"
+  done
 done
 for v in gaps-fixture:AndroidManifest.xml gaps-fixture-quiet:quiet/AndroidManifest.xml; do
   apk="${v%%:*}.apk"
