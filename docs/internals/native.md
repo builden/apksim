@@ -362,6 +362,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `NativeLoaderTest.sysinfoReportsMemoryInLinuxLayout` checks the layout and the RAM reported by both entry points.
   Without the shim, a UE 4.27 sample crashed in its allocator during initialization. With it, the engine library
   loaded and the sample reached the separate `NativeActivity.loadNativeCode` gap.
+- macOS reserves AArch64's `x18`. Two UE 4.27 Android builds reached `GameActivity` and faulted in Oodle's
+  `newlz_get_array_huff` at a load through `x18` while it held zero. Both builds rendered on Linux ARM64 with
+  audio disabled. A NativeActivity fixture wrote to 32 fresh anonymous pages and repeated each write after the page
+  became resident. APKSim on macOS (16 KiB pages) preserved `x18` on 0 of 32 first writes and all 32 repeated writes.
+  APKSim on Linux ARM64 (4 KiB) and official Android 17 (16 KiB) preserved it on all 32 writes in both cases.
+  The control register `x19` survived every write. The same fixture presented a two-color native EGL frame on all
+  three systems and its window pixels matched. This affects binaries that keep live values in `x18` across
+  exceptions. The platform ABI reserves that register for the system. [Apple's ARM64 ABI](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms)
 - `jnigraphics.c` (Mac and Linux): libjnigraphics' `AndroidBitmap_*` for ELF code, through `NativeBitmaps` (see "Video").
 - `nativewindow.c` (Mac and Linux): `ANativeWindow_fromSurface` shares a reference-counted opaque handle for a view's
   current surface attachment. A CPU producer can query dimensions and format, set buffer geometry, and lock a packed
