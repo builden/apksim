@@ -7,11 +7,43 @@ import subprocess
 import sys
 import tempfile
 
+from startup_native_frames import module_ranges, sample_apk_frames
+
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "testapks"
 
 
+def check_sample():
+    # `sample` reports cumulative branch counts. Two samples end in the
+    # ELF frame itself and four continue into the host's sleep function.
+    sample = """Process:         java [100]
+Call graph:
+    6 Thread_42: Java: SDK 37 Main Thread
+    + 6 JNI call (in libelfloader.dylib) [0x1000]
+    +   6 ??? (in <unknown binary>) [0x4018]
+    +     ! 4 nanosleep (in libsystem_kernel.dylib) [0x8000]
+    5 Thread_99: Java: worker
+    + 5 ??? (in <unknown binary>) [0x9000]
+Total number in stack (recursive counted multiple, when >=5):
+"""
+    events = [{"stage": "elf-mapped", "pid": 100, "module": "libfixture.so", "build_id": "1234"}]
+    modules = module_ranges("0x4000 0x100 lib/arm64-v8a/libfixture.so\n", events, 100)
+    frames = sample_apk_frames(sample, 100, modules)
+    assert frames == [{
+        "tid": 42, "sample_count": 6, "apk_frames": [{
+            "module": "lib/arm64-v8a/libfixture.so", "build_id": "1234", "offset": "0x18",
+            "stack_samples": 6, "leaf_samples": 2,
+        }],
+    }], frames
+    assert sample_apk_frames(sample, 101, modules) == []
+    other = dict(events[0], build_id="5678")
+    duplicate = "0x4000 0x100 lib/arm64-v8a/libfixture.so\n0x5000 0x100 lib/arm64-v8a/libfixture.so\n"
+    assert sample_apk_frames(sample, 100, module_ranges(duplicate, events + [other], 100))[0][
+        "apk_frames"][0]["build_id"] is None
+
+
 def check(out):
+    check_sample()
     launcher = os.environ.get("APKSIM_LAUNCHER", str(ROOT / "apksim"))
     offline = ["--no-network"] if sys.platform == "darwin" else []
 
@@ -34,6 +66,7 @@ def check(out):
 
     crashed = diagnose("crash", "gaps-fixture/gaps-fixture.apk", 134, "--feature", "gapsfixture.crash")
     assert crashed["crash"]["signal"] == "SIGSEGV", crashed
+    assert crashed["crash"]["apk_frames"][0]["module"].endswith("/libgapsfixture.so"), crashed
     calls = [e["detail"] for e in crashed["crash"]["thread_events"] if e["stage"] == "unsupported"]
     assert calls[-2:] == ["apksim_fixture_missing_one", "apksim_fixture_missing_two"], crashed
     assert any(e["stage"] == "elf-mapped" and e["module"] == "libgapsfixture.so"

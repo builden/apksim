@@ -175,7 +175,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   outcomes (result 1 for a returned handle or address, 0 for NULL). A failed lookup can be a normal fallback.
   The native writer appends each event before returning to guest code and limits calls and phases independently.
   A `trace-limit` event marks where that part of the log stopped. The collector reads HotSpot's fatal signal and
-  selects events from its thread. If HotSpot did not produce a report, the exit status, unfinished phases and
+  selects events from its thread. It resolves anonymous native stack frames through `elf-modules` and preserves
+  the faulting PC separately from those frames. On macOS, each sample reports APK offsets by host thread, with
+  counts for the innermost APK frame in a stack and for samples that end at that frame. A host wait under an APK
+  frame contributes to the first count. If HotSpot did not produce a report, the exit status, unfinished phases and
   collected samples still remain. Raw JVM reports and samples are local diagnostic files under the private output.
   `scripts/check-startup-diagnostics.py` exercises these paths with the existing watchdog, native crash and window fixtures.
 - `Exits`: why a running instance ends, one `[apksim] exit N: REASON` line on stderr for every way (issue 116: a

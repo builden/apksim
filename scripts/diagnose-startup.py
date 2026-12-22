@@ -12,6 +12,8 @@ import sys
 import time
 import uuid
 
+from startup_native_frames import crash_apk_frames, module_ranges, sample_apk_frames
+
 ROOT = Path(__file__).resolve().parents[1]
 FAULT = re.compile(r"^#\s+(SIG[A-Z0-9]+) .*? at pc=(0x[0-9a-f]+), pid=(\d+), tid=(\d+)")
 
@@ -63,10 +65,7 @@ def unfinished_phases(events):
     return sorted((e for stack in pending.values() for e in stack), key=lambda e: e["at_ns"])
 
 
-def read_crash(out, pid, events):
-    directory = out / "state/tmp" / str(pid)
-    if directory.is_symlink():
-        return None
+def read_crash(directory, pid, events, modules):
     lines = captured_text(directory / f"hs_err_pid{pid}.log", 64 * 1024).splitlines()
     match = next((m for line in lines if (m := FAULT.match(line))), None)
     if match is None or int(match[3]) != pid:
@@ -76,7 +75,8 @@ def read_crash(out, pid, events):
     crash_tid = int(match[4])
     same_thread = [e for e in events if e["pid"] == pid and e["crash_tid"] == crash_tid]
     return {"signal": match[1], "pc": match[2], "fault_address": fault, "pid": pid,
-            "crash_tid": crash_tid, "thread_events": same_thread[-24:]}
+            "crash_tid": crash_tid, "thread_events": same_thread[-24:],
+            "apk_frames": crash_apk_frames(lines, modules)}
 
 
 def sample_process(proc, out, offsets, started):
@@ -141,7 +141,14 @@ def run(args, launch_options):
             stop_process(proc)
     code = code if code >= 0 else 128 - code
     events, incomplete = read_events(journal)
-    crash = read_crash(out, proc.pid, events)
+    scratch = state / "tmp" / str(proc.pid)
+    modules = [] if scratch.is_symlink() else module_ranges(
+        captured_text(scratch / "elf-modules", 1024 * 1024), events, proc.pid)
+    crash = None if scratch.is_symlink() else read_crash(scratch, proc.pid, events, modules)
+    for sample in samples:
+        if sample["file"]:
+            text = captured_text(out / sample["file"], 4 * 1024 * 1024)
+            sample["apk_threads"] = sample_apk_frames(text, proc.pid, modules)
     unfinished = unfinished_phases(events)
     completed = next((e for e in reversed(events) if e["state"] == "end"
                       or e["state"] == "instant" and e["stage"] not in {"unsupported", "trace-limit"}), None)
@@ -157,6 +164,9 @@ def run(args, launch_options):
     if crash is not None:
         print(f"  {crash['signal']} at {crash['pc']}, thread {crash['crash_tid']}, "
               f"{len(crash['thread_events'])} preceding events retained")
+        if crash["apk_frames"]:
+            frame = crash["apk_frames"][0]
+            print(f"  first APK stack frame: {frame['module']}+{frame['offset']}")
     return code
 
 
