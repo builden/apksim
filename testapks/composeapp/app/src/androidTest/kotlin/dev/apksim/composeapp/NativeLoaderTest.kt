@@ -168,6 +168,8 @@ class NativeLoaderTest {
 
   @Test fun sysinfoReportsMemoryInLinuxLayout() = assertEquals("ok", libc("sysinfo"))
 
+  @Test fun nativeConstructorsReceiveLaunchArguments() = assertEquals("ok", libc("constructorArgs"))
+
   @Test fun clockSleepHonorsAbsoluteDeadlinesAndReturnsErrno() = assertEquals("ok", libc("clockSleep"))
 
   @Test fun nativeGlesPropertyMatchesTheDevice() {

@@ -26,6 +26,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `pluginfixture.c`.
 - `System.load(path)` from the app's own code loads the file there when it is a library of this machine's and not one of
   the extracted ones; anything else is looked up in the APK by its file name, as all paths were before.
+- `DT_INIT` and `DT_INIT_ARRAY` callbacks receive launch vectors as they do through bionic's linker. APKSim supplies the
+  app package as `argv[0]`, a null terminator for `argv`, and an empty, null-terminated guest environment.
+  `NativeLoaderTest.nativeConstructorsReceiveLaunchArguments` checks the vectors.
 - `JNI_OnLoad` runs at a library's first `System.load`/`loadLibrary`, even when it is already in the process as another
   library's DT_NEEDED (`Module.jni_onload_done`), as ART keeps its own list of libraries loaded from Java. Before it
   ran only for a library not loaded yet: libfbjni, which React Native's libreactnative needs and `HybridData` then loads,

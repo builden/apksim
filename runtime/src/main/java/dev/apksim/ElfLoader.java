@@ -77,6 +77,7 @@ final class ElfLoader {
     if (libDir != null) return libDir;
     Path dir = libraryDir();
     System.load(HostOs.runtimeLib("libelfloader").toString());
+    nativeSetConstructorProgramName(System.getProperty("apksim.package", "apksim"));
     nativeSetDeviceProperties(SystemFeatures.GLES_VERSION, RuntimeEnvironment.getApiLevel(), DeviceIdentity.release());
     if (HostOs.MAC) {
       // Natives follow `network offline` too (native/bionic_net.c). Linux's shim has no network layer of its own.
@@ -384,6 +385,8 @@ final class ElfLoader {
   private static native long nativeLoad(String path, String searchDir, long space, ClassLoader loader, boolean javaLoad);
 
   static native String nativeActiveInitializer();
+
+  private static native void nativeSetConstructorProgramName(String program);
 
   private static native void nativeSetDeviceProperties(int gles, int sdk, String release);
 

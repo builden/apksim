@@ -1037,13 +1037,26 @@ typedef struct {
 static pthread_mutex_t initializer_lock = PTHREAD_MUTEX_INITIALIZER;
 static Initializer active_initializer;
 
+// The guest has one launch argument and no configured environment entries.
+static char initializer_program[256] = "apksim";
+static char *initializer_argv[] = {initializer_program, NULL};
+static char *initializer_envp[] = {NULL};
+
+JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetConstructorProgramName(JNIEnv *env, jclass cls, jstring program) {
+  (void)cls;
+  const char *name = (*env)->GetStringUTFChars(env, program, NULL);
+  if (!name) return;
+  if (*name) strlcpy(initializer_program, name, sizeof initializer_program);
+  (*env)->ReleaseStringUTFChars(env, program, name);
+}
+
 static void run_initializer(const Module *module, InitializerFn fn, size_t slot) {
   pthread_mutex_lock(&initializer_lock);
   Initializer outer = active_initializer;
   active_initializer = (Initializer){module, slot, (uintptr_t)fn};
   pthread_mutex_unlock(&initializer_lock);
 
-  fn(0, NULL, NULL);
+  fn(1, initializer_argv, initializer_envp);
 
   pthread_mutex_lock(&initializer_lock);
   active_initializer = outer;

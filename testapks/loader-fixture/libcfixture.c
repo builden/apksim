@@ -78,12 +78,17 @@ static const char release_property[] = "ro.build.version.release";
 static char gles_at_load[PROP_VALUE_MAX];
 static char sdk_at_load[PROP_VALUE_MAX];
 static char release_at_load[PROP_VALUE_MAX];
+static int constructor_arguments_present;
 
-__attribute__((constructor)) static void read_properties_at_load(void) {
+static void read_at_load(int argc, char **argv, char **envp) {
+  constructor_arguments_present = argc > 0 && argc < 256 && argv && argv[0] && argv[0][0] && !argv[argc] && envp;
   __system_property_get(gles_property, gles_at_load);
   __system_property_get(sdk_property, sdk_at_load);
   __system_property_get(release_property, release_at_load);
 }
+
+__attribute__((used, section(".init_array")))
+static void (*const read_constructor)(int, char **, char **) = read_at_load;
 
 typedef struct { const char *name; char value[PROP_VALUE_MAX]; uint32_t serial; } PropertyRead;
 
@@ -524,6 +529,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
   const char *r = !strcmp(name, "uname")          ? check_uname()
                   : !strcmp(name, "sysinfo")      ? check_sysinfo()
                   : !strcmp(name, "clockSleep")   ? check_clock_sleep()
+                  : !strcmp(name, "constructorArgs") ? (constructor_arguments_present ? "ok" : "missing constructor arguments")
                   : !strcmp(name, "glesProperty") ? check_property(gles_property, gles_at_load)
                   : !strcmp(name, "sdkProperty")  ? check_property(sdk_property, sdk_at_load)
                   : !strcmp(name, "releaseProperty") ? check_property(release_property, release_at_load)
