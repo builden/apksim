@@ -1183,8 +1183,10 @@ static int open_auxv(void) {
   return fds[0];
 }
 static int s_openat(int d, const char *p, int flags, int mode) {
-  if (p && p[0] == '/' && p[1] == 'p' && !strcmp(p, "/proc/self/auxv") && !(flags & 3)) return open_auxv();
-  return openat(d == -100 ? AT_FDCWD : d, p, map_open_flags(flags), mode);
+  int fd = p && p[0] == '/' && p[1] == 'p' && !strcmp(p, "/proc/self/auxv") && !(flags & 3)
+      ? open_auxv() : openat(d == -100 ? AT_FDCWD : d, p, map_open_flags(flags), mode);
+  if (fd < 0) set_errno(errno);
+  return fd;
 }
 static int s_open(const char *p, int flags, int mode) { return s_openat(-100, p, flags, mode); }
 static int s_open_2(const char *p, int flags) { return s_openat(-100, p, flags, 0); }
@@ -1200,7 +1202,7 @@ static size_t s_malloc_usable_size(const void *p) { return p ? malloc_size(p) : 
 
 typedef struct { short l_type, l_whence; int64_t l_start, l_len; int l_pid; } AFlock;
 
-static int s_fcntl(int fd, int cmd, long arg) {
+static int host_fcntl(int fd, int cmd, long arg) {
   switch (cmd) {
     case 0: return fcntl(fd, F_DUPFD, (int)arg);
     case 1: return fcntl(fd, F_GETFD);
@@ -1234,6 +1236,11 @@ static int s_fcntl(int fd, int cmd, long arg) {
       errno = EINVAL;
       return -1;
   }
+}
+static int s_fcntl(int fd, int cmd, long arg) {
+  int r = host_fcntl(fd, cmd, arg);
+  if (r < 0) set_errno(errno);
+  return r;
 }
 // Bionic's ioctl(int, int, ...) with Linux request numbers. FIOCLEX and FIONCLEX take no argument, so the third
 // register holds whatever an earlier call left there (libuv's uv__cloexec; issue 829: net_ioctl read through it as an

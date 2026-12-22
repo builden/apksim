@@ -25,8 +25,8 @@
 #include <sys/sockio.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "elfloader.h"
 
-int bionic_errno_to_android(int host);
 void timerfd_closing(int fd);  // bionic.c: a timer fd being closed releases its thread
 void events_closing(int fd);   // bionic_events.c: an eventfd or epoll fd being closed is freed, a watched fd forgotten
 
@@ -281,7 +281,9 @@ static int net_close(int fd) {
   pthread_mutex_unlock(&nl_lock);
   timerfd_closing(fd);
   events_closing(fd);
-  return close(fd);
+  int r = close(fd);
+  if (r < 0) bionic_set_errno(errno);
+  return r;
 }
 
 static int net_bind(int fd, const void *a, socklen_t alen) {

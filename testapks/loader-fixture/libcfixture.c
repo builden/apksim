@@ -266,6 +266,14 @@ static const char *check_files(const char *dir) {
   if (unlinkat(at, "libcfixture/file", 0)) FAIL("unlinkat(file): errno %d", errno);
   if (unlinkat(at, "libcfixture", AT_REMOVEDIR)) FAIL("unlinkat(AT_REMOVEDIR): errno %d", errno);
   if (!access(a, F_OK)) FAIL("unlinkat(AT_REMOVEDIR) left the folder");
+  // Bionic declares __errno const, so a native caller may keep its pointer across calls.
+  int *const error = &errno;
+  *error = 0;
+  if (openat(at, "libcfixture/file", O_RDONLY) != -1 || *error != ENOENT) FAIL("openat of a missing file: errno %d", *error);
+  *error = 0;
+  if (fcntl(-1, F_GETFD) != -1 || *error != EBADF) FAIL("fcntl of an invalid fd: errno %d", *error);
+  *error = 0;
+  if (close(-1) != -1 || *error != EBADF) FAIL("close of an invalid fd: errno %d", *error);
   close(at);
   return "ok";
 }
