@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.opengl.EGL14;
+import android.opengl.EGL15;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
@@ -354,16 +355,27 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
         height = frame.height();
       }
     }
-    return createWindowSurface(dpy, config, VideoSurfaces.attachment(texture), width, height, view != null || holder != null);
+    return createWindowSurface(dpy, config, VideoSurfaces.attachment(texture), width, height, view != null || holder != null,
+        attribList, offset);
+  }
+
+  private static int[] windowPbufferAttributes(int width, int height, int[] attributes, int offset) {
+    int colorspaceAt = -1;
+    for (int i = offset; attributes != null && i + 1 < attributes.length && attributes[i] != EGL14.EGL_NONE; i += 2) {
+      if (attributes[i] == EGL15.EGL_GL_COLORSPACE) colorspaceAt = i + 1;
+    }
+    return colorspaceAt < 0
+        ? new int[] {EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE}
+        : new int[] {EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height,
+            EGL15.EGL_GL_COLORSPACE, attributes[colorspaceAt], EGL14.EGL_NONE};
   }
 
   static EGLSurface createWindowSurface(EGLDisplay dpy, EGLConfig config, VideoSurfaces.Attachment attachment,
-      int width, int height, boolean paced) {
+      int width, int height, boolean paced, int[] attributes, int offset) {
     boolean real = on();
     synchronized (WINDOWS) {
       // shortcut: the pbuffer keeps its size until surface recreation, resize it when native windows can resize.
-      EGLSurface surface = real ? eglCreatePbufferSurface(dpy, config,
-          new int[] {EGL14.EGL_WIDTH, width, EGL14.EGL_HEIGHT, height, EGL14.EGL_NONE}, 0)
+      EGLSurface surface = real ? eglCreatePbufferSurface(dpy, config, windowPbufferAttributes(width, height, attributes, offset), 0)
           : handle(EGLSurface.class, STAND_IN_WINDOWS.incrementAndGet());
       if (surface.getNativeHandle() != 0 && System.getProperty("apksim.instrument") == null
           && paced) {

@@ -1,4 +1,5 @@
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl31.h>
 #include <GLES2/gl2ext.h>
 #include <android/native_window_jni.h>
@@ -97,8 +98,23 @@ static const char *draw(ANativeWindow *window) {
   const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
   EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
   if (context == EGL_NO_CONTEXT) return "native context creation failed";
-  EGLSurface target = eglCreateWindowSurface(display, config, window, NULL);
+  const EGLint invalid_colorspace[] = {EGL_GL_COLORSPACE_KHR, -1, EGL_NONE};
+  EGLSurface bad = eglCreateWindowSurface(display, config, window, invalid_colorspace);
+  if (bad != EGL_NO_SURFACE || eglGetError() != EGL_BAD_ATTRIBUTE) return "native EGL accepted an invalid window colorspace";
+  const EGLint pbuffer_attributes[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE};
+  EGLSurface pbuffer = eglCreatePbufferSurface(display, config, pbuffer_attributes);
+  EGLint srgb_error = eglGetError();
+  int srgb = pbuffer != EGL_NO_SURFACE;
+  if (srgb) eglDestroySurface(display, pbuffer);
+  const EGLint srgb_attributes[] = {EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE};
+  EGLSurface target = eglCreateWindowSurface(display, config, window, srgb_attributes);
+  if (eglGetError() != srgb_error || (target != EGL_NO_SURFACE) != srgb)
+    return "native EGL colorspace result differs from the driver's pbuffer";
+  if (!srgb) target = eglCreateWindowSurface(display, config, window, NULL);
   if (target == EGL_NO_SURFACE || !eglMakeCurrent(display, target, target, context)) return "native eglMakeCurrent failed";
+  EGLint colorspace = 0;
+  if (srgb && (!eglQuerySurface(display, target, EGL_GL_COLORSPACE_KHR, &colorspace) || colorspace != EGL_GL_COLORSPACE_SRGB_KHR))
+    return "native EGL ignored the sRGB window colorspace";
   if (eglGetCurrentContext() != context || eglGetCurrentSurface(EGL_DRAW) != target) return "native EGL current state was lost";
   EGLint width = 0, height = 0;
   if (!eglQuerySurface(display, target, EGL_WIDTH, &width) || !eglQuerySurface(display, target, EGL_HEIGHT, &height)

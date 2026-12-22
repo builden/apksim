@@ -148,7 +148,14 @@ final class NativeEgl {
       EGL_ERROR.set(EGL14.EGL_BAD_NATIVE_WINDOW);
       return MemorySegment.NULL;
     }
+    MemorySegment attrs = (MemorySegment) args[3];
+    int[] attributes = attrs.address() == 0 ? null : attributes(attrs);
+    if (attrs.address() != 0 && attributes == null) {
+      EGL_ERROR.set(EGL14.EGL_BAD_ATTRIBUTE);
+      return MemorySegment.NULL;
+    }
     return ptr(ShadowSimEGL14.createWindowSurface(display(args[0]),
-        handle(EGLConfig.class, ((MemorySegment) args[1]).address()), target.attachment(), target.width(), target.height(), true));
+        handle(EGLConfig.class, ((MemorySegment) args[1]).address()), target.attachment(), target.width(), target.height(),
+        true, attributes, 0));
   }
 }

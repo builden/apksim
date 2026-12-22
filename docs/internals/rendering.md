@@ -141,6 +141,8 @@ macOS stops writing a program's crash reports when there are many of them (that 
 (`/usr/bin/log show --predicate 'process == "ReportCrash"'`: "ASI found", "Log limit exceeded").
 Without a library the shadows fall back to Robolectric's stand-ins.
 Native EGL with `--gles on` uses the same EGL contexts and window frame readback through `NativeEgl`. Its
+window surfaces pass `EGL_GL_COLORSPACE` to the driver when creating the pbuffer, as the Java EGL bindings do.
+The driver decides which colorspaces the config supports and reports errors through `eglGetError`.
 GLES 2.0 through 3.1 core signatures come from the NDK (`scripts/gen-native-gles.py`). ELF imports and `eglGetProcAddress`
 use upcalls to the same `Gl.call` lock as the Java API. The core, EXT and OES texture buffer commands also use those
 upcalls. When the GLES library has no export for one of them, the bridge looks it up through the driver's EGL.

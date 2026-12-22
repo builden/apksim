@@ -5,6 +5,7 @@ import android.graphics.PixelFormat;
 import android.media.Image;
 import android.media.ImageReader;
 import android.opengl.EGL14;
+import android.opengl.EGL15;
 import android.opengl.EGLConfig;
 import android.opengl.EGLContext;
 import android.opengl.EGLDisplay;
@@ -57,6 +58,7 @@ public class EglActivity extends Activity implements SurfaceHolder.Callback {
     Say.line("room for no config: " + none + ", " + count[0]);
     context = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT,
         new int[] {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE}, 0);
+    if (!EGL14.eglQueryString(display, EGL14.EGL_VERSION).isEmpty()) checkColorspace(holder);
     HandlerThread consumer = new HandlerThread("fixture-consumer");
     consumer.start();
     ImageReader reader = ImageReader.newInstance(64, 64, PixelFormat.RGBA_8888, 2);
@@ -77,6 +79,14 @@ public class EglActivity extends Activity implements SurfaceHolder.Callback {
   private int attribute(int name) {
     int[] value = {-1};
     return EGL14.eglGetConfigAttrib(display, config, name, value, 0) ? value[0] : -1;
+  }
+
+  private void checkColorspace(SurfaceHolder holder) {
+    int[] attrs = {EGL14.EGL_NONE, EGL15.EGL_GL_COLORSPACE, -1, EGL14.EGL_NONE};
+    EGLSurface bad = EGL14.eglCreateWindowSurface(display, config, holder, attrs, 1);
+    if (!EGL14.EGL_NO_SURFACE.equals(bad) || EGL14.eglGetError() != EGL14.EGL_BAD_ATTRIBUTE) {
+      throw new AssertionError("EGL accepted an invalid window colorspace");
+    }
   }
 
   /** Milliseconds (real time: an instance's SystemClock moves with its main loop) that ten swaps of a new window surface take. */
