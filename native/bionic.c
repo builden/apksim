@@ -1422,7 +1422,6 @@ static long s_syscall(long n, long a, long b, long c, long d, long e, long f) {
   return -1;
 }
 static int s_prctl(int o, long a, long b, long c, long d) { return o == 15 ? 0 : (errno = EINVAL, -1); }
-static int s_api_level(void) { return 37; }
 static void s_stack_chk_fail(void) {
   // Name the call instruction, so even a stripped library can be symbolized against the same build.
   uintptr_t pc = (uintptr_t)__builtin_return_address(0) - 4;
@@ -1785,7 +1784,7 @@ static const Entry table[] = {
     E("fscanf", fscanf_thunk), E("syslog", syslog_thunk), E("vsyslog", s_vsyslog),
     E("__android_log_print", log_print_thunk), E("__android_log_vprint", s_log_vprint), E("__android_log_write", s_log_write),
     E("__android_log_assert", log_assert_thunk),
-    E("android_set_abort_message", s_set_abort_message), E("android_get_device_api_level", s_api_level),
+    E("android_set_abort_message", s_set_abort_message),
     E("pthread_mutexattr_init", s_mutexattr_init), E("pthread_mutexattr_destroy", s_mutexattr_destroy),
     E("pthread_mutexattr_settype", s_mutexattr_settype), E("pthread_mutexattr_gettype", s_mutexattr_gettype),
     E("pthread_mutexattr_setprotocol", s_mutexattr_setprotocol), E("pthread_mutexattr_getprotocol", s_mutexattr_getprotocol),

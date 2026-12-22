@@ -2,6 +2,7 @@ package dev.apksim.composeapp
 
 import android.app.ActivityManager
 import android.graphics.SurfaceTexture
+import android.os.Build
 import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -173,6 +174,11 @@ class NativeLoaderTest {
     val context = InstrumentationRegistry.getInstrumentation().targetContext
     val version = context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion
     assertEquals(version.toString(), libc("glesProperty"))
+  }
+
+  @Test fun nativeBuildVersionPropertiesMatchTheFramework() {
+    assertEquals(Build.VERSION.SDK_INT.toString(), libc("sdkProperty"))
+    assertEquals(Build.VERSION.RELEASE, libc("releaseProperty"))
   }
 
   @Test fun statfsAndStatvfsStayInsideTheirStructs() = assertEquals("ok", libc("statfs"))

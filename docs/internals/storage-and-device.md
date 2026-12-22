@@ -157,6 +157,8 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   `SystemFeatures` uses that version for the unnamed `FeatureInfo` and `pm list features`. Java system properties
   and `adb shell getprop` expose it as `ro.opengles.version`. `ElfLoader` publishes the same value to the bionic
   property readers before native library initializers. `DeviceStateTest` and `NativeLoaderTest` check the agreement.
+  The same initialization publishes `ro.build.version.sdk` and `ro.build.version.release` from the simulated Android
+  framework and device configuration. `android_get_device_api_level` uses that SDK.
 - `AppTasks`: the app's one task, id 1 in `Activity.getTaskId()`, `getAppTasks()` and `dumpsys activity` (`Host` keeps one stack). Its info is read from
   the activities alive at the call, the one whose onCreate is running included (`appTasks[0].setExcludeFromRecents(true)` is called there).
   `finishAndRemoveTask` finishes them all after the call returns, without the app's own `finish()`, as the system does: a running

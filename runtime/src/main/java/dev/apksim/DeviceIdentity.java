@@ -114,6 +114,10 @@ final class DeviceIdentity {
     return m != null ? m : Build.MODEL;
   }
 
+  static String release() {
+    return buildOptions().getOrDefault("VERSION.RELEASE", Build.VERSION.RELEASE);
+  }
+
   /** The -Dapksim.build.FIELD=VALUE properties, by field name (upper case). */
   static Map<String, String> buildOptions() {
     Map<String, String> out = new TreeMap<>();

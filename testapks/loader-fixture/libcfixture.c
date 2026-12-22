@@ -73,35 +73,41 @@ static const char *check_sysinfo(void) {
 }
 
 static const char gles_property[] = "ro.opengles.version";
+static const char sdk_property[] = "ro.build.version.sdk";
+static const char release_property[] = "ro.build.version.release";
 static char gles_at_load[PROP_VALUE_MAX];
+static char sdk_at_load[PROP_VALUE_MAX];
+static char release_at_load[PROP_VALUE_MAX];
 
-__attribute__((constructor)) static void read_gles_at_load(void) {
+__attribute__((constructor)) static void read_properties_at_load(void) {
   __system_property_get(gles_property, gles_at_load);
+  __system_property_get(sdk_property, sdk_at_load);
+  __system_property_get(release_property, release_at_load);
 }
 
-typedef struct { char value[PROP_VALUE_MAX]; uint32_t serial; } PropertyRead;
+typedef struct { const char *name; char value[PROP_VALUE_MAX]; uint32_t serial; } PropertyRead;
 
-static void read_gles_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
+static void read_property_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
   PropertyRead *read = cookie;
-  if (strcmp(name, gles_property)) return;
+  if (strcmp(name, read->name)) return;
   snprintf(read->value, sizeof read->value, "%s", value);
   read->serial = serial;
 }
 
-static const char *check_gles_property(void) {
+static const char *check_property(const char *name, const char *at_load) {
   char value[PROP_VALUE_MAX];
-  int length = __system_property_get(gles_property, value);
-  if (length <= 0 || strcmp(value, gles_at_load)) FAIL("GLES version missing at native load or changed");
-  const prop_info *info = __system_property_find(gles_property);
+  int length = __system_property_get(name, value);
+  if (length <= 0 || strcmp(value, at_load)) FAIL("%s missing at native load or changed", name);
+  const prop_info *info = __system_property_find(name);
   if (!info || __system_property_find("apksim.fixture.absent")) FAIL("unexpected property lookup");
   int (*legacy)(const prop_info *, char *, char *) = dlsym(RTLD_DEFAULT, "__system_property_read");
   char read_name[PROP_NAME_MAX], read_value[PROP_VALUE_MAX];
-  if (!legacy || legacy(info, read_name, read_value) != length || strcmp(read_name, gles_property) || strcmp(read_value, value))
-    FAIL("GLES property legacy read returned different data");
-  PropertyRead read = {0};
-  __system_property_read_callback(info, read_gles_callback, &read);
+  if (!legacy || legacy(info, read_name, read_value) != length || strcmp(read_name, name) || strcmp(read_value, value))
+    FAIL("%s legacy read returned different data", name);
+  PropertyRead read = {.name = name};
+  __system_property_read_callback(info, read_property_callback, &read);
   if (strcmp(read.value, value) || read.serial != __system_property_serial(info))
-    FAIL("GLES property callback returned different data");
+    FAIL("%s callback returned different data", name);
   snprintf(err, sizeof err, "%s", value);
   return err;
 }
@@ -518,7 +524,9 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
   const char *r = !strcmp(name, "uname")          ? check_uname()
                   : !strcmp(name, "sysinfo")      ? check_sysinfo()
                   : !strcmp(name, "clockSleep")   ? check_clock_sleep()
-                  : !strcmp(name, "glesProperty") ? check_gles_property()
+                  : !strcmp(name, "glesProperty") ? check_property(gles_property, gles_at_load)
+                  : !strcmp(name, "sdkProperty")  ? check_property(sdk_property, sdk_at_load)
+                  : !strcmp(name, "releaseProperty") ? check_property(release_property, release_at_load)
                   : !strcmp(name, "statfs")       ? check_statfs(dir)
                   : !strcmp(name, "times")        ? check_times()
                   : !strcmp(name, "termios")      ? check_termios()

@@ -10,6 +10,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
+import org.robolectric.RuntimeEnvironment;
 
 /** Loads the APK's Android .so files (native/elfloader.c) and connects them to Java's native methods. */
 final class ElfLoader {
@@ -76,7 +77,7 @@ final class ElfLoader {
     if (libDir != null) return libDir;
     Path dir = libraryDir();
     System.load(HostOs.runtimeLib("libelfloader").toString());
-    nativeSetGlesVersion(SystemFeatures.GLES_VERSION);
+    nativeSetDeviceProperties(SystemFeatures.GLES_VERSION, RuntimeEnvironment.getApiLevel(), DeviceIdentity.release());
     if (HostOs.MAC) {
       // Natives follow `network offline` too (native/bionic_net.c). Linux's shim has no network layer of its own.
       nativeSetOffline(dev.apksim.net.Net.offline());
@@ -382,7 +383,7 @@ final class ElfLoader {
   /** For {@code space} 0 {@code loader} is null: the app's own libraries. */
   private static native long nativeLoad(String path, String searchDir, long space, ClassLoader loader, boolean javaLoad);
 
-  private static native void nativeSetGlesVersion(int version);
+  private static native void nativeSetDeviceProperties(int gles, int sdk, String release);
 
   private static native void nativeSetOffline(boolean offline);
 

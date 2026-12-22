@@ -47,7 +47,6 @@ static char *s_gnu_strerror_r(int errnum, char *buf, size_t len) {
 // Not over 1 and 2 (bionic_common.c). A library's own dup3: rawsyscalls.c.
 static int s_dup2(int from, int to) { return bionic_keeps_output(from, to) ? to : dup2(from, to); }
 static int s_dup3(int from, int to, int flags) { return bionic_keeps_output(from, to) ? to : dup3(from, to, flags); }
-static int s_api_level(void) { return 37; }
 static void s_set_abort_message(const char *m) { fprintf(stderr, "F/libc: %s\n", m); }
 static void s_noop(void) {}
 static int s_zero(void) { return 0; }
@@ -637,7 +636,7 @@ static const Entry table[] = {
     E("sscanf", sscanf), E("vsscanf", vsscanf), E("swscanf", swscanf), E("vswscanf", vswscanf), E("scanf", scanf), E("vscanf", vscanf),
     E("wscanf", wscanf), E("vwscanf", vwscanf), E("vfwscanf", s_vfwscanf), E("syslog", s_syslog), E("vsyslog", s_vsyslog), E("eglGetCurrentContext", s_null),
     E("getprogname", s_getprogname), E("pthread_atfork", s_zero),
-    E("android_get_device_api_level", s_api_level), E("android_set_abort_message", s_set_abort_message),
+    E("android_set_abort_message", s_set_abort_message),
     E("android_fdsan_exchange_owner_tag", s_noop), E("android_fdsan_close_with_tag", close), E("android_fdsan_get_owner_tag", s_zero),
     E("__android_log_print", s_log_print), E("__android_log_vprint", s_log_vprint), E("__android_log_write", s_log_write),
     E("__android_log_buf_write", s_log_buf_write), E("__android_log_buf_print", s_log_buf_print), E("__android_log_assert", s_log_assert),

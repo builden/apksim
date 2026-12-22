@@ -375,25 +375,51 @@ static int s_log_is_loggable(int priority, const char *tag, int otherwise) {
 }
 static int s_log_is_loggable_len(int priority, const char *tag, size_t n, int otherwise) { return s_log_is_loggable(priority, tag, otherwise); }
 
-// The graphics version is published by ElfLoader before it runs any APK library initializer.
-static const char gles_property[] = "ro.opengles.version";
-static char gles_version[sizeof "4294967295"];
+// These values are published once by ElfLoader before it runs any APK library initializer.
+enum { PROP_GLES, PROP_SDK, PROP_RELEASE, DEVICE_PROPS };
+typedef struct { const char *name; char value[92]; } DeviceProperty;  // Android's PROP_VALUE_MAX
+static DeviceProperty device_properties[DEVICE_PROPS] = {
+    [PROP_GLES] = {"ro.opengles.version", ""},
+    [PROP_SDK] = {"ro.build.version.sdk", ""},
+    [PROP_RELEASE] = {"ro.build.version.release", ""},
+};
+static int device_api_level;
 
-JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetGlesVersion(JNIEnv *env, jclass cls, jint version) {
-  (void)env;
+JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetDeviceProperties(
+    JNIEnv *env, jclass cls, jint gles, jint sdk, jstring release) {
   (void)cls;
-  snprintf(gles_version, sizeof gles_version, "%u", (unsigned)version);
+  const char *version = (*env)->GetStringUTFChars(env, release, NULL);
+  if (!version) return;
+  device_api_level = sdk;
+  snprintf(device_properties[PROP_GLES].value, sizeof device_properties[PROP_GLES].value, "%u", (unsigned)gles);
+  snprintf(device_properties[PROP_SDK].value, sizeof device_properties[PROP_SDK].value, "%d", sdk);
+  // The legacy property API cannot return a value larger than its caller's buffer.
+  size_t length = strlen(version);
+  if (length < sizeof device_properties[PROP_RELEASE].value)
+    memcpy(device_properties[PROP_RELEASE].value, version, length + 1);
+  (*env)->ReleaseStringUTFChars(env, release, version);
 }
 
+static int s_api_level(void) { return device_api_level; }
+
 static const void *s_system_property_find(const char *name) {
-  return name && gles_version[0] && !strcmp(name, gles_property) ? gles_version : NULL;
+  if (name)
+    for (int i = 0; i < DEVICE_PROPS; ++i)
+      if (device_properties[i].value[0] && !strcmp(name, device_properties[i].name)) return &device_properties[i];
+  return NULL;
+}
+
+static const DeviceProperty *property_from_info(const void *info) {
+  for (int i = 0; i < DEVICE_PROPS; ++i)
+    if (info == &device_properties[i]) return &device_properties[i];
+  return NULL;
 }
 
 static int s_system_property_read(const void *info, char *name, char *value) {
-  int found = info == gles_version;
-  if (name) strcpy(name, found ? gles_property : "");
-  if (value) strcpy(value, found ? gles_version : "");
-  return found ? (int)strlen(gles_version) : 0;
+  const DeviceProperty *property = property_from_info(info);
+  if (name) strcpy(name, property ? property->name : "");
+  if (value) strcpy(value, property ? property->value : "");
+  return property ? (int)strlen(property->value) : 0;
 }
 
 static int s_system_property_get(const char *name, char *value) {
@@ -401,12 +427,14 @@ static int s_system_property_get(const char *name, char *value) {
 }
 
 static uint32_t s_system_property_serial(const void *info) {
-  return info == gles_version ? (uint32_t)strlen(gles_version) << 24 : 0;
+  const DeviceProperty *property = property_from_info(info);
+  return property ? (uint32_t)strlen(property->value) << 24 : 0;
 }
 
 static void s_system_property_read_callback(const void *info, void (*read)(void *, const char *, const char *, uint32_t),
                                             void *cookie) {
-  if (info == gles_version && read) read(cookie, gles_property, gles_version, s_system_property_serial(info));
+  const DeviceProperty *property = property_from_info(info);
+  if (property && read) read(cookie, property->name, property->value, s_system_property_serial(info));
 }
 
 typedef struct { const char *name; void *fn; } Entry;
@@ -421,6 +449,7 @@ void *common_lookup(const char *name) {
       E("sigprocmask", s_sigprocmask), E("sigprocmask64", s_sigprocmask), E("pthread_sigmask", s_sigprocmask), E("pthread_sigmask64", s_sigprocmask),
       E("kill", s_kill), E("raise", s_raise), E("pthread_kill", s_pthread_kill), E("tgkill", s_tgkill), E("strsignal", s_strsignal),
       E("sys_siglist", signal_texts), E("sys_signame", signal_names),
+      E("android_get_device_api_level", s_api_level),
       E("__system_property_get", s_system_property_get), E("__system_property_find", s_system_property_find),
       E("__system_property_read", s_system_property_read), E("__system_property_serial", s_system_property_serial),
       E("__system_property_read_callback", s_system_property_read_callback),
