@@ -76,6 +76,7 @@ final class ElfLoader {
     if (libDir != null) return libDir;
     Path dir = libraryDir();
     System.load(HostOs.runtimeLib("libelfloader").toString());
+    nativeSetGlesVersion(SystemFeatures.GLES_VERSION);
     if (HostOs.MAC) {
       // Natives follow `network offline` too (native/bionic_net.c). Linux's shim has no network layer of its own.
       nativeSetOffline(dev.apksim.net.Net.offline());
@@ -380,6 +381,8 @@ final class ElfLoader {
 
   /** For {@code space} 0 {@code loader} is null: the app's own libraries. */
   private static native long nativeLoad(String path, String searchDir, long space, ClassLoader loader, boolean javaLoad);
+
+  private static native void nativeSetGlesVersion(int version);
 
   private static native void nativeSetOffline(boolean offline);
 

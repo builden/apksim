@@ -338,6 +338,8 @@ public class SimRunner extends RobolectricTestRunner {
       ShadowSimProcess.starting();
       Device.configured = false;
       DeviceSettings.seed();
+      org.robolectric.shadows.ShadowSystemProperties.override(SystemFeatures.GLES_VERSION_PROPERTY,
+          Integer.toString(SystemFeatures.GLES_VERSION));
       if (!TestActivities.testRun() && System.getProperty("apksim.package") != null) Watchdog.turn(true);
       try {
         super.setUpApplicationState(testName, withRunnerApplication(config), manifest);

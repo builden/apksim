@@ -1,5 +1,6 @@
 package dev.apksim.composeapp
 
+import android.app.ActivityManager
 import android.graphics.SurfaceTexture
 import android.view.Surface
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -167,6 +168,12 @@ class NativeLoaderTest {
   @Test fun sysinfoReportsMemoryInLinuxLayout() = assertEquals("ok", libc("sysinfo"))
 
   @Test fun clockSleepHonorsAbsoluteDeadlinesAndReturnsErrno() = assertEquals("ok", libc("clockSleep"))
+
+  @Test fun nativeGlesPropertyMatchesTheDevice() {
+    val context = InstrumentationRegistry.getInstrumentation().targetContext
+    val version = context.getSystemService(ActivityManager::class.java).deviceConfigurationInfo.reqGlEsVersion
+    assertEquals(version.toString(), libc("glesProperty"))
+  }
 
   @Test fun statfsAndStatvfsStayInsideTheirStructs() = assertEquals("ok", libc("statfs"))
 

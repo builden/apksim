@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jni.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -374,6 +375,40 @@ static int s_log_is_loggable(int priority, const char *tag, int otherwise) {
 }
 static int s_log_is_loggable_len(int priority, const char *tag, size_t n, int otherwise) { return s_log_is_loggable(priority, tag, otherwise); }
 
+// The graphics version is published by ElfLoader before it runs any APK library initializer.
+static const char gles_property[] = "ro.opengles.version";
+static char gles_version[sizeof "4294967295"];
+
+JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetGlesVersion(JNIEnv *env, jclass cls, jint version) {
+  (void)env;
+  (void)cls;
+  snprintf(gles_version, sizeof gles_version, "%u", (unsigned)version);
+}
+
+static const void *s_system_property_find(const char *name) {
+  return name && gles_version[0] && !strcmp(name, gles_property) ? gles_version : NULL;
+}
+
+static int s_system_property_read(const void *info, char *name, char *value) {
+  int found = info == gles_version;
+  if (name) strcpy(name, found ? gles_property : "");
+  if (value) strcpy(value, found ? gles_version : "");
+  return found ? (int)strlen(gles_version) : 0;
+}
+
+static int s_system_property_get(const char *name, char *value) {
+  return value ? s_system_property_read(s_system_property_find(name), NULL, value) : 0;
+}
+
+static uint32_t s_system_property_serial(const void *info) {
+  return info == gles_version ? (uint32_t)strlen(gles_version) << 24 : 0;
+}
+
+static void s_system_property_read_callback(const void *info, void (*read)(void *, const char *, const char *, uint32_t),
+                                            void *cookie) {
+  if (info == gles_version && read) read(cookie, gles_property, gles_version, s_system_property_serial(info));
+}
+
 typedef struct { const char *name; void *fn; } Entry;
 #define E(a, b) {a, (void *)b}
 void *common_lookup(const char *name) {
@@ -386,6 +421,9 @@ void *common_lookup(const char *name) {
       E("sigprocmask", s_sigprocmask), E("sigprocmask64", s_sigprocmask), E("pthread_sigmask", s_sigprocmask), E("pthread_sigmask64", s_sigprocmask),
       E("kill", s_kill), E("raise", s_raise), E("pthread_kill", s_pthread_kill), E("tgkill", s_tgkill), E("strsignal", s_strsignal),
       E("sys_siglist", signal_texts), E("sys_signame", signal_names),
+      E("__system_property_get", s_system_property_get), E("__system_property_find", s_system_property_find),
+      E("__system_property_read", s_system_property_read), E("__system_property_serial", s_system_property_serial),
+      E("__system_property_read_callback", s_system_property_read_callback),
       E("__android_log_is_loggable", s_log_is_loggable), E("__android_log_is_loggable_len", s_log_is_loggable_len),
       E("__android_log_set_minimum_priority", s_log_set_minimum), E("__android_log_get_minimum_priority", s_log_get_minimum),
   };

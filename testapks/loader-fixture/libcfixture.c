@@ -22,6 +22,7 @@
 #include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
+#include <sys/system_properties.h>
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <termios.h>
@@ -69,6 +70,40 @@ static const char *check_sysinfo(void) {
   if (libc.v.totalram != raw.v.totalram || libc.v.mem_unit != raw.v.mem_unit)
     FAIL("sysinfo and SYS_sysinfo disagree about physical memory");
   return "ok";
+}
+
+static const char gles_property[] = "ro.opengles.version";
+static char gles_at_load[PROP_VALUE_MAX];
+
+__attribute__((constructor)) static void read_gles_at_load(void) {
+  __system_property_get(gles_property, gles_at_load);
+}
+
+typedef struct { char value[PROP_VALUE_MAX]; uint32_t serial; } PropertyRead;
+
+static void read_gles_callback(void *cookie, const char *name, const char *value, uint32_t serial) {
+  PropertyRead *read = cookie;
+  if (strcmp(name, gles_property)) return;
+  snprintf(read->value, sizeof read->value, "%s", value);
+  read->serial = serial;
+}
+
+static const char *check_gles_property(void) {
+  char value[PROP_VALUE_MAX];
+  int length = __system_property_get(gles_property, value);
+  if (length <= 0 || strcmp(value, gles_at_load)) FAIL("GLES version missing at native load or changed");
+  const prop_info *info = __system_property_find(gles_property);
+  if (!info || __system_property_find("apksim.fixture.absent")) FAIL("unexpected property lookup");
+  int (*legacy)(const prop_info *, char *, char *) = dlsym(RTLD_DEFAULT, "__system_property_read");
+  char read_name[PROP_NAME_MAX], read_value[PROP_VALUE_MAX];
+  if (!legacy || legacy(info, read_name, read_value) != length || strcmp(read_name, gles_property) || strcmp(read_value, value))
+    FAIL("GLES property legacy read returned different data");
+  PropertyRead read = {0};
+  __system_property_read_callback(info, read_gles_callback, &read);
+  if (strcmp(read.value, value) || read.serial != __system_property_serial(info))
+    FAIL("GLES property callback returned different data");
+  snprintf(err, sizeof err, "%s", value);
+  return err;
 }
 
 static const char *check_clock_sleep(void) {
@@ -474,6 +509,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
   const char *r = !strcmp(name, "uname")          ? check_uname()
                   : !strcmp(name, "sysinfo")      ? check_sysinfo()
                   : !strcmp(name, "clockSleep")   ? check_clock_sleep()
+                  : !strcmp(name, "glesProperty") ? check_gles_property()
                   : !strcmp(name, "statfs")       ? check_statfs(dir)
                   : !strcmp(name, "times")        ? check_times()
                   : !strcmp(name, "termios")      ? check_termios()

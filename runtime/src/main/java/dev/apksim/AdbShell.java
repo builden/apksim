@@ -604,6 +604,7 @@ final class AdbShell {
     p.put("ro.product.model", "apksim_" + d.name());
     p.put("ro.product.device", "apksim_" + d.name());
     p.put("ro.hardware", "apksim");
+    p.put(SystemFeatures.GLES_VERSION_PROPERTY, Integer.toString(SystemFeatures.GLES_VERSION));
     p.put("ro.product.cpu.abi", HostOs.apkAbi());
     p.put("ro.product.cpu.abilist", HostOs.apkAbi());
     p.put("ro.product.cpu.abilist64", HostOs.apkAbi());
@@ -1184,7 +1185,7 @@ final class AdbShell {
           return 0;
         }
         if (what.equals("features")) {
-          // What hasSystemFeature answers true for (SystemFeatures: the device's defaults and --feature), as pm prints it.
+          print("feature:reqGlEsVersion=0x" + Integer.toHexString(SystemFeatures.GLES_VERSION) + "\n");
           for (String f : onMain(SystemFeatures::present)) print("feature:" + f + "\n");
           return 0;
         }

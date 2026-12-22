@@ -159,6 +159,12 @@ class DeviceStateTest {
   }
 
   @Test
+  fun thePackageManagerReportsTheSameGlesVersion() {
+    val gles = context.packageManager.systemAvailableFeatures.single { it.name == null }
+    assertEquals(activities.deviceConfigurationInfo.reqGlEsVersion, gles.reqGlEsVersion)
+  }
+
+  @Test
   fun theConfigurationInfoFollowsTheDevice() {
     qualifiers("+notouch-qwerty-dpad")
     val info = activities.deviceConfigurationInfo

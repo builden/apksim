@@ -153,7 +153,10 @@ it; both also pass on an API 37 emulator (but for the shadow-only tests, skipped
   `memory` command sends trim callbacks and does not change these figures. `getProcessMemoryInfo` returns one record
   per PID and uses the host process footprint as a PSS estimate for the simulated app itself. Other records stay empty.
   `getDeviceConfigurationInfo` reports the system Configuration's touch screen, keyboard and navigation
-  (`Device.configuration`; a TV's follow), plus GLES 3.0 without loading GLES.
+  (`Device.configuration`; a TV's follow), plus the GLES 3.0 device profile without loading a driver.
+  `SystemFeatures` uses that version for the unnamed `FeatureInfo` and `pm list features`. Java system properties
+  and `adb shell getprop` expose it as `ro.opengles.version`. `ElfLoader` publishes the same value to the bionic
+  property readers before native library initializers. `DeviceStateTest` and `NativeLoaderTest` check the agreement.
 - `AppTasks`: the app's one task, id 1 in `Activity.getTaskId()`, `getAppTasks()` and `dumpsys activity` (`Host` keeps one stack). Its info is read from
   the activities alive at the call, the one whose onCreate is running included (`appTasks[0].setExcludeFromRecents(true)` is called there).
   `finishAndRemoveTask` finishes them all after the call returns, without the app's own `finish()`, as the system does: a running

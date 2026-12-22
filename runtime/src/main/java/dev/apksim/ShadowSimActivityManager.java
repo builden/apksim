@@ -80,7 +80,7 @@ public class ShadowSimActivityManager extends ShadowActivityManager {
     if (c.keyboard != Configuration.KEYBOARD_UNDEFINED && c.keyboard != Configuration.KEYBOARD_NOKEYS) {
       info.reqInputFeatures |= ConfigurationInfo.INPUT_FEATURE_HARD_KEYBOARD;
     }
-    info.reqGlEsVersion = 0x00030000;
+    info.reqGlEsVersion = SystemFeatures.GLES_VERSION;
     return info;
   }
 

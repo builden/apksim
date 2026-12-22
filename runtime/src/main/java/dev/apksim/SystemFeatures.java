@@ -25,6 +25,9 @@ import org.robolectric.util.ReflectionHelpers;
  * can also take a default away.
  */
 final class SystemFeatures {
+  static final String GLES_VERSION_PROPERTY = "ro.opengles.version";
+  static final int GLES_VERSION = 0x00030000;
+
   private SystemFeatures() {}
 
   /** What apksim adds on every device kind but a TV. */
@@ -112,6 +115,9 @@ final class SystemFeatures {
     // getSystemAvailableFeatures: Robolectric keeps a separate list (empty, so null), which a device fills from the same.
     ShadowPackageManager pm = Shadows.shadowOf(app.getPackageManager());
     pm.clearSystemAvailableFeatures();
+    FeatureInfo graphics = new FeatureInfo();
+    graphics.reqGlEsVersion = GLES_VERSION;
+    pm.addSystemAvailableFeature(graphics);
     for (String f : present()) {
       FeatureInfo fi = new FeatureInfo();
       fi.name = f;

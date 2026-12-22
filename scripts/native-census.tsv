@@ -622,7 +622,7 @@ __system_property_foreach	c	missing	missing
 __system_property_get	c	shim	shim
 __system_property_read	c	shim	shim
 __system_property_read_callback	c	shim	shim
-__system_property_serial	c	missing	missing
+__system_property_serial	c	shim	shim
 __system_property_set	c	host-differs	host-differs	mac: not in the host's headers; arm64: not in the host's headers; x86_64: not in the host's headers	Robolectric's copy; apksim has no property service, and a set fails for an app on a device too
 __system_property_wait	c	missing	missing
 __system_property_wait_any	c	missing	missing
