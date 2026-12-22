@@ -198,7 +198,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `getLength`/`64`, `getRemainingLength`/`64`, `isAllocated` (always 1), `close`; `AAsset_openFileDescriptor`/`64` a
   dup of the APK's descriptor with the stored asset's start and length (`AssetManager.openFd`), -1 for a compressed one
   as on a device; `AAssetManager_openDir` and `AAssetDir_getNextFileName`/`rewind`/`close` (files only, no subfolders;
-  a missing folder is an empty one). Only open, openDir and openFileDescriptor call Java; a thread the JVM never saw is
+  a missing folder is an empty one). The NDK's `AConfiguration_fromAssetManager` copies the language and country
+  bytes from that manager's current resource configuration into an `AConfiguration` created by the app. Its two
+  locale getters return the original bytes, including Android's packed three-letter codes.
+  A thread the JVM never saw is
   attached as a daemon at its first call and detached when it ends. Before, every Flutter app crashed in `libflutter.so` when
   `AAssetManager_open` gave the stub's -1 as a pointer (it reads `flutter_assets/FontManifest.json` and
   `NativeAssetsManifest.json` this way). Not done: nothing is mapped or streamed, whatever the mode: an open holds the

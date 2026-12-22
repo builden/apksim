@@ -1,3 +1,4 @@
+#include <android/configuration.h>
 #include <android/input.h>
 #include <android/log.h>
 #include <android/looper.h>
@@ -134,10 +135,27 @@ jint JNI_OnLoad(JavaVM *vm, void *reserved) {
   abort();  // A NativeActivity's platform load does not call JNI_OnLoad.
 }
 
+static void check_configuration(AAssetManager *manager) {
+  AConfiguration *config = AConfiguration_new();
+  if (!config) abort();
+  char language[3] = {1, 1, '.'}, country[3] = {1, 1, '.'};
+  AConfiguration_getLanguage(config, language);
+  AConfiguration_getCountry(config, country);
+  if (language[0] || language[1] || country[0] || country[1]) abort();
+  AConfiguration_fromAssetManager(config, manager);
+  AConfiguration_getLanguage(config, language);
+  AConfiguration_getCountry(config, country);
+  AConfiguration_delete(config);
+  if (language[2] != '.' || country[2] != '.') abort();
+  __android_log_print(ANDROID_LOG_INFO, "nativeactivityfixture", "native locale %c%c-%c%c",
+                      language[0], language[1], country[0], country[1]);
+}
+
 void ANativeActivity_onCreate(ANativeActivity *activity, void *saved, size_t size) {
   if (!activity->vm || !activity->env || !activity->clazz || !activity->assetManager ||
       !activity->internalDataPath || !activity->externalDataPath || activity->sdkVersion < 28 ||
       (saved ? size != 1 || *(uint8_t *)saved != marker : size != 0)) abort();
+  check_configuration(activity->assetManager);
   JNIEnv *env = activity->env;
   jclass type = (*env)->GetObjectClass(env, activity->clazz);
   jmethodID get_loader = (*env)->GetMethodID(env, type, "getClassLoader", "()Ljava/lang/ClassLoader;");

@@ -18,7 +18,7 @@
 
 static JavaVM *vm;
 static jclass helper;
-static jmethodID m_read, m_files, m_fd, m_afd_start, m_afd_length, m_afd_fd, m_afd_close;
+static jmethodID m_read, m_files, m_fd, m_afd_start, m_afd_length, m_afd_fd, m_afd_close, m_configuration_locale;
 static jfieldID f_fd;
 
 typedef struct Manager {
@@ -61,6 +61,7 @@ void assets_init(void *jenv) {
   m_afd_fd = !m_afd_length ? NULL : (*env)->GetMethodID(env, afd, "getFileDescriptor", "()Ljava/io/FileDescriptor;");
   m_afd_close = m_afd_fd ? (*env)->GetMethodID(env, afd, "close", "()V") : NULL;
   f_fd = m_afd_close ? (*env)->GetFieldID(env, fd, "fd", "I") : NULL;
+  m_configuration_locale = f_fd ? (*env)->GetStaticMethodID(env, c, "configurationLocale", "(Landroid/content/res/AssetManager;)I") : NULL;
   if ((*env)->ExceptionCheck(env)) {
     (*env)->ExceptionDescribe(env);
     return;
@@ -273,8 +274,38 @@ static int asset_fd(Asset *a, off_t *start, off_t *length) {
   return r;
 }
 
+typedef struct {
+  uint8_t language[2], country[2];
+} AssetConfiguration;
+
+static AssetConfiguration *configuration_new(void) {
+  return calloc(1, sizeof(AssetConfiguration));
+}
+
+static void configuration_from_assets(AssetConfiguration *out, Manager *manager) {
+  JNIEnv *env = env_for_call();
+  if (!env || !out || !manager) return;
+  jobject am = (*env)->NewLocalRef(env, manager->java);
+  if (!am) return;
+  uint32_t locale = (uint32_t)(*env)->CallStaticIntMethod(env, helper, m_configuration_locale, am);
+  (*env)->DeleteLocalRef(env, am);
+  if (threw(env, "AConfiguration_fromAssetManager")) return;
+  out->language[0] = locale >> 24;
+  out->language[1] = locale >> 16;
+  out->country[0] = locale >> 8;
+  out->country[1] = locale;
+}
+
+static void configuration_language(const AssetConfiguration *config, char *out) {
+  memcpy(out, config->language, sizeof(config->language));
+}
+
+static void configuration_country(const AssetConfiguration *config, char *out) {
+  memcpy(out, config->country, sizeof(config->country));
+}
+
 void *assets_lookup(const char *name) {
-  if (strncmp(name, "AAsset", 6)) return NULL;
+  if (strncmp(name, "AAsset", 6) && strncmp(name, "AConfiguration_", 15)) return NULL;
   static const struct { const char *name; void *fn; } table[] = {
       {"AAssetManager_fromJava", (void *)am_from_java}, {"AAssetManager_open", (void *)am_open},
       {"AAssetManager_openDir", (void *)am_open_dir}, {"AAssetDir_getNextFileName", (void *)dir_next},
@@ -285,6 +316,9 @@ void *assets_lookup(const char *name) {
       {"AAsset_getRemainingLength", (void *)asset_remaining}, {"AAsset_getRemainingLength64", (void *)asset_remaining64},
       {"AAsset_isAllocated", (void *)asset_is_allocated}, {"AAsset_openFileDescriptor", (void *)asset_fd},
       {"AAsset_openFileDescriptor64", (void *)asset_fd64},
+      {"AConfiguration_new", (void *)configuration_new}, {"AConfiguration_delete", (void *)free},
+      {"AConfiguration_fromAssetManager", (void *)configuration_from_assets},
+      {"AConfiguration_getLanguage", (void *)configuration_language}, {"AConfiguration_getCountry", (void *)configuration_country},
   };
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (!strcmp(name, table[i].name)) return table[i].fn;

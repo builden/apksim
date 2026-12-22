@@ -6,6 +6,11 @@ import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import org.robolectric.res.android.CppAssetManager2;
+import org.robolectric.res.android.ResTable_config;
+import org.robolectric.shadows.ShadowArscAssetManager10;
+import org.robolectric.util.ReflectionHelpers;
+import org.robolectric.util.ReflectionHelpers.ClassParameter;
 
 /**
  * The Java side of libandroid's asset calls for loaded ELF code (native/assets.c: AAssetManager_open, openDir,
@@ -15,6 +20,18 @@ import java.util.ArrayList;
  */
 final class NativeAssets {
   private NativeAssets() {}
+
+  /** The two language bytes followed by the two region bytes, including Android's packed three-letter codes. */
+  static int configurationLocale(AssetManager am) {
+    // AssetManager holds this monitor when applying a resource configuration.
+    synchronized (am) {
+      CppAssetManager2 manager = ReflectionHelpers.callStaticMethod(ShadowArscAssetManager10.class,
+          "NdkAssetManagerForJavaObject", ClassParameter.from(AssetManager.class, am));
+      ResTable_config config = ReflectionHelpers.callInstanceMethod(manager, "GetConfiguration");
+      return (config.language[0] & 0xff) << 24 | (config.language[1] & 0xff) << 16
+          | (config.country[0] & 0xff) << 8 | (config.country[1] & 0xff);
+    }
+  }
 
   /** The whole asset, or null when there is none (or it is a folder). */
   static byte[] read(AssetManager am, String name) {

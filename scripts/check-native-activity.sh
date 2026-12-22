@@ -17,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 
 APKSIM_HOME="$OUT/state" APKSIM_STANDBY=0 APKSIM_LOGCAT=1 "$ROOT/apksim" \
-  --headless --no-network --control 0 --timeout 30 --device 192x192 --status-bar off --nav-bar off \
+  --headless --no-network --control 0 --timeout 30 --device 192x192 --status-bar off --nav-bar off --locale fr-FR \
   "$ROOT/testapks/native-activity-fixture/fixture.apk" > "$LOG" 2>&1 &
 pid=$!
 
@@ -33,11 +33,13 @@ await_event() {
 }
 
 await_event 'window posted' 1
+await_event 'native locale fr-FR' 1
 port="$(awk '/^\[apksim\] control port / { print $NF; exit }' "$LOG")"
 python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/before.png" 'tap 192 192'
 await_event 'touch accepted' 1
 python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/touched.png" recreate
 await_event 'window posted' 2
+await_event 'native locale fr-FR' 2
 python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/after.png" 'tap 192 192'
 await_event 'touch accepted' 2
 python3 "$ROOT/scripts/drive.py" "$port" "shot $OUT/after-touch.png" quit
