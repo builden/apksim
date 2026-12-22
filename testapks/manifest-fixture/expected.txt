@@ -19,6 +19,7 @@ process at attachBaseContext={process} {process}
 factory class loader for application=true
 factory class loader in context=true
 factory class loader calls=1
+factory data visible in application=true
 onCreate.providers=1 own, 0 of :other
 started=Main injected as .Alias for .Alias
 process={process}

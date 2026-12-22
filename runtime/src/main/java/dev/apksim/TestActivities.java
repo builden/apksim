@@ -1264,8 +1264,7 @@ public final class TestActivities {
     @Implementation
     protected void callApplicationOnCreate(android.app.Application app) {
       initJniConstants();
-      // A running instance takes its data slot first (not a standby's warm-up, which has no APK yet), and with
-      // APKSIM_LOGCAT the app's log reaches stderr from onCreate on, not from Host.run (after it).
+      // A running instance attaches the data slot's device state. With APKSIM_LOGCAT its log reaches stderr here.
       if (testRun()) AppCallbacks.adopt(app);  // the process's Application callbacks, before its providers and onCreate
       boolean instance = !testRun() && System.getProperty("apksim.package") != null;
       if (instance) {

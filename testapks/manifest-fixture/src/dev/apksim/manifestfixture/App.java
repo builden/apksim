@@ -2,6 +2,7 @@ package dev.apksim.manifestfixture;
 
 import android.app.Application;
 import android.content.Context;
+import java.io.File;
 
 public class App extends Application {
   private String atAttach;
@@ -19,6 +20,7 @@ public class App extends Application {
     Facts.say("factory class loader for application", Factory.applicationUsedFactoryLoader);
     Facts.say("factory class loader in context", getClassLoader() instanceof Factory.FixtureClassLoader);
     Facts.say("factory class loader calls", Facts.count("factory.classLoader"));
+    Facts.say("factory data visible in application", new File(getDataDir(), Factory.DATA_MARKER).isFile());
     Facts.say("onCreate.providers", Facts.count("TwoNames") + " own, " + Facts.count("OtherProvider") + " of :other");
   }
 }

@@ -85,8 +85,6 @@ final class SlotDevice {
     // settings as it left them.
     boolean restarted = Restarts.restarted();
     if (!restarted) seedFiles(sd);
-    // --data-file is written at every launch, a restarted app's too (issue 752): it says how this app starts.
-    if (Restarts.restoreId() == null) seedDataFiles(slot);  // a task restore keeps the app’s latest writes
     defaults = snapshot();
     Map<String, String> stored = read(d.resolve(SETTINGS));
     stored.forEach((k, v) -> {
@@ -158,7 +156,7 @@ final class SlotDevice {
 
   /**
    * Writes the launch's {@code --data-file} seeds into the app's data folder, the slot itself, before
-   * Application.onCreate, over what the app had there. The 72 KB in all is shared with {@code --sdcard-file}.
+   * the component factory runs, over what the app had there. The 72 KB in all is shared with {@code --sdcard-file}.
    */
   static void seedDataFiles(Path slot) throws IOException {
     java.util.List<SdcardSeeds.File> seeds = new java.util.ArrayList<>();

@@ -438,7 +438,8 @@ but `dalvik.system.DexFile`'s natives, where ART opens the files and defines a c
   `TestActivities.ShadowSimContextImpl`, as Robolectric's answers the JVM's without asking `LoadedApk`). Its parent is
   the JVM's application loader, which defines the app's classes as before, so both give the same classes. On API 29+
   the app's `AppComponentFactory.instantiateClassLoader` receives that base loader and a copy of `ApplicationInfo`.
-  The returned loader is used for application creation and package contexts. The manifest fixture verifies both.
+  The returned loader is used for application creation and package contexts. The manifest fixture checks those
+  uses and that data written through `ApplicationInfo.dataDir` is visible in `Application.onCreate`.
   The base loader supports code that puts files on the app's path by reflection on `pathList` (Play Core's SplitCompat,
   hot-fix libraries, the old MultiDex): `AppClasses.open`, which the JVM asks for each class of the app's, looks at
   `dexElements`

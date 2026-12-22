@@ -800,8 +800,8 @@ First review:
   matches the ticket's. The session then ends without a word (its slot erased as always); packs older than the ticket
   go with a sweep. A session that has no data slot yet answers `h {"error"}` and runs on; a pack that fails answers
   the error and ends.
-- **What the server packs**: the slot path comes from the instance's output, which app code (attachBaseContext)
-  can write before apksim does, so it is taken only when it is one of this server's slots and the session's own JVM
+- **What the server packs**: the instance reports its slot before the component factory runs. App code can also
+  write to the instance's output, so the server accepts the path only when it is one of its slots and the session's JVM
   holds its `.lock` open (lsof on the Mac, `/proc/<pid>/fd` on Linux, checked before the app quits; the JVM is the
   process the kernel reports as listening on its control port: lsof on the Mac, `/proc/net/tcp` and `/proc/*/fd` on Linux; the process serve started when that finds no single listener). Else the
   app could name any folder (the server user's, another visitor's slot) for the tab to download. The pack is read

@@ -252,10 +252,19 @@ final class AppLoader {
     public ClassLoader getClassLoader() {
       ClassLoader ready = made;
       if (ready != null) return ready;
-      ClassLoader system = super.getClassLoader();  // also makes the app's AppComponentFactory, the first time
       ApplicationInfo app = self.getApplicationInfo();
       String pkg = System.getProperty("apksim.package");
-      if (pkg == null || app == null || app.sourceDir == null || !pkg.equals(self.getPackageName())) return system;
+      if (pkg == null || app == null || app.sourceDir == null || !pkg.equals(self.getPackageName())) {
+        return super.getClassLoader();
+      }
+      if (!TestActivities.testRun()) {
+        try {
+          AppData.prepare();
+        } catch (IOException e) {
+          throw new IllegalStateException("app data slot", e);
+        }
+      }
+      super.getClassLoader();  // makes the app's AppComponentFactory on the first call
       synchronized (this) {
         if (made != null) return made;
         if (initializing != null) return initializing;

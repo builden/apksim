@@ -1457,41 +1457,9 @@ public class Host {
     return dataDir;
   }
 
-  /**
-   * Swaps the temp "pkg-dataDir" Robolectric made for a link to a directory that outlives the process. Once: the
-   * first call is from just before Application.onCreate (ShadowSimInstrumentation.callApplicationOnCreate), so the
-   * slot's serial (DeviceIdentity) is known and what onCreate writes lands in the slot; run's is then a no-op.
-   */
+  /** Attaches the slot's device state just before Application.onCreate. The app's own folder is already linked. */
   static synchronized void usePersistentDataDir(android.app.Application app) throws Exception {
-    if (dataDir != null) return;
-    String pkg = System.getProperty("apksim.package");
-    Path data = Storage.dataDir(Path.of(System.getProperty("apksim.cacheRoot")), pkg);
-    // --fresh: start as a just-installed app (as `ctl.py erase` would, but for the slot this instance holds).
-    // Not when the app restarted its process (Restarts): it comes back to the data it just wrote.
-    boolean fresh = Boolean.getBoolean("apksim.fresh") && !Restarts.restarted();
-    // --avd-wipe ID: Android Studio's Wipe Data of the AVD this instance is (scripts/avd.sh). Every start passes the last
-    // id; a slot whose record is another id still has the data from before the wipe.
-    String wipe = System.getProperty("apksim.avdWipe");
-    Path wiped = wipe == null ? null : Path.of(System.getProperty("apksim.cacheRoot"), "avd-wipes", pkg,
-        System.getProperty("apksim.avdName", "avd") + "@" + data.getFileName());
-    if (wiped != null && (!Files.exists(wiped) || !Files.readString(wiped).equals(wipe))) fresh = true;
-    if (fresh) Storage.clearDataDir(data);
-    // The slot's /sdcard and Settings values (SlotDevice), before onCreate reads them, as a device has them at app start.
-    SlotDevice.take(data, fresh, app);
-    if (fresh && wiped != null) {  // only now: a launch that fails before this leaves the wipe to the next one
-      Files.createDirectories(wiped.getParent());
-      Files.writeString(wiped, wipe);
-    }
-    SysFiles.seed();
-    dataDir = data;
-    // apksim serve learns the slot from here (not from `stats`, which waits for the activity to start): it empties the
-    // slot when the session ends, even if the app never got that far.
-    if (System.getProperty("apksim.dataSlots") != null) {
-      System.err.println("[apksim] data slot " + data + " pid " + ProcessHandle.current().pid());
-    }
-    Path link = RuntimeEnvironment.getTempDirectory().getBasePath().resolve(pkg + "-dataDir");
-    Storage.deleteTree(link);
-    Files.createSymbolicLink(link, data);
+    if (dataDir == null) dataDir = AppData.take(app);
   }
 
   private static void exit(int code, String reason) {

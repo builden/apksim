@@ -8,9 +8,12 @@ import android.content.BroadcastReceiver;
 import android.content.ContentProvider;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
+import java.io.File;
+import java.io.IOException;
 
 /** Makes Main through a constructor with an argument, as a dependency-injection library's factory does. */
 public class Factory extends AppComponentFactory {
+  static final String DATA_MARKER = "factory-startup-data";
   static boolean applicationUsedFactoryLoader;
   private FixtureClassLoader classLoader;
 
@@ -23,6 +26,11 @@ public class Factory extends AppComponentFactory {
   @Override
   public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo info) {
     Facts.made("factory.classLoader");
+    try {
+      new File(info.dataDir, DATA_MARKER).createNewFile();
+    } catch (IOException e) {
+      throw new IllegalStateException("write factory data", e);
+    }
     classLoader = new FixtureClassLoader(cl);
     return classLoader;
   }
