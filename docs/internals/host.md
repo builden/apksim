@@ -181,6 +181,18 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   frame contributes to the first count. If HotSpot did not produce a report, the exit status, unfinished phases and
   collected samples still remain. Raw JVM reports and samples are local diagnostic files under the private output.
   `scripts/check-startup-diagnostics.py` exercises these paths with the existing watchdog, native crash and window fixtures.
+
+  Existing reports can be symbolized offline. Supply an unstripped ELF or separate debug file with the same GNU
+  Build ID, with `llvm-readelf` and `llvm-symbolizer` on PATH.
+
+  ```sh
+  python3 scripts/symbolize-startup.py /tmp/apksim-startup/startup.json --symbol /path/to/library.so.debug \
+    > /tmp/apksim-startup/startup-symbolized.json
+  ```
+
+  Repeat `--symbol` for other module builds, or omit it to list the required Build IDs without LLVM.
+  The output retains the module offsets and adds function and source locations where the debug file resolves them.
+  Offsets from unmatched modules remain visible in the output. The input report and raw samples are kept.
 - `Exits`: why a running instance ends, one `[apksim] exit N: REASON` line on stderr for every way (issue 116: a
   process ended 0 with nothing in the log). The last activity finishing names it and the call, with the stack of
   the code that made it (`finish`, `finishAffinity`, `finishAndRemoveTask` shadows in `TestActivities.ShadowSimActivity`,

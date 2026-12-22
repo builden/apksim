@@ -87,7 +87,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   docker part is in `ci-smoke.sh`'s exit section), `check-startup-watchdog.sh` (both exit statuses during a blocked
   native initializer, before the first Host turn), `diagnose-startup.py` (one cold launch with a startup timeline,
   crash-thread correlation and optional macOS samples, host.md), `check-startup-diagnostics.py` (in `mac-native`,
-  captures an unfinished initializer, a fatal signal and a normal first frame), `check-translator.sh` (translates and runs `testapks/translator-fixture`, see "Instrumentation tests"),
+  captures an unfinished initializer, a fatal signal and a normal first frame), `symbolize-startup.py` (adds symbolic
+  locations to an existing report using local debug files matched by Build ID, host.md), `check-startup-symbols.py`
+  (checks matching and missing debug files), `check-translator.sh` (translates and runs `testapks/translator-fixture`, see "Instrumentation tests"),
   `class-cache-key-check.py` (CI quick check: the translator and the classes the class cache's key covers use nothing
   outside it that could change a translation: another apksim class unless its `ALLOWED` table says why it cannot, a
   system property `ClassCache.open` adds no suffix for, a class or resource loaded by name; and, through
