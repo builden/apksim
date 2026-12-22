@@ -167,10 +167,13 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   On Linux, omit `--sample-at` and start the container with `--network none` when comparing offline runs.
   The collector returns the APKSim exit status and saves `startup.json` and `launch.log` in the output directory.
   It uses isolated state and the cold launcher so the report, samples and HotSpot thread ID refer to the same process.
-  The journal records timed Java milestones, native mappings with available GNU Build IDs, the entry and return of
-  each ELF initializer and `JNI_OnLoad`, and the first app surface submission. A framework frame and an EGL or
-  NativeActivity software surface submission are separate milestones. Surface submission records a published buffer.
-  Screen content and continued drawing are checked separately.
+  The journal records timed Java milestones, native mappings with available GNU Build IDs, and the entry and return
+  of each ELF initializer and `JNI_OnLoad`. `java-library-loaded` names the library after a Java load and symbol
+  binding complete. `activity-resumed` names the concrete Activity after its `onResume` returns, including
+  transitions after the launcher Activity. The first 128 named milestones are kept. The report's `milestones` also
+  lists the distinct library and Activity names in first-seen order. It separately records the first framework frame
+  and the first EGL or NativeActivity software buffer submission. Screen content and continued drawing are checked
+  separately.
   Missing imports that were called are recorded with host thread IDs. `--calls` adds public `dlopen` and `dlsym`
   outcomes (result 1 for a returned handle or address, 0 for NULL). A failed lookup can be a normal fallback.
   The native writer appends each event before returning to guest code and limits calls and phases independently.

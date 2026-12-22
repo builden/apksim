@@ -1187,6 +1187,7 @@ public final class TestActivities {
     protected void callActivityOnResume(Activity activity) {
       org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).callActivityOnResume(activity);
       Restarts.resumed();  // a start that has landed is not pending: an exit after it is not a restart (issue 658)
+      StartupTrace.activityResumed(activity);
       if (!testRun() || activity.getWindow() == null) return;
       View decor = activity.getWindow().peekDecorView();
       if (decor == null || decor.getVisibility() == View.VISIBLE) return;

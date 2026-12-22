@@ -253,7 +253,7 @@ public class Host {
       Crashes.mainThreadDied(crash);  // returns only with -Dapksim.crashes=log, and no activity started to keep running
       throw crash;
     }
-    Timing.mark("activity-resumed");
+    if (!stack.isEmpty()) Timing.mark("activity-resumed");
     // (Not with --no-autofill: `apksim serve` instances must never sign anyone in with the owner's credentials.)
     autofill = Boolean.getBoolean("apksim.noAutofill") ? null
         : Autofill.load(Path.of(System.getProperty("apksim.cacheRoot")), System.getProperty("apksim.package"));

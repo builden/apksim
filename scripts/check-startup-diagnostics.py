@@ -59,10 +59,17 @@ def check(out):
         assert report["events"], report
         return report
 
+    apk = "native-activity-fixture/fixture.apk"
+    background = diagnose("no-activity", apk, 124, "--no-activity")
+    assert any(e["stage"] == "framework-ready" for e in background["events"]), background
+    assert not any(e["stage"] == "activity-resumed" for e in background["events"]), background
+    assert "[apksim] activity-resumed " not in (out / "no-activity" / "launch.log").read_text()
+
     stalled = diagnose("timeout", "startup-fixture/startup-fixture.apk", 124, "--anr-timeout", "0")
     assert any(e["module"] == "libstartupfixture.so" and e["detail"].startswith("DT_INIT_ARRAY[")
                and e["offset"] is not None for e in stalled["unfinished"]), stalled
     assert not any(e["stage"] == "first-frame" for e in stalled["events"]), stalled
+    assert stalled["milestones"]["java_libraries_loaded"] == [], stalled
 
     crashed = diagnose("crash", "gaps-fixture/gaps-fixture.apk", 134, "--feature", "gapsfixture.crash")
     assert crashed["crash"]["signal"] == "SIGSEGV", crashed
@@ -71,12 +78,16 @@ def check(out):
     assert calls[-2:] == ["apksim_fixture_missing_one", "apksim_fixture_missing_two"], crashed
     assert any(e["stage"] == "elf-mapped" and e["module"] == "libgapsfixture.so"
                for e in crashed["crash"]["thread_events"]), crashed
+    assert crashed["milestones"]["java_libraries_loaded"] == ["libgapsfixture.so"], crashed
     assert not crashed["unfinished"], crashed
 
-    apk = "native-activity-fixture/fixture.apk"
     observed = diagnose("frame", apk, 0, "--exit-after-first-frame")
     stages = {e["stage"] for e in observed["events"]}
     assert {"activity-resumed", "first-frame", "native-surface-submitted"} <= stages, observed
+    assert observed["milestones"] == {
+        "java_libraries_loaded": [], "activities_resumed": ["android.app.NativeActivity"],
+        "framework_first_frame": True, "native_surface": "software",
+    }, observed
     assert not observed["unfinished"], observed
     env = dict(os.environ, APKSIM_HOME=str(out / "plain-state"), APKSIM_STANDBY="0")
     env.pop("APKSIM_STARTUP_TRACE", None)

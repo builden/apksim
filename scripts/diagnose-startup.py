@@ -32,7 +32,7 @@ def captured_text(path, limit):
 def read_events(path):
     events = []
     incomplete = 0
-    # The writer allows 5,120 native records smaller than 640 bytes each and a handful of Java milestones.
+    # The journal caps native records and named Java milestones independently.
     for line in captured_text(path, 4 * 1024 * 1024).splitlines(keepends=True):
         try:
             if not line.endswith("\n"):
@@ -51,6 +51,18 @@ def read_events(path):
 
 def optional(value):
     return None if value == "-" else value
+
+
+def milestones(events):
+    instants = [event for event in events if event["state"] == "instant"]
+    return {
+        "java_libraries_loaded": list(dict.fromkeys(e["detail"] for e in instants
+                                                    if e["stage"] == "java-library-loaded" and e["detail"])),
+        "activities_resumed": list(dict.fromkeys(e["detail"] for e in instants
+                                                 if e["stage"] == "activity-resumed" and e["detail"])),
+        "framework_first_frame": any(e["stage"] == "first-frame" for e in instants),
+        "native_surface": next((e["detail"] for e in instants if e["stage"] == "native-surface-submitted"), None),
+    }
 
 
 def unfinished_phases(events):
@@ -155,7 +167,8 @@ def run(args, launch_options):
     report = {
         "schema_version": 1, "launch_id": uuid.uuid4().hex, "host": sys.platform, "exit_status": code,
         "collector_timeout": timed_out, "incomplete_records": incomplete, "events": events,
-        "last_completed": completed, "unfinished": unfinished, "crash": crash, "samples": samples,
+        "milestones": milestones(events), "last_completed": completed, "unfinished": unfinished,
+        "crash": crash, "samples": samples,
     }
     (out / "startup.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"APKSim exit {code}, {len(events)} startup events, report {out / 'startup.json'}")

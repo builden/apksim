@@ -203,6 +203,7 @@ final class ElfLoader {
     if (javaLoad) {
       OPENED_BY.put(name, new java.lang.ref.WeakReference<>(of));
       bindJavaSymbols(handle, of);
+      StartupTrace.javaLibraryLoaded(so);
     }
     return handle;
   }
