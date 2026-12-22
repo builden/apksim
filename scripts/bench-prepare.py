@@ -23,6 +23,19 @@ ROOT = Path(__file__).resolve().parents[1]
 MARK = re.compile(r"^\[apksim\] ([a-z][a-z-]+)\s+(\d+) ms$", re.MULTILINE)
 
 
+def framework_cache():
+    archive = ROOT / "work" / "app.aot"
+    stamp = ROOT / "work" / "app.aot.root"
+    runtime = ROOT / "work" / "apksim.jar"
+    try:
+        info = archive.stat()
+        if stamp.read_text().strip() == str(ROOT) and info.st_size and info.st_mtime_ns >= runtime.stat().st_mtime_ns:
+            return archive, stamp
+    except OSError:
+        pass
+    raise RuntimeError(f"missing or stale framework AOT for {ROOT}; run scripts/train.sh from that path")
+
+
 def elapsed_ms(started):
     return round((time.monotonic() - started) * 1000)
 
@@ -44,8 +57,8 @@ def run_trial(apk, preparation=None, journey=None, evidence=None):
     row = {"mode": "prepare" if preparation else "direct", "prepare_ms": 0, "ok": False}
     with tempfile.TemporaryDirectory(prefix="apksim-prepare-bench-") as temp:
         state = Path(temp).resolve()
-        for filename in ("app.aot", "app.aot.root"):
-            shutil.copy2(ROOT / "work" / filename, state / filename)
+        for path in framework_cache():
+            shutil.copy2(path, state / path.name)
         env = {name: value for name, value in os.environ.items() if not name.startswith("APKSIM_")}
         env.update(APKSIM_HOME=str(state), APKSIM_STANDBY="0", APKSIM_NO_DEFAULTS="1",
                    APKSIM_APK_AOT_AUTO="0", APKSIM_NO_CORE="1")
@@ -112,8 +125,10 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or not args.apk.is_file():
         parser.error("supply an existing APK and at least one round")
-    if not all((ROOT / "work" / filename).is_file() for filename in ("app.aot", "app.aot.root")):
-        parser.error("run scripts/train.sh in this checkout first")
+    try:
+        framework_cache()
+    except RuntimeError as error:
+        parser.error(str(error))
     journey = runpy.run_path(str(args.journey)).get("exercise") if args.journey else None
     if args.journey and not callable(journey):
         parser.error("the journey must define exercise(process, state, started, row, evidence)")
