@@ -383,6 +383,8 @@ final class ElfLoader {
   /** For {@code space} 0 {@code loader} is null: the app's own libraries. */
   private static native long nativeLoad(String path, String searchDir, long space, ClassLoader loader, boolean javaLoad);
 
+  static native String nativeActiveInitializer();
+
   private static native void nativeSetDeviceProperties(int gles, int sdk, String release);
 
   private static native void nativeSetOffline(boolean offline);

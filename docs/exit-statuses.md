@@ -59,7 +59,8 @@ state and stack, the main thread first.
   does on the main thread itself (`settle`, `wait-tree` and `wait until` run between turns; `shot`, `wshot`, `record`, `rec`,
   `memory`, `selftest`, `diff` and `debug` are not counted against the app).
 - Through the turn that draws the first frame the limit is at least 30 s: a cold launch of a large app translates its classes on that
-  thread. An ANR while loading an APK library also names the library.
+  thread. A timeout or ANR while loading an APK library names the library. When an ELF initializer is active,
+  it also reports the initializer's library, slot and relative address when it belongs to that library.
 - Serve and beam sessions run with the default; a session cannot change it.
 - Off with `--debug PORT`, or `--jvm` with a `jdwp` agent: a breakpoint is not an ANR.
 - Test runs (`--instrument`) have their own timeouts (`instrument.py --timeout`) and no watchdog.

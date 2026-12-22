@@ -150,7 +150,15 @@ final class Watchdog {
     Thread m = main;
     StringBuilder s = new StringBuilder(reason);
     String library = loadingLibrary;
-    if (library != null) s.append(" while loading ").append(library);
+    if (library != null) {
+      s.append(" while loading ").append(library);
+      try {
+        String initializer = ElfLoader.nativeActiveInitializer();
+        if (initializer != null) s.append(" (active ELF initializer: ").append(initializer).append(')');
+      } catch (LinkageError ignored) {
+        // The library name is still available when the native runtime could not be loaded.
+      }
+    }
     try {
       if (m != null) appendStack(s, m, m.getStackTrace());
       if (allThreads) {

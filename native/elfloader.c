@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jni.h>
 #ifdef __APPLE__
 #include <libkern/OSCacheControl.h>
 #elif defined(__aarch64__)
@@ -1025,6 +1026,50 @@ Module *elf_load(const char *path, char *err, size_t errlen) { return load_in(0,
 
 Module *elf_load_for(uint64_t space, const char *path, char *err, size_t errlen) { return load_in(space, path, err, errlen); }
 
+typedef void (*InitializerFn)(int, char **, char **);
+typedef struct {
+  const Module *module;
+  size_t slot;  // SIZE_MAX for DT_INIT
+  uintptr_t address;
+} Initializer;
+
+// The watchdog must be able to read this while the initializer holds load_lock.
+static pthread_mutex_t initializer_lock = PTHREAD_MUTEX_INITIALIZER;
+static Initializer active_initializer;
+
+static void run_initializer(const Module *module, InitializerFn fn, size_t slot) {
+  pthread_mutex_lock(&initializer_lock);
+  Initializer outer = active_initializer;
+  active_initializer = (Initializer){module, slot, (uintptr_t)fn};
+  pthread_mutex_unlock(&initializer_lock);
+
+  fn(0, NULL, NULL);
+
+  pthread_mutex_lock(&initializer_lock);
+  active_initializer = outer;
+  pthread_mutex_unlock(&initializer_lock);
+}
+
+JNIEXPORT jstring JNICALL Java_dev_apksim_ElfLoader_nativeActiveInitializer(JNIEnv *env, jclass cls) {
+  (void)cls;
+  if (pthread_mutex_trylock(&initializer_lock)) return NULL;
+  Initializer active = active_initializer;
+  pthread_mutex_unlock(&initializer_lock);
+  if (!active.module) return NULL;
+
+  // The loader retains initialized modules. This snapshot remains valid after releasing initializer_lock.
+  char phase[40];
+  if (active.slot == SIZE_MAX) strlcpy(phase, "DT_INIT", sizeof phase);
+  else snprintf(phase, sizeof phase, "DT_INIT_ARRAY[%zu]", active.slot);
+  char name[208];
+  uintptr_t offset = active.address - active.module->base;
+  if (offset < active.module->size)
+    snprintf(name, sizeof name, "%s %s at +0x%llx", active.module->name, phase, (unsigned long long)offset);
+  else
+    snprintf(name, sizeof name, "%s %s", active.module->name, phase);
+  return (*env)->NewStringUTF(env, name);
+}
+
 static void free_module(Module *m) {
   free(m->dir);
   free(m->phdr_copy);
@@ -1406,11 +1451,11 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   }
   munmap(file, st.st_size);
 
-  if (init) ((void (*)(int, char **, char **))(base + init))(0, NULL, NULL);
+  if (init) run_initializer(m, (InitializerFn)(base + init), SIZE_MAX);
   if (inita) {
-    void (**fn)(int, char **, char **) = (void *)at(m, base + inita);
+    InitializerFn *fn = (void *)at(m, base + inita);
     for (size_t i = 0; i < initasz / 8; i++) {
-      if (fn[i] && (uintptr_t)fn[i] != (uintptr_t)-1) fn[i](0, NULL, NULL);
+      if (fn[i] && (uintptr_t)fn[i] != (uintptr_t)-1) run_initializer(m, fn[i], i);
     }
   }
   result = m;
