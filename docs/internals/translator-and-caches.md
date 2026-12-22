@@ -433,12 +433,15 @@ but `dalvik.system.DexFile`'s natives, where ART opens the files and defines a c
   where `dex.DexFile` reads the header; every offset in a container counts from its start. Its extra header fields
   (container size, header offset) and each file's own checksum are checked. Only for code loaded at run time: an app's
   own APK with such a `classes.dex` is still read as its first file (no build tool writes them by default).
-- **The app's own loader** (`AppLoader`): `Context.getClassLoader()` is a real `PathClassLoader` over the app's APKs,
-  its splits and `nativeLibraryDir`, made when the package's Context is first asked (`ShadowSimLoadedApk`,
+- **The app's own loader** (`AppLoader`): the base is a real `PathClassLoader` over the app's APKs,
+  its splits and `nativeLibraryDir`, made when the package's loader is first asked for (`ShadowSimLoadedApk`,
   `TestActivities.ShadowSimContextImpl`, as Robolectric's answers the JVM's without asking `LoadedApk`). Its parent is
-  the JVM's application loader, which defines the app's classes as before, so both give the same classes. It is there
-  for code that puts files on the app's path by reflection on `pathList` (Play Core's SplitCompat, hot-fix libraries,
-  the old MultiDex): `AppClasses.open`, which the JVM asks for each class of the app's, looks at `dexElements`
+  the JVM's application loader, which defines the app's classes as before, so both give the same classes. On API 29+
+  the app's `AppComponentFactory.instantiateClassLoader` receives that base loader and a copy of `ApplicationInfo`.
+  The returned loader is used for application creation and package contexts. The manifest fixture verifies both.
+  The base loader supports code that puts files on the app's path by reflection on `pathList` (Play Core's SplitCompat,
+  hot-fix libraries, the old MultiDex): `AppClasses.open`, which the JVM asks for each class of the app's, looks at
+  `dexElements`
   (`AppLoader.added`, two field reads and an array comparison while nothing was added). A file ahead of the APK's own
   elements answers before the APK, one behind them after it, whether the class is asked of the Context's loader, by
   `Class.forName` or by the app's code naming it; the class is defined in the application loader, beside the app's.

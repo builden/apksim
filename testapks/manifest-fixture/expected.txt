@@ -8,6 +8,7 @@
 #   provider    made once, before Application.onCreate, in its own process only, for each of its authorities;
 #               android:authorities with several names separates them with semicolons (provider-element#auth)
 #   factory     AppComponentFactory (API 28) makes the application and every component of the process
+#               Its class-loader hook (API 29) supplies the loader before application creation.
 #   alias       the intent and getComponentName() name the alias; ActivityInfo.targetActivity the class
 #               (activity-alias-element)
 #   launchers   PackageManager orders by priority: the launcher is the alias (0), not the activity declared first (-1)
@@ -15,6 +16,9 @@
 # processes in the app's one process, and a call to another process's provider finds none
 # (website/pages/limitations.md "One process per app").
 process at attachBaseContext={process} {process}
+factory class loader for application=true
+factory class loader in context=true
+factory class loader calls=1
 onCreate.providers=1 own, 0 of :other
 started=Main injected as .Alias for .Alias
 process={process}

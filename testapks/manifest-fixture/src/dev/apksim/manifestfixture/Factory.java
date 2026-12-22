@@ -7,9 +7,26 @@ import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.ContentProvider;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 
 /** Makes Main through a constructor with an argument, as a dependency-injection library's factory does. */
 public class Factory extends AppComponentFactory {
+  static boolean applicationUsedFactoryLoader;
+  private FixtureClassLoader classLoader;
+
+  static final class FixtureClassLoader extends ClassLoader {
+    FixtureClassLoader(ClassLoader parent) {
+      super(parent);
+    }
+  }
+
+  @Override
+  public ClassLoader instantiateClassLoader(ClassLoader cl, ApplicationInfo info) {
+    Facts.made("factory.classLoader");
+    classLoader = new FixtureClassLoader(cl);
+    return classLoader;
+  }
+
   /** Counts the app's own components: a simulator may make a stand-in of its own through the app's factory. */
   private static void made(String kind, String name) {
     if (name.startsWith("dev.apksim.manifestfixture.")) Facts.made("factory." + kind);
@@ -19,6 +36,9 @@ public class Factory extends AppComponentFactory {
   public Application instantiateApplication(ClassLoader cl, String name) 
       throws InstantiationException, IllegalAccessException, ClassNotFoundException {
     made("application", name);
+    if (name.startsWith("dev.apksim.manifestfixture.")) {
+      applicationUsedFactoryLoader = classLoader != null && cl == classLoader;
+    }
     return super.instantiateApplication(cl, name);
   }
 

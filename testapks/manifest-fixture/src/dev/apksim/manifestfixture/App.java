@@ -16,6 +16,9 @@ public class App extends Application {
   public void onCreate() {
     super.onCreate();
     Facts.say("process at attachBaseContext", atAttach);
+    Facts.say("factory class loader for application", Factory.applicationUsedFactoryLoader);
+    Facts.say("factory class loader in context", getClassLoader() instanceof Factory.FixtureClassLoader);
+    Facts.say("factory class loader calls", Facts.count("factory.classLoader"));
     Facts.say("onCreate.providers", Facts.count("TwoNames") + " own, " + Facts.count("OtherProvider") + " of :other");
   }
 }

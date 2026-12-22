@@ -1,5 +1,7 @@
 package dev.apksim;
 
+import android.app.AppComponentFactory;
+import android.content.pm.ApplicationInfo;
 import dalvik.system.PathClassLoader;
 import java.io.IOException;
 import java.io.InputStream;
@@ -11,13 +13,15 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.annotation.RealObject;
 
 /**
- * The app's class loader as Android code knows it: what {@code Context.getClassLoader()} answers, a
- * {@link PathClassLoader} over the app's APKs. The app's classes themselves are the JVM's application loader's (they are
+ * The base for {@code Context.getClassLoader()}: a {@link PathClassLoader} over the app's APKs. An app factory can
+ * supply the package's effective loader. The app's classes themselves are the JVM's application loader's (they are
  * served to its class path, {@link AppClasses}), which is this one's parent, so asking either gives the same class.
  *
  * <p>It is there for code that puts files on the app's own path by reflection: Play Core's SplitCompat, hot-fix
@@ -240,27 +244,47 @@ final class AppLoader {
   @Implements(value = android.app.LoadedApk.class, isInAndroidSdk = false)
   public static class ShadowSimLoadedApk extends org.robolectric.shadows.ShadowLoadedApk {
     @RealObject private android.app.LoadedApk self;
-    private volatile AppLoader made;
+    private volatile ClassLoader made;
+    private ClassLoader initializing;
 
     @Implementation
     @Override
     public ClassLoader getClassLoader() {
-      AppLoader a = made;
-      if (a != null) return a.loader;
+      ClassLoader ready = made;
+      if (ready != null) return ready;
       ClassLoader system = super.getClassLoader();  // also makes the app's AppComponentFactory, the first time
-      android.content.pm.ApplicationInfo app = self.getApplicationInfo();
+      ApplicationInfo app = self.getApplicationInfo();
       String pkg = System.getProperty("apksim.package");
       if (pkg == null || app == null || app.sourceDir == null || !pkg.equals(self.getPackageName())) return system;
       synchronized (this) {
-        if (made == null) {
-          try {
-            made = new AppLoader(app);
-          } catch (IllegalAccessException e) {
-            throw new IllegalStateException(e);
-          }
-          current = made;
+        if (made != null) return made;
+        if (initializing != null) return initializing;
+        AppLoader base;
+        try {
+          base = new AppLoader(app);
+        } catch (IllegalAccessException e) {
+          throw new IllegalStateException(e);
         }
-        return made.loader;
+
+        // A factory can reenter through a Context or add dex files to the supplied loader during the callback.
+        AppLoader previous = current;
+        initializing = base.loader;
+        current = base;
+        try {
+          ClassLoader result = base.loader;
+          if (app.appComponentFactory != null && RuntimeEnvironment.getApiLevel() >= 29) {
+            AppComponentFactory factory = self.getAppFactory();
+            if (factory != null) {
+              result = Objects.requireNonNull(factory.instantiateClassLoader(result, new ApplicationInfo(app)),
+                  "AppComponentFactory.instantiateClassLoader returned null");
+            }
+          }
+          made = result;
+          return result;
+        } finally {
+          initializing = null;
+          if (made == null && current == base) current = previous;
+        }
       }
     }
   }

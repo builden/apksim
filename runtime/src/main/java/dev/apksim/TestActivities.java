@@ -949,7 +949,7 @@ public final class TestActivities {
   public static class ShadowSimContextImpl extends org.robolectric.shadows.ShadowContextImpl {
     @org.robolectric.annotation.RealObject private Context self;
 
-    /** The package's loader, as on a device: for the app's own, a PathClassLoader (AppLoader). */
+    /** The package's loader, including the one returned by its AppComponentFactory. */
     @Implementation
     @Override
     protected ClassLoader getClassLoader() {
