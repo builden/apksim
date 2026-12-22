@@ -231,6 +231,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   runtime both fail (the id names nothing, or a collected pool; "Cancel" for "Annuler"); after, both pass. It runs
   again with `-Dapksim.mappedResources=false` (the unmapped table: "Cancel" in French before, "Annuler" after).
   docs/perf-plan.md, "Resources mapped", has the measurements.
+- `CppApkAssets.Open` (Java `AssetManager.open`, `openNonAsset`, and file descriptors): opening a stored entry
+  leaves its bytes in the APK. A stream reads only its requested range, from the mapped archive or by seeking in a
+  short-lived `ZipFile` entry stream on the large-archive path. The inherited explicit `getBuffer` still copies the
+  full entry when a caller needs an array. `check-asset-list.sh` checks bounded reads, seeking, EOF and descriptors
+  with both ZIP backends.
 - `CppApkAssets.ForEachFile` (the same copy; `AssetManager.list`): answers from an index of the archive's `assets/`
   entries, built at the first call, with the device's rule (ApkAssets::ForEachFile, quoted in the file): the files
   directly in the directory, and each directory directly in it once. Robolectric's port walked every entry of every

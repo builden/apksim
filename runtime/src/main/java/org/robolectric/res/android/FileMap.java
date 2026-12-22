@@ -174,6 +174,19 @@ public class FileMap {
     return mFileName;
   }
 
+  boolean readStored(long offset, byte[] bytes, int start, int length) throws IOException {
+    var mapped = zipHandle.mapped;
+    if (mapped != null) {
+      if (mDataOffset < 0 || mDataOffset > mapped.limit() - (long) mDataLength) return false;
+      mapped.get((int) (mDataOffset + offset), bytes, start, length);
+      return true;
+    }
+    try (InputStream stream = zipFile.getInputStream(zipEntry)) {
+      stream.skipNBytes(offset);
+      return stream.readNBytes(bytes, start, length) == length;
+    }
+  }
+
   synchronized byte[] getDataPtr() {
     if (mDataPtr == null) {
       try {

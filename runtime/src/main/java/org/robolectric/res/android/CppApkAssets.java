@@ -509,21 +509,30 @@ public class CppApkAssets {
       return asset;
     } else {
       FileMap map = zipFileRO.createEntryFileMap(entry);
+      return map == null ? null : new StoredAsset(map, mode);
+    }
+  }
 
-      // if (!map.create(path_, .GetFileDescriptor(zip_handle_.get()), entry.offset,
-      //     entry.uncompressed_length, true /*readOnly*/)) {
-      //   System.err.println("Failed to mmap file '" + path + "' in APK '" + path_ + "'");
-      //   return null;
-      // }
+  // Keep file descriptors and stream reads lazy. _FileAsset.openChunk/read copy the entire entry.
+  private static final class StoredAsset extends Asset._FileAsset {
+    StoredAsset(FileMap map, AccessMode mode) {
+      mMap = map;
+      mStart = -1;
+      mLength = map.getDataLength();
+      mAccessMode = mode;
+    }
 
-      // apksim: openChunk eagerly copies the entry. APK-backed file descriptors only need the map's extent.
-      if (map == null) return null;
-      Asset._FileAsset asset = new Asset._FileAsset();
-      asset.mMap = map;
-      asset.mStart = -1;
-      asset.mLength = map.getDataLength();
-      asset.mAccessMode = mode;
-      return asset;
+    @Override
+    public int read(byte[] bytes, int start, int count) {
+      int length = (int) Math.min(count, getRemainingLength());
+      if (length == 0) return 0;
+      try {
+        if (!mMap.readStored(mOffset, bytes, start, length)) return -1;
+      } catch (IOException e) {
+        return -1;
+      }
+      mOffset += length;
+      return length;
     }
   }
 

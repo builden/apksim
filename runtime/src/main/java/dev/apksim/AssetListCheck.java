@@ -40,6 +40,7 @@ public final class AssetListCheck {
     for (Path apk : List.of(plain, withDirs)) {
       CppAssetManager2 am = manager(apk.toString());
       expectStoredDescriptor(am);
+      expectStoredStream(am);
       boolean dirs = apk == withDirs;
       expect(am, apk, "", dirs ? "a.txt b.txt empty ime" : "a.txt b.txt ime");
       expect(am, apk, "ime", "k1.json keyboard theme");
@@ -67,10 +68,10 @@ public final class AssetListCheck {
       if (ms > 400) fail("200 listings took " + ms + " ms: the archive is walked at each call");
     }
     if (failures > 0) {
-      System.out.println("FAIL: " + failures + " asset listing checks failed");
+      System.out.println("FAIL: " + failures + " asset checks failed");
       System.exit(1);
     }
-    System.out.println("asset listings ok");
+    System.out.println("asset listings and stored reads ok");
   }
 
   private static CppAssetManager2 manager(String... paths) {
@@ -113,6 +114,27 @@ public final class AssetListCheck {
       if (ReflectionHelpers.<Boolean>callInstanceMethod(asset, "isAllocated")) {
         fail("opening a stored descriptor allocated the entry's bytes");
       }
+    }
+  }
+
+  private static void expectStoredStream(CppAssetManager2 am) {
+    Asset asset = am.Open("b.txt", Asset.AccessMode.ACCESS_STREAMING);
+    if (asset == null) throw new AssertionError("missing stored b.txt");
+    byte[] bytes = {'!', '!', '!', '!', '!'};
+    if (asset.read(bytes, 1, 2) != 2 || !new String(bytes, StandardCharsets.UTF_8).equals("!as!!")) {
+      fail("stored stream did not copy into the requested destination range");
+    }
+    if (asset.seek(-3, Asset.SEEK_END) != 9 || asset.read(bytes, 1, 4) != 3
+        || !new String(bytes, StandardCharsets.UTF_8).equals("!txt!")
+        || asset.read(bytes, 1, 1) != 0) {
+      fail("stored stream did not seek, clamp the final read, or stop at EOF");
+    }
+    Object map = ReflectionHelpers.getField(asset, "mMap");
+    if (ReflectionHelpers.getField(map, "mDataPtr") != null) {
+      fail("reading part of a stored entry allocated the entire entry");
+    }
+    if (!new String(asset.getBuffer(false), StandardCharsets.UTF_8).equals("assets/b.txt")) {
+      fail("explicit buffer access did not return the entire stored entry");
     }
   }
 
