@@ -190,6 +190,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   (Mac and Linux, issue 801: translates Android errno with `a2d_errno` on macOS, unlike host `strerror` fallthrough,
   and falls back to `Unknown error N`).
   `loaderfixture.c` `properties`, `priority`, `libcNames`.
+- On macOS, `stat`, `lstat`, `fstat`, `fstatat` and their 64-bit aliases copy failures to the Android errno slot
+  even when the caller cached its address. `libcfixture.c` `files` checks missing paths and bad descriptors.
 - `assets.c` (Mac and Linux): libandroid's asset calls, through the app's own Java AssetManager
   (`dev.apksim.NativeAssets`), so native code sees the assets the app's Java code sees: `AAssetManager_fromJava` (one
   pointer per Java AssetManager, held by a weak reference so native code does not keep it alive), `AAssetManager_open` (stored ZIP

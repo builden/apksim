@@ -1124,18 +1124,21 @@ static int s_stat(const char *p, AStat *a) {
   struct stat s;
   int r = stat(p, &s);
   if (!r) to_astat(&s, a);
+  else set_errno(errno);
   return r;
 }
 static int s_lstat(const char *p, AStat *a) {
   struct stat s;
   int r = lstat(p, &s);
   if (!r) to_astat(&s, a);
+  else set_errno(errno);
   return r;
 }
 static int s_fstat(int fd, AStat *a) {
   struct stat s;
   int r = fstat(fd, &s);
   if (!r) to_astat(&s, a);
+  else set_errno(errno);
   return r;
 }
 static int s_fstatat(int d, const char *p, AStat *a, int flags) {
@@ -1143,6 +1146,7 @@ static int s_fstatat(int d, const char *p, AStat *a, int flags) {
   if (d == -100) d = AT_FDCWD;
   int r = fstatat(d, p, &s, flags & 0x100 ? AT_SYMLINK_NOFOLLOW : 0);
   if (!r) to_astat(&s, a);
+  else set_errno(errno);
   return r;
 }
 

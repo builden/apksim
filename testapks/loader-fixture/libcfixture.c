@@ -340,6 +340,15 @@ static const char *check_files(const char *dir) {
   if (fcntl(-1, F_GETFD) != -1 || *error != EBADF) FAIL("fcntl of an invalid fd: errno %d", *error);
   *error = 0;
   if (close(-1) != -1 || *error != EBADF) FAIL("close of an invalid fd: errno %d", *error);
+  *error = 0;
+  if (stat(b, &s) != -1 || *error != ENOENT) FAIL("stat of a missing file: errno %d", *error);
+  *error = 0;
+  if (lstat(b, &s) != -1 || *error != ENOENT) FAIL("lstat of a missing file: errno %d", *error);
+  *error = 0;
+  if (fstat(-1, &s) != -1 || *error != EBADF) FAIL("fstat of an invalid fd: errno %d", *error);
+  *error = 0;
+  if (fstatat(at, "libcfixture/file", &s, AT_SYMLINK_NOFOLLOW) != -1 || *error != ENOENT)
+    FAIL("fstatat of a missing file: errno %d", *error);
   close(at);
   return "ok";
 }
