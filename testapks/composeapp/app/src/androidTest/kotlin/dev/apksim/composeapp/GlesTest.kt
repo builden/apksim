@@ -43,7 +43,11 @@ class GlesTest {
       assertNotEquals("eglCreatePbufferSurface: ${EGL14.eglGetError()}", EGL14.EGL_NO_SURFACE, surface)
       assertTrue(EGL14.eglMakeCurrent(dpy, surface, surface, ctx))
       try {
-        android.util.Log.i("GlesTest", "EGL ${version[0]}.${version[1]}, ${GLES20.glGetString(GLES20.GL_RENDERER)}")
+        val renderer = GLES20.glGetString(GLES20.GL_RENDERER)
+        android.util.Log.i("GlesTest", "EGL ${version[0]}.${version[1]}, $renderer")
+        if (System.getProperty("apksim.gles.vulkanLoader") != null) {
+          assertTrue("ANGLE Vulkan renderer: $renderer", renderer?.contains("Vulkan") == true)
+        }
         val nativeVersion = LoaderFixture.glVersion()
         assertTrue("native GL version: $nativeVersion", nativeVersion?.startsWith("OpenGL ES") == true)
         assertEquals(GLES20.glGetString(GLES20.GL_VERSION), nativeVersion)

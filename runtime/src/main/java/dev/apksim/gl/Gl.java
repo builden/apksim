@@ -41,6 +41,7 @@ public final class Gl {
   private static volatile Boolean on;
   private static SymbolLookup egl;
   private static SymbolLookup gles;
+  private static boolean vulkan;
   private static final ConcurrentHashMap<String, MethodHandle> HANDLES = new ConcurrentHashMap<>();
 
   /** Whether calls go to a real GLES/EGL. */
@@ -70,6 +71,16 @@ public final class Gl {
     String eglName = mac ? "libEGL.dylib" : "libEGL.so";
     String glesName = mac ? "libGLESv2.dylib" : "libGLESv2.so";
     Arena global = Arena.global();
+    String vulkanLoader = mac ? System.getProperty("apksim.gles.vulkanLoader") : null;
+    if (vulkanLoader != null) {
+      try {
+        SymbolLookup.libraryLookup(Path.of(vulkanLoader), global);
+        vulkan = true;
+      } catch (RuntimeException e) {
+        System.err.println("[apksim] GLES: could not load Vulkan loader " + vulkanLoader + ": " + e);
+        return false;
+      }
+    }
     for (Path d : dirs) {
       if (Files.isRegularFile(d.resolve(eglName)) && Files.isRegularFile(d.resolve(glesName))) {
         try {
@@ -95,6 +106,8 @@ public final class Gl {
     System.err.println("[apksim] GLES: no GLES library found (set -Dapksim.gles.dir); GL calls do nothing");
     return false;
   }
+
+  static boolean usesVulkan() { return vulkan; }
 
   // The APK can query a Java-bound context from JNI, even if the library was loaded before eglMakeCurrent.
   // Keep the address alive with the same global arena as the Java bindings.

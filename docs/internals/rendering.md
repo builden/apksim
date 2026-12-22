@@ -126,6 +126,12 @@ current on by the thread's address and is never told that a thread ended, so a n
 have the context and its `eglCreatePbufferSurface` wrote through freed memory (`rx::PbufferSurfaceCGL::initialize` in
 the crash report). ExoPlayer's placeholder surface has a thread per player, and a suite of players died at a random
 one; `GlesTest` makes pbuffers on 180 threads in turn.
+On macOS `-Dapksim.gles.vulkanLoader=/absolute/path/to/libvulkan.dylib` loads a host Vulkan loader before ANGLE
+and requests its Vulkan platform display. It uses the selected host ICD (`VK_DRIVER_FILES`). The native EGL bridge
+and Java EGL14 use that same display. The bundled ANGLE on Apple M2 Pro exposed ES 3.1 through KosmicKrisp and
+completed a compute dispatch with buffer readback. A NativeActivity probe checked window presentation with sampled
+pixels. `GlesTest.drawsATriangleIntoAPbuffer` also checks the renderer when run with the loader property.
+
 ANGLE's Metal display has a race of its own: its sampler states (`rx::mtl::StateCache::getSamplerState`) are in an unlocked
 map that all its contexts share, and a context's first `glClear` puts one there. Two threads doing so at once freed
 the empty map's static table ("pointer being freed was not allocated", signal 6) or wrote past the new one (SIGSEGV): `GlesTest` died so

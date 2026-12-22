@@ -306,6 +306,18 @@ never come.
 rate. It is the biggest saving for many headless instances: the test app's Shader tab costs about 0.7 of a core at
 120 fps and 0.2 at 30.
 
+#### ANGLE over Vulkan on macOS
+
+For EGL and GLES apps on macOS, `apksim.gles.vulkanLoader` selects ANGLE's Vulkan backend. Supply a host Vulkan
+loader and select its driver with `VK_DRIVER_FILES`. The Android Emulator SDK's Vulkan directory is one source
+of a loader and driver. The available GLES version depends on the driver.
+
+```bash
+vulkan_dir="${ANDROID_HOME}/emulator/lib64/vulkan"
+VK_DRIVER_FILES="$vulkan_dir/libkosmickrisp_icd.json" \
+  apksim --gles on --jvm "-Dapksim.gles.vulkanLoader=$vulkan_dir/libvulkan.dylib" app.apk
+```
+
 ### Native library options
 
 | Option | Effect |
