@@ -1,16 +1,18 @@
 // libandroid's asset calls (the NDK's <android/asset_manager.h>, asset_manager_jni.h) for loaded ELF code, on macOS
 // and Linux alike: AAssetManager_fromJava, open and openDir, AAsset_* and AAssetDir_*. Flutter's engine reads its
 // flutter_assets this way. Assets are read through the app's own Java AssetManager (dev.apksim.NativeAssets), so
-// native code sees what the app's Java code sees. An open asset is read whole into memory of ours at AAssetManager_open
-// (what a device does for a compressed one, ACCESS_BUFFER), so AAsset_getBuffer, read and seek never call into Java
-// and work on any thread. AAsset_openFileDescriptor gives a dup of the APK's descriptor for a stored (uncompressed)
-// asset, -1 for a compressed one, as on a device. A thread the JVM never saw is attached (as a daemon) until it ends.
+// native code sees what the app's Java code sees. Stored assets are mapped read-only from the APK. Compressed assets
+// are read whole at AAssetManager_open. AAsset_getBuffer, read and seek never call into Java and work on any thread.
+// AAsset_openFileDescriptor gives a dup of the APK's descriptor for a stored asset, -1 for a compressed one.
+// A thread the JVM never saw is attached (as a daemon) until it ends.
 #include <jni.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -33,6 +35,8 @@ typedef struct {
   char *name;
   uint8_t *data;
   int64_t length, pos;
+  void *mapping;
+  size_t mapping_size;
 } Asset;  // AAsset
 
 typedef struct {
@@ -119,40 +123,69 @@ static Manager *am_from_java(JNIEnv *env, jobject am) {
   return m;
 }
 
+static int stored_fd(JNIEnv *env, jobject am, jstring jname, int64_t *start, int64_t *length);
+
+static void asset_close(Asset *a) {
+  if (!a) return;
+  if (a->mapping_size) munmap(a->mapping, a->mapping_size);
+  else free(a->data);
+  free(a->name);
+  free(a);
+}
+
+static void map_asset(Asset *asset, int fd, int64_t start, int64_t length) {
+  struct stat file;
+  if (start < 0 || length <= 0 || fstat(fd, &file) != 0 || start > file.st_size || length > file.st_size - start) return;
+  size_t offset = (size_t)(start % getpagesize());
+  if ((uint64_t)length > SIZE_MAX - offset) return;
+  size_t size = offset + (size_t)length;
+  void *mapping = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, (off_t)(start - (int64_t)offset));
+  if (mapping == MAP_FAILED) return;
+  asset->data = (uint8_t *)mapping + offset;
+  asset->length = length;
+  asset->mapping = mapping;
+  asset->mapping_size = size;
+}
+
 static Asset *am_open(Manager *m, const char *name, int mode) {
-  (void)mode;  // every asset is read whole (AASSET_MODE_BUFFER): the others only hint at how it will be read
+  (void)mode;  // Android's access modes are hints about how the asset will be read.
   if (!m || !name) return NULL;
   JNIEnv *env = env_for_call();
   if (!env) return NULL;
-  Asset *a = NULL;
+  Asset *a = calloc(1, sizeof *a);
+  if (!a) return NULL;
+  a->manager = m;
+  a->name = strdup(name);
+  jbyteArray bytes = NULL;
   jstring jname = (*env)->NewStringUTF(env, name);
   jobject am = (*env)->NewLocalRef(env, m->java);
+  if (threw(env, "AAssetManager_open") || !am || !jname || !a->name) goto failed;
+
+  int64_t start = 0, length = 0;
+  int fd = stored_fd(env, am, jname, &start, &length);
+  if (fd >= 0) {
+    map_asset(a, fd, start, length);
+    close(fd);
+    if (a->mapping_size) goto out;
+  }
+
   jvalue args[2] = {{.l = am}, {.l = jname}};
-  jbyteArray bytes = jname && am ? (*env)->CallStaticObjectMethodA(env, helper, m_read, args) : NULL;
-  if (threw(env, "AAssetManager_open") || !bytes) goto out;
+  bytes = (*env)->CallStaticObjectMethodA(env, helper, m_read, args);
+  if (threw(env, "AAssetManager_open") || !bytes) goto failed;
   jsize n = (*env)->GetArrayLength(env, bytes);
-  a = calloc(1, sizeof *a);
-  if (a) {
-    a->data = malloc(n ? (size_t)n : 1);
-    a->name = strdup(name);
-  }
-  if (!a || !a->data || !a->name) {
-    if (a) {
-      free(a->data);
-      free(a->name);
-      free(a);
-    }
-    a = NULL;
-    goto out;
-  }
+  a->data = malloc(n ? (size_t)n : 1);
+  if (!a->data) goto failed;
   (*env)->GetByteArrayRegion(env, bytes, 0, n, (jbyte *)a->data);
-  a->manager = m;
+  if (threw(env, "AAssetManager_open")) goto failed;
   a->length = n;
+  goto out;
+failed:
+  asset_close(a);
+  a = NULL;
 out:
   if (am) (*env)->DeleteLocalRef(env, am);
   if (bytes) (*env)->DeleteLocalRef(env, bytes);
   if (jname) (*env)->DeleteLocalRef(env, jname);
-  threw(env, "AAssetManager_open");
   return a;
 }
 
@@ -211,36 +244,23 @@ static int asset_read(Asset *a, void *buf, size_t count) {
 static int64_t asset_seek64(Asset *a, int64_t offset, int whence) {
   if (!a) return -1;
   int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? a->pos : whence == SEEK_END ? a->length : -1;
-  if (base < 0) return -1;
-  int64_t to = base + offset;
-  if (to < 0 || to > a->length) return -1;
-  return a->pos = to;
+  if (base < 0 || offset < -base || offset > a->length - base) return -1;
+  return a->pos = base + offset;
 }
 static off_t asset_seek(Asset *a, off_t offset, int whence) { return (off_t)asset_seek64(a, offset, whence); }
-
-static void asset_close(Asset *a) {
-  if (!a) return;
-  free(a->data);
-  free(a->name);
-  free(a);
-}
 
 static const void *asset_buffer(Asset *a) { return a ? a->data : NULL; }
 static int64_t asset_length64(Asset *a) { return a ? a->length : 0; }
 static off_t asset_length(Asset *a) { return (off_t)asset_length64(a); }
 static int64_t asset_remaining64(Asset *a) { return a ? a->length - a->pos : 0; }
 static off_t asset_remaining(Asset *a) { return (off_t)asset_remaining64(a); }
-static int asset_is_allocated(Asset *a) { return a != NULL; }  // always read into memory of ours
+static int asset_is_allocated(Asset *a) { return a && !a->mapping_size; }
 
-static int asset_fd64(Asset *a, int64_t *start, int64_t *length) {
-  if (!a) return -1;
-  JNIEnv *env = env_for_call();
-  if (!env) return -1;
+static int stored_fd(JNIEnv *env, jobject am, jstring jname, int64_t *start, int64_t *length) {
+  if (!am || !jname) return -1;
   int r = -1;
-  jstring jname = (*env)->NewStringUTF(env, a->name);
-  jobject am = (*env)->NewLocalRef(env, a->manager->java);
   jvalue args[2] = {{.l = am}, {.l = jname}};
-  jobject afd = jname && am ? (*env)->CallStaticObjectMethodA(env, helper, m_fd, args) : NULL;
+  jobject afd = (*env)->CallStaticObjectMethodA(env, helper, m_fd, args);
   if (afd && !threw(env, "AAsset_openFileDescriptor")) {
     jlong s = (*env)->CallLongMethodA(env, afd, m_afd_start, NULL);
     jlong n = (*env)->CallLongMethodA(env, afd, m_afd_length, NULL);
@@ -258,10 +278,20 @@ static int asset_fd64(Asset *a, int64_t *start, int64_t *length) {
     threw(env, "AAsset_openFileDescriptor");
   }
   if (afd) (*env)->DeleteLocalRef(env, afd);
-  if (am) (*env)->DeleteLocalRef(env, am);
-  if (jname) (*env)->DeleteLocalRef(env, jname);
   threw(env, "AAsset_openFileDescriptor");
   return r;
+}
+
+static int asset_fd64(Asset *a, int64_t *start, int64_t *length) {
+  if (!a) return -1;
+  JNIEnv *env = env_for_call();
+  if (!env) return -1;
+  jstring jname = (*env)->NewStringUTF(env, a->name);
+  jobject am = (*env)->NewLocalRef(env, a->manager->java);
+  int fd = threw(env, "AAsset_openFileDescriptor") ? -1 : stored_fd(env, am, jname, start, length);
+  if (am) (*env)->DeleteLocalRef(env, am);
+  if (jname) (*env)->DeleteLocalRef(env, jname);
+  return fd;
 }
 
 static int asset_fd(Asset *a, off_t *start, off_t *length) {

@@ -1,14 +1,20 @@
 package dev.apksim;
 
+import java.io.FileInputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
+import org.robolectric.res.android.Asset;
 import org.robolectric.res.android.AssetDir;
 import org.robolectric.res.android.CppApkAssets;
 import org.robolectric.res.android.CppAssetManager2;
+import org.robolectric.res.android.Ref;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * Checks what AssetManager.list answers (scripts/check-asset-list.sh, on a plain JVM): apksim's copy of
@@ -33,6 +39,7 @@ public final class AssetListCheck {
 
     for (Path apk : List.of(plain, withDirs)) {
       CppAssetManager2 am = manager(apk.toString());
+      expectStoredDescriptor(am);
       boolean dirs = apk == withDirs;
       expect(am, apk, "", dirs ? "a.txt b.txt empty ime" : "a.txt b.txt ime");
       expect(am, apk, "ime", "k1.json keyboard theme");
@@ -94,11 +101,35 @@ public final class AssetListCheck {
     System.out.println("FAIL: " + what);
   }
 
+  private static void expectStoredDescriptor(CppAssetManager2 am) throws Exception {
+    Asset asset = am.Open("b.txt", Asset.AccessMode.ACCESS_RANDOM);
+    if (asset == null) throw new AssertionError("missing stored b.txt");
+    Ref<Long> start = new Ref<>(0L);
+    Ref<Long> length = new Ref<>(0L);
+    try (FileInputStream stream = new FileInputStream(asset.openFileDescriptor(start, length))) {
+      stream.getChannel().position(start.get());
+      String bytes = new String(stream.readNBytes(Math.toIntExact(length.get())), StandardCharsets.UTF_8);
+      if (!bytes.equals("assets/b.txt")) fail("stored descriptor did not address b.txt");
+      if (ReflectionHelpers.<Boolean>callInstanceMethod(asset, "isAllocated")) {
+        fail("opening a stored descriptor allocated the entry's bytes");
+      }
+    }
+  }
+
   private static void zip(Path out, String[] names) throws Exception {
     try (ZipOutputStream z = new ZipOutputStream(Files.newOutputStream(out))) {
       for (String n : names) {
-        z.putNextEntry(new ZipEntry(n));
-        if (!n.endsWith("/")) z.write(n.getBytes());
+        ZipEntry entry = new ZipEntry(n);
+        byte[] bytes = n.getBytes(StandardCharsets.UTF_8);
+        if (n.equals("assets/b.txt")) {
+          CRC32 crc = new CRC32();
+          crc.update(bytes);
+          entry.setMethod(ZipEntry.STORED);
+          entry.setSize(bytes.length);
+          entry.setCrc(crc.getValue());
+        }
+        z.putNextEntry(entry);
+        if (!n.endsWith("/")) z.write(bytes);
         z.closeEntry();
       }
     }

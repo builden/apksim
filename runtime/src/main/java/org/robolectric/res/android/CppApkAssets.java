@@ -516,11 +516,13 @@ public class CppApkAssets {
       //   return null;
       // }
 
-      Asset asset = Asset.createFromUncompressedMap(map, mode);
-      if (asset == null) {
-        System.err.println("Failed to mmap file '" + path + "' in APK '" + path_ + "'");
-        return null;
-      }
+      // apksim: openChunk eagerly copies the entry. APK-backed file descriptors only need the map's extent.
+      if (map == null) return null;
+      Asset._FileAsset asset = new Asset._FileAsset();
+      asset.mMap = map;
+      asset.mStart = -1;
+      asset.mLength = map.getDataLength();
+      asset.mAccessMode = mode;
       return asset;
     }
   }

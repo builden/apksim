@@ -1552,12 +1552,15 @@ static const char *assets_on(AAssetManager *am) {
 
   a = AAssetManager_open(am, "loader-fixture/stored.ogg", AASSET_MODE_RANDOM);
   if (!a) return "AAssetManager_open(loader-fixture/stored.ogg) gave NULL";
+  if (AAsset_isAllocated(a)) FAIL("stored.ogg was copied into allocated memory");
   if (AAsset_getLength(a) != 5000) FAIL("stored.ogg is %ld bytes, not 5000", (long)AAsset_getLength(a));
   buf = AAsset_getBuffer(a);
   for (int i = 0; buf && i < 5000; i++) {
     if (buf[i] != (uint8_t)(i * 7 + 3)) FAIL("stored.ogg's byte %d is %d", i, buf[i]);
   }
   if (!buf) FAIL("AAsset_getBuffer(stored.ogg) gave NULL");
+  if (AAsset_isAllocated(a)) FAIL("stored.ogg's buffer was copied into allocated memory");
+  if (AAsset_seek64(a, INT64_MAX, SEEK_END) != -1) FAIL("stored.ogg accepted a seek past INT64_MAX");
   off64_t start64 = -1, len64 = -1;
   fd = AAsset_openFileDescriptor64(a, &start64, &len64);
   if (fd < 0) FAIL("a stored asset gave no file descriptor");

@@ -192,10 +192,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `loaderfixture.c` `properties`, `priority`, `libcNames`.
 - `assets.c` (Mac and Linux): libandroid's asset calls, through the app's own Java AssetManager
   (`dev.apksim.NativeAssets`), so native code sees the assets the app's Java code sees: `AAssetManager_fromJava` (one
-  pointer per Java AssetManager, held by a weak reference so native code does not keep it alive), `AAssetManager_open` (the asset read whole into memory of
-  ours, whatever the mode: what a device does for a compressed asset with ACCESS_BUFFER; NULL for a missing asset or a
-  folder), `AAsset_getBuffer`, `read`, `seek`/`seek64` (Android's `handleSeek`: before the start or past the end is -1),
-  `getLength`/`64`, `getRemainingLength`/`64`, `isAllocated` (always 1), `close`; `AAsset_openFileDescriptor`/`64` a
+  pointer per Java AssetManager, held by a weak reference so native code does not keep it alive), `AAssetManager_open` (stored ZIP
+  entries are mapped read-only from the APK's descriptor; compressed entries are read whole, as with ACCESS_BUFFER;
+  NULL for a missing asset or folder), `AAsset_getBuffer`, `read`, `seek`/`seek64` (before the start or past the end is -1),
+  `getLength`/`64`, `getRemainingLength`/`64`, `isAllocated` (false for mapped assets), `close`; `AAsset_openFileDescriptor`/`64` a
   dup of the APK's descriptor with the stored asset's start and length (`AssetManager.openFd`), -1 for a compressed one
   as on a device; `AAssetManager_openDir` and `AAssetDir_getNextFileName`/`rewind`/`close` (files only, no subfolders;
   a missing folder is an empty one). The NDK's `AConfiguration_fromAssetManager` copies the language and country
@@ -204,9 +204,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   A thread the JVM never saw is
   attached as a daemon at its first call and detached when it ends. Before, every Flutter app crashed in `libflutter.so` when
   `AAssetManager_open` gave the stub's -1 as a pointer (it reads `flutter_assets/FontManifest.json` and
-  `NativeAssetsManifest.json` this way). Not done: nothing is mapped or streamed, whatever the mode: an open holds the
-  asset in the Java heap (read whole) and then in native memory, so a very large one (a game's pack file) can fail to
-  open where a device streams it; `AAssetManager_fromJava`'s small structs are never freed. `loaderfixture.c` `assets` (the test app's `loader-fixture/`
+  `NativeAssetsManifest.json` this way). Java's `AssetManager.openFd` resolves a stored entry's extent without reading
+  its bytes. Compressed native assets still hold a copy in the Java heap during open and then in native memory.
+  `AAssetManager_fromJava`'s small structs are never freed. `loaderfixture.c` `assets` (the test app's `loader-fixture/`
   assets, on the test's thread and a native one) / `NativeLoaderTest.assetsReadThroughLibandroid`.
 - **The native census** (`scripts/native-census.tsv`, `scripts/native-census.py`): what an import or a `dlsym` gets when
   no library of the APK has the name. One row per symbol of the NDK's libc, libm, libdl, liblog, libz, libandroid, EGL,
