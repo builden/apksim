@@ -459,6 +459,7 @@ public class ShadowSimEGL14 extends ShadowEGL14 {
     boolean swapped = ok(Gl.call("eglSwapBuffers", "IPP", display, target));
     if (frame != null) {
       if (!swapped || !window.frame.attachment().publish(frame)) frame.recycle();
+      else dev.apksim.StartupTrace.surfaceSubmitted("gles");
     }
     return swapped;
   }

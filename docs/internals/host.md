@@ -157,6 +157,27 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `scripts/check-exit-statuses.sh` on the test app's `apksim://anr?kind=sleep|spin&ms=N` and a first screenshot blocked on a pipe for 2 s with a 1 s limit.
   `scripts/check-startup-watchdog.sh` checks that a blocked native initializer during Application startup reports its APK
   library and main-thread stack for both exit statuses.
+- For a cold startup timeline that survives a fatal signal, run the collector from a checkout with a built runtime.
+  The output directory is private and must be new. Options after `--` go to the launcher.
+
+  ```sh
+  python3 scripts/diagnose-startup.py --timeout 15 --calls --sample-at 4 --sample-at 8 /tmp/apksim-startup APP.apk -- --no-network
+  ```
+
+  On Linux, omit `--sample-at` and start the container with `--network none` when comparing offline runs.
+  The collector returns the APKSim exit status and saves `startup.json` and `launch.log` in the output directory.
+  It uses isolated state and the cold launcher so the report, samples and HotSpot thread ID refer to the same process.
+  The journal records timed Java milestones, native mappings with available GNU Build IDs, the entry and return of
+  each ELF initializer and `JNI_OnLoad`, and the first app surface submission. A framework frame and an EGL or
+  NativeActivity software surface submission are separate milestones. Surface submission records a published buffer.
+  Screen content and continued drawing are checked separately.
+  Missing imports that were called are recorded with host thread IDs. `--calls` adds public `dlopen` and `dlsym`
+  outcomes (result 1 for a returned handle or address, 0 for NULL). A failed lookup can be a normal fallback.
+  The native writer appends each event before returning to guest code and limits calls and phases independently.
+  A `trace-limit` event marks where that part of the log stopped. The collector reads HotSpot's fatal signal and
+  selects events from its thread. If HotSpot did not produce a report, the exit status, unfinished phases and
+  collected samples still remain. Raw JVM reports and samples are local diagnostic files under the private output.
+  `scripts/check-startup-diagnostics.py` exercises these paths with the existing watchdog, native crash and window fixtures.
 - `Exits`: why a running instance ends, one `[apksim] exit N: REASON` line on stderr for every way (issue 116: a
   process ended 0 with nothing in the log). The last activity finishing names it and the call, with the stack of
   the code that made it (`finish`, `finishAffinity`, `finishAndRemoveTask` shadows in `TestActivities.ShadowSimActivity`,

@@ -283,13 +283,12 @@ static char all_libraries, system_library;
 #define A_RTLD_NOLOAD 4
 #define A_RTLD_NEXT ((void *)-1L)  // LP64 bionic: RTLD_DEFAULT is 0 and RTLD_NEXT -1, whatever the host's are
 
-static void *s_dlopen(const char *name, int flags) {
+static void *open_library(const char *name, int flags, Module *caller) {
   if (!name) return &all_libraries;
   const char *base = strrchr(name, '/');
   base = base ? base + 1 : name;
   Module *m;
   // From a library of a class loader the app made (a plugin's): the file it names, or its neighbour, before the app's.
-  Module *caller = elf_module_for(__builtin_return_address(0));
   if (caller && caller->space && elf_system_lib(base) != ELF_SYSTEM) {
     char own[1200], why[400] = "";
     if (base != name) strlcpy(own, name, sizeof own);
@@ -324,6 +323,17 @@ static void *s_dlopen(const char *name, int flags) {
   return DL_FAIL("dlopen failed: %s", err);
 }
 
+static void *s_dlopen(const char *name, int flags) {
+  const void *pc = __builtin_return_address(0);
+  Module *caller = name ? elf_module_for(pc) : NULL;
+  void *result = open_library(name, flags, caller);
+  if (startup_trace_calls()) {
+    const char *slash = name ? strrchr(name, '/') : NULL;
+    startup_trace("dlopen", result ? "ok" : "failed", caller, pc, slash ? slash + 1 : name, result != NULL);
+  }
+  return result;
+}
+
 static void *symbol(void *handle, const char *name, const void *caller) {
   void *p = NULL;
   if (handle == A_RTLD_NEXT) {
@@ -338,6 +348,8 @@ static void *symbol(void *handle, const char *name, const void *caller) {
     if (!p) p = elf_find_visible(elf_module_for(caller), name);
   }
   if (!p) p = bionic_lookup(name);
+  if (startup_trace_calls())
+    startup_trace("dlsym", p ? "ok" : "failed", elf_module_for(caller), caller, name, p != NULL);
   return p ? p : DL_FAIL("undefined symbol: %s", name);
 }
 

@@ -14,6 +14,7 @@ public final class Timing {
   }
 
   public static synchronized void mark(String stage) {
+    StartupTrace.timing(stage);
     long t = System.currentTimeMillis() - t0;
     // Verbose marks also give the process's CPU time so far, all threads (JIT, GC and helper threads included).
     String cpu = "verbose".equals(System.getProperty("apksim.timing")) ? String.format("  cpu %6d ms%s", cpuMs(), thread()) : "";

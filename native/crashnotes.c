@@ -13,10 +13,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __aarch64__
@@ -28,6 +30,80 @@
 static int scratch(char *path, size_t n, const char *file) {
   const char *dir = getenv("APKSIM_SCRATCH");
   return dir && *dir && snprintf(path, n, "%s/%s", dir, file) < (int)n;
+}
+
+// The reader runs after the process exits. Each event is one append, so a fatal signal needs no flush or handler.
+static _Atomic int startup_fd = -1;
+static int startup_calls;
+static atomic_uint startup_phases, startup_call_count;
+
+void startup_trace_init(void) {
+  const char *path = getenv("APKSIM_STARTUP_TRACE");
+  if (!path || !*path || startup_trace_enabled()) return;
+  int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+  if (fd < 0) return;
+  startup_calls = getenv("APKSIM_STARTUP_CALLS") != NULL;
+  atomic_store(&startup_fd, fd);
+}
+
+int startup_trace_enabled(void) { return atomic_load(&startup_fd) >= 0; }
+int startup_trace_calls(void) { return startup_trace_enabled() && startup_calls; }
+
+static void trace_field(char *out, size_t size, const char *value) {
+  size_t i = 0;
+  for (; i + 1 < size && value[i]; i++) {
+    unsigned char c = value[i];
+    out[i] = c >= 32 && c < 127 ? (char)c : '?';
+  }
+  out[i] = 0;
+}
+
+void startup_trace(const char *stage, const char *state, const Module *module, const void *pc,
+                   const char *detail, int result) {
+  int fd = atomic_load(&startup_fd);
+  if (fd < 0) return;
+  int saved = errno;
+  // Reserve space for phase completions even when public calls have exhausted their budget.
+  int call = !strcmp(stage, "unsupported") || !strcmp(stage, "dlopen") || !strcmp(stage, "dlsym");
+  unsigned limit = call ? 1024 : 4096;
+  atomic_uint *count = call ? &startup_call_count : &startup_phases;
+  unsigned before = atomic_load(count);
+  do {
+    if (before > limit) goto done;
+  } while (!atomic_compare_exchange_weak(count, &before, before + 1));
+  if (before == limit) {
+    stage = "trace-limit";
+    state = "instant";
+    detail = call ? "calls" : "phases";
+    module = NULL;
+    pc = NULL;
+    result = 0;
+  }
+  uint64_t tid;
+  struct timespec now;
+#ifdef __APPLE__
+  if (pthread_threadid_np(NULL, &tid) || clock_gettime(CLOCK_UPTIME_RAW, &now)) goto done;
+  unsigned long long crash_tid = pthread_mach_thread_np(pthread_self());  // HotSpot's Darwin tid
+#else
+  if (clock_gettime(CLOCK_MONOTONIC, &now)) goto done;
+  tid = (uint64_t)gettid();
+  unsigned long long crash_tid = tid;
+#endif
+  char name[128], info[161], offset[24] = "-";
+  trace_field(name, sizeof name, module ? module->name : "-");
+  trace_field(info, sizeof info, detail ? detail : "-");
+  uintptr_t address = (uintptr_t)pc;
+  if (module && address >= module->base && address - module->base < module->size)
+    snprintf(offset, sizeof offset, "0x%llx", (unsigned long long)(address - module->base));
+  char line[640];
+  int n = snprintf(line, sizeof line, "%llu\t%ld\t%llu\t%llu\t%s\t%s\t%s\t%llu\t%s\t%s\t%s\t%d\n",
+                   (unsigned long long)now.tv_sec * 1000000000ULL + (unsigned long long)now.tv_nsec,
+                   (long)getpid(), (unsigned long long)tid, crash_tid, stage, state, name,
+                   module ? (unsigned long long)module->space : 0, module && module->build_id[0] ? module->build_id : "-",
+                   offset, info, result);
+  if (n > 0 && n < (int)sizeof line) (void)!write(fd, line, n);
+done:
+  errno = saved;
 }
 
 void crash_note_missing(const Module *m, const char *name) {
@@ -71,6 +147,7 @@ static char *map_called(void) {
 
 void crash_note_called(const char *name) {
   int saved = errno;
+  startup_trace("unsupported", "instant", NULL, NULL, name, 0);
   pthread_mutex_lock(&called_lock);
   if (!called[0] || strcmp(called[0], name)) {
     if (!called[0]) called_file = map_called();

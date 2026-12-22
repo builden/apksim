@@ -85,7 +85,9 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   SDK or JVM: install's files, refusals and write order, the device names against `Device.java`/`Fold.java`, Studio's
   Start flags to launcher arguments, FATAL lines, Wipe Data, uninstall's pid check; see "adb device"), `check-exit-statuses.sh` (`--timeout` 124, the ANR watchdog 11 and what must not trip it, docs/exit-statuses.md; the
   docker part is in `ci-smoke.sh`'s exit section), `check-startup-watchdog.sh` (both exit statuses during a blocked
-  native initializer, before the first Host turn), `check-translator.sh` (translates and runs `testapks/translator-fixture`, see "Instrumentation tests"),
+  native initializer, before the first Host turn), `diagnose-startup.py` (one cold launch with a startup timeline,
+  crash-thread correlation and optional macOS samples, host.md), `check-startup-diagnostics.py` (in `mac-native`,
+  captures an unfinished initializer, a fatal signal and a normal first frame), `check-translator.sh` (translates and runs `testapks/translator-fixture`, see "Instrumentation tests"),
   `class-cache-key-check.py` (CI quick check: the translator and the classes the class cache's key covers use nothing
   outside it that could change a translation: another apksim class unless its `ALLOWED` table says why it cannot, a
   system property `ClassCache.open` adds no suffix for, a class or resource loaded by name; and, through

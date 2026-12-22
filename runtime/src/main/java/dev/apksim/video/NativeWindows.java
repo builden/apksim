@@ -172,7 +172,10 @@ public final class NativeWindows {
       Geometry geometry = window.locked;
       Bitmap picture = geometry.format == RGB_565 ? rgb565(window.pixels, geometry)
           : VideoSurfaces.rgbaBitmap(window.pixels, geometry.width, geometry.height, false, geometry.format == RGBX_8888);
-      if (VideoSurfaces.publish(window.texture, window.entry, picture)) return 0;
+      if (VideoSurfaces.publish(window.texture, window.entry, picture)) {
+        dev.apksim.StartupTrace.surfaceSubmitted("software");
+        return 0;
+      }
       picture.recycle();
       return NO_DEVICE;
     } catch (OutOfMemoryError exhausted) {

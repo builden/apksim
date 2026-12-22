@@ -35,6 +35,7 @@ typedef struct Module {
   uint64_t file_dev, file_ino;
   uintptr_t base;
   size_t size;
+  char build_id[129];  // GNU note, read only when startup diagnostics are enabled
   const void *symtab;
   const char *strtab;
   const uint32_t *gnu_hash;
@@ -140,6 +141,11 @@ void crash_note_called(const char *name);                    // native code call
 void crash_note_engine_install(void);                        // and, for an app that ends before it has drawn,
 void crash_note_engine(void);                                // the line that names the other engine
 void crash_notes_install(void);                              // macOS: say why a library's own system call ended the process
+void startup_trace_init(void);
+int startup_trace_enabled(void);
+int startup_trace_calls(void);
+void startup_trace(const char *stage, const char *state, const Module *module, const void *pc,
+                   const char *detail, int result);
 
 // jnigraphics.c: libjnigraphics (AndroidBitmap_*), through dev.apksim.NativeBitmaps. Init takes a JNIEnv *.
 void jnigraphics_init(void *env);

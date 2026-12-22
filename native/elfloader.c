@@ -24,6 +24,7 @@
 
 #define PT_LOAD 1
 #define PT_DYNAMIC 2
+#define PT_NOTE 4
 #define PT_TLS 7
 #define PT_GNU_RELRO 0x6474e552
 // Error messages name the APK entry a library came from, so it is clear which dependency brought it.
@@ -80,6 +81,34 @@
 typedef struct { uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t value, size; } Sym;
 typedef struct { uint64_t offset, info; int64_t addend; } Rela;
 typedef struct { uint32_t type, flags; uint64_t offset, vaddr, paddr, filesz, memsz, align; } Phdr;
+
+static void trace_build_id(Module *m, const uint8_t *file, size_t size, const Phdr *ph, int count) {
+  for (int i = 0; i < count; i++) {
+    const Phdr *p = &ph[i];
+    if (p->type != PT_NOTE || p->offset > size || p->filesz > size - p->offset) continue;
+    const uint8_t *note = file + p->offset;
+    size_t left = p->filesz;
+    while (left >= 12) {
+      uint32_t h[3];
+      memcpy(h, note, sizeof h);
+      note += sizeof h;
+      left -= sizeof h;
+      size_t name = ((size_t)h[0] + 3) & ~(size_t)3;
+      size_t data = ((size_t)h[1] + 3) & ~(size_t)3;
+      if (name > left || data > left - name) break;
+      if (h[2] == 3 && h[0] == 4 && h[1] && h[1] <= (sizeof m->build_id - 1) / 2 && !memcmp(note, "GNU", 4)) {
+        static const char hex[] = "0123456789abcdef";
+        for (size_t j = 0; j < h[1]; j++) {
+          m->build_id[2*j] = hex[note[name + j] >> 4];
+          m->build_id[2*j + 1] = hex[note[name + j] & 15];
+        }
+        return;
+      }
+      note += name + data;
+      left -= name + data;
+    }
+  }
+}
 
 #define ARENA_SIZE (1ULL << 33)
 uintptr_t elf_arena_lo, elf_arena_hi;
@@ -1044,6 +1073,7 @@ static char *initializer_envp[] = {NULL};
 
 JNIEXPORT void JNICALL Java_dev_apksim_ElfLoader_nativeSetConstructorProgramName(JNIEnv *env, jclass cls, jstring program) {
   (void)cls;
+  startup_trace_init();
   const char *name = (*env)->GetStringUTFChars(env, program, NULL);
   if (!name) return;
   if (*name) strlcpy(initializer_program, name, sizeof initializer_program);
@@ -1056,7 +1086,15 @@ static void run_initializer(const Module *module, InitializerFn fn, size_t slot)
   active_initializer = (Initializer){module, slot, (uintptr_t)fn};
   pthread_mutex_unlock(&initializer_lock);
 
+  int trace = startup_trace_enabled();
+  char phase[40];
+  if (trace) {
+    if (slot == SIZE_MAX) strlcpy(phase, "DT_INIT", sizeof phase);
+    else snprintf(phase, sizeof phase, "DT_INIT_ARRAY[%zu]", slot);
+    startup_trace("elf-init", "begin", module, (const void *)fn, phase, 0);
+  }
   fn(1, initializer_argv, initializer_envp);
+  if (trace) startup_trace("elf-init", "end", module, (const void *)fn, phase, 0);
 
   pthread_mutex_lock(&initializer_lock);
   active_initializer = outer;
@@ -1212,6 +1250,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   m->file_ino = (uint64_t)st.st_ino;
   m->base = base;
   m->size = total;
+  if (startup_trace_enabled()) trace_build_id(m, file, st.st_size, ph, phnum);
 #ifdef __APPLE__
   if (move_by) {
     m->moved_lo = base + move_lo;
@@ -1360,6 +1399,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   }
   m->next = modules;
   modules = m;
+  startup_trace("elf-mapped", "instant", m, NULL, NULL, 0);
   // For the crash summary (apksim --crash-summary): a library's addresses are anonymous mappings to the JVM's report, so
   // each load adds `BASE SIZE APK-ENTRY` to a file in the process's scratch folder (the launcher names it).
   {

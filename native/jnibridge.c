@@ -503,7 +503,9 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ElfLoader_nativeLoad(JNIEnv *env, jclass
     if (onload) {
       jobject outer = onload_loader;
       onload_loader = space ? loader : NULL;
-      onload(vm, NULL);
+      startup_trace("jni-onload", "begin", m, (const void *)onload, NULL, 0);
+      jint version = onload(vm, NULL);
+      startup_trace("jni-onload", "end", m, (const void *)onload, NULL, version);
       onload_loader = outer;
     }
   }
