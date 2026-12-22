@@ -357,6 +357,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   at EL0 (SIGILL after libffi writes a trampoline).
 - `crashnotes.c` (Mac and Linux): what a native crash's summary says besides the signal: a library's unimplemented
   imports, the last of them called, and on macOS the line for a library's own system call (host.md "Fatal signals").
+- On macOS, `clock_nanosleep` and arm64 `SYS_clock_nanosleep` share the host wait for realtime, monotonic and
+  boottime clocks. The libc entry returns errors directly and preserves `errno`. Absolute deadlines become relative
+  waits from the current clock reading. Clock steps and suspend during a wait remain a limit.
+  `NativeLoaderTest.clockSleepHonorsAbsoluteDeadlinesAndReturnsErrno` checks both entry points and invalid inputs.
 - On macOS, `sysinfo` and arm64 `SYS_sysinfo` fill Android's 112-byte struct with uptime, load averages, physical
   memory and swap. The process count describes the one simulated Android process. The Linux shim uses the host call.
   `NativeLoaderTest.sysinfoReportsMemoryInLinuxLayout` checks the layout and the RAM reported by both entry points.

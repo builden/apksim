@@ -807,7 +807,7 @@ clock_adjtime	c	missing	host-same
 clock_getcpuclockid	c	missing	host-same
 clock_getres	c	shim	host-same
 clock_gettime	c	shim	host-same
-clock_nanosleep	c	missing	host-same
+clock_nanosleep	c	shim	host-same
 clock_settime	c	host-differs	host-same	mac: int (int, timespec const*) against int (clockid_t, timespec const*), CLOCK_MONOTONIC 1/6, CLOCK_PROCESS_CPUTIME_ID 2/12, CLOCK_THREAD_CPUTIME_ID 3/16	Mac: CLOCK_* are other numbers
 clog	m	host-same	host-same
 clogf	m	host-same	host-same

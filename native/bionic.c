@@ -1398,6 +1398,14 @@ static int s_clock_gettime(int id, struct timespec *t) {
   clockid_t c = clock_a2d(id);
   return clock_gettime(c, t);
 }
+// Unlike syscall(), clock_nanosleep returns the Android errno directly.
+static int s_clock_nanosleep(int clock, int flags, const struct timespec *request, struct timespec *remainder) {
+  if (clock == 3) return d2a_errno(EINVAL);  // CLOCK_THREAD_CPUTIME_ID
+  int saved = errno;
+  long result = linux_syscall(115, clock, flags, (long)request, (long)remainder, 0, 0);
+  errno = saved;
+  return (int)-result;
+}
 // syscall() with AAPCS arguments: variadic ones travel in registers like named ones, so fixed parameters read them.
 // libc++abi's guard for function-local statics records the initializing thread with SYS_gettid and sleeps with
 // SYS_futex: when every thread got -1 from here, a second thread reaching a static another was initializing took it
@@ -1827,7 +1835,8 @@ static const Entry table[] = {
     E("open", s_open), E("__open_2", s_open_2), E("open64", s_open), E("openat", s_openat), E("openat64", s_openat), E("__openat_2", s_openat_2), E("lseek64", s_lseek64), E("lseek", s_lseek64), E("mkostemp", s_mkostemp), E("mkostemp64", s_mkostemp), E("mkostemps", s_mkostemps), E("mkostemps64", s_mkostemps), E("malloc_usable_size", s_malloc_usable_size), E("fcntl", s_fcntl), E("ioctl", s_ioctl),
     E("readdir", s_readdir), E("fwrite", s_fwrite), E("__fwrite_chk", s_fwrite_chk), E("fputs", s_fputs), E("fputc", s_fputc), E("fflush", s_fflush),
     E("mmap", s_mmap), E("mmap64", s_mmap), E("mremap", s_mremap), E("madvise", s_madvise), E("mincore", s_mincore), E("sysconf", s_sysconf), E("getauxval", s_getauxval),
-    E("clock_gettime", s_clock_gettime), E("clock_getres", s_clock_getres), E("syscall", s_syscall), E("prctl", s_prctl),
+    E("clock_gettime", s_clock_gettime), E("clock_getres", s_clock_getres), E("clock_nanosleep", s_clock_nanosleep),
+    E("syscall", s_syscall), E("prctl", s_prctl),
     E("__memcpy_chk", s_memcpy_chk), E("__memmove_chk", s_memmove_chk), E("__memset_chk", s_memset_chk), E("__strlen_chk", s_strlen_chk),
     E("__strchr_chk", s_strchr_chk), E("__strrchr_chk", s_strrchr_chk), E("__strcpy_chk", s_strcpy_chk), E("__strcat_chk", s_strcat_chk),
     E("__strncat_chk", s_strncat_chk), E("__strncpy_chk", s_strncpy_chk), E("__strlcpy_chk", s_strlcpy_chk), E("__strlcat_chk", s_strlcat_chk),

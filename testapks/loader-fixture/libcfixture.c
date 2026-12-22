@@ -25,6 +25,7 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <termios.h>
+#include <time.h>
 #include <uchar.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -67,6 +68,36 @@ static const char *check_sysinfo(void) {
     FAIL("sysinfo reported more free memory than total memory");
   if (libc.v.totalram != raw.v.totalram || libc.v.mem_unit != raw.v.mem_unit)
     FAIL("sysinfo and SYS_sysinfo disagree about physical memory");
+  return "ok";
+}
+
+static const char *check_clock_sleep(void) {
+  const struct timespec bad = {0, 1000000000L}, past = {0, 0};
+  errno = EBUSY;
+  if (clock_nanosleep(CLOCK_MONOTONIC, 0, &bad, NULL) != EINVAL || errno != EBUSY)
+    FAIL("clock_nanosleep must return EINVAL and preserve errno");
+  if (clock_nanosleep(CLOCK_MONOTONIC_RAW, TIMER_ABSTIME, &past, NULL) != EOPNOTSUPP)
+    FAIL("clock_nanosleep accepted CLOCK_MONOTONIC_RAW");
+  if (syscall(SYS_clock_nanosleep, INT32_MAX, TIMER_ABSTIME, &past, NULL) != -1 || errno != EINVAL)
+    FAIL("SYS_clock_nanosleep accepted an unknown clock");
+  for (int entry = 0; entry < 2; entry++) {
+    struct timespec now, deadline, remainder = {99, 99};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) FAIL("clock_gettime before sleep");
+    deadline = now;
+    deadline.tv_nsec += 8000000;
+    if (deadline.tv_nsec >= 1000000000L) {
+      deadline.tv_sec++;
+      deadline.tv_nsec -= 1000000000L;
+    }
+    errno = EBUSY;
+    long result = entry ? syscall(SYS_clock_nanosleep, CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, &remainder)
+                        : clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, &remainder);
+    if (result || errno != EBUSY) FAIL("absolute sleep entry %d returned %ld, errno %d", entry, result, errno);
+    if (remainder.tv_sec != 99 || remainder.tv_nsec != 99) FAIL("absolute sleep changed remainder");
+    if (clock_gettime(CLOCK_MONOTONIC, &now) || now.tv_sec < deadline.tv_sec ||
+        (now.tv_sec == deadline.tv_sec && now.tv_nsec < deadline.tv_nsec))
+      FAIL("absolute sleep entry %d returned early", entry);
+  }
   return "ok";
 }
 
@@ -442,6 +473,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_composeapp_LoaderFixture_checkLibc(JNI
   const char *name = (*env)->GetStringUTFChars(env, jname, NULL), *dir = (*env)->GetStringUTFChars(env, jdir, NULL);
   const char *r = !strcmp(name, "uname")          ? check_uname()
                   : !strcmp(name, "sysinfo")      ? check_sysinfo()
+                  : !strcmp(name, "clockSleep")   ? check_clock_sleep()
                   : !strcmp(name, "statfs")       ? check_statfs(dir)
                   : !strcmp(name, "times")        ? check_times()
                   : !strcmp(name, "termios")      ? check_termios()

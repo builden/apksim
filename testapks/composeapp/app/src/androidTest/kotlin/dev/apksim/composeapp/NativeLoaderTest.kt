@@ -166,6 +166,8 @@ class NativeLoaderTest {
 
   @Test fun sysinfoReportsMemoryInLinuxLayout() = assertEquals("ok", libc("sysinfo"))
 
+  @Test fun clockSleepHonorsAbsoluteDeadlinesAndReturnsErrno() = assertEquals("ok", libc("clockSleep"))
+
   @Test fun statfsAndStatvfsStayInsideTheirStructs() = assertEquals("ok", libc("statfs"))
 
   @Test fun timevalsAndRusageAreLinuxs() = assertEquals("ok", libc("times"))

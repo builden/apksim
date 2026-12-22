@@ -395,7 +395,7 @@ int raw_ready(void) {
 
 // The kernel's answer is a result or a negative error number of Linux's; errno is nobody's business.
 static long failed(void) { return -(long)bionic_errno_to_android(errno); }
-enum { A_EINVAL = 22, A_ENOSYS = 38, A_ERANGE = 34, A_ENOTDIR = 20 };
+enum { A_EPERM = 1, A_EFAULT = 14, A_ENOTDIR = 20, A_EINVAL = 22, A_ERANGE = 34, A_ENOSYS = 38, A_EOPNOTSUPP = 95 };
 
 enum { FUTEX_WAIT = 0, FUTEX_WAKE = 1, FUTEX_CMD_MASK = 0x7f };
 static long futex(uint32_t *addr, int op, uint32_t value, const struct timespec *timeout) {
@@ -454,9 +454,17 @@ static long getdents(int fd, char *out, size_t n) {
 }
 
 static long sleep_until(int clock, int absolute, const struct timespec *t, struct timespec *left) {
+  switch (clock) {
+    case 0: case 1: case 7: break;  // realtime, monotonic, boottime
+    case 8: case 9: return -A_EPERM;  // alarm clocks need permission to wake the system
+    case 2: case 3: case 4: case 5: case 6: case 11: return -A_EOPNOTSUPP;
+    default: return -A_EINVAL;
+  }
+  if (!t) return -A_EFAULT;
   if (t->tv_nsec < 0 || t->tv_nsec >= 1000000000 || t->tv_sec < 0) return -A_EINVAL;
   struct timespec rel = *t, now;
   if (absolute) {
+    // shortcut: the host wait uses an initial clock reading, revisit for realtime clock steps or suspend.
     int (*gettime)(int, struct timespec *) = bionic_lookup("clock_gettime");
     if (gettime(clock, &now)) return failed();
     rel.tv_sec -= now.tv_sec, rel.tv_nsec -= now.tv_nsec;
