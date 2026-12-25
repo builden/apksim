@@ -173,6 +173,13 @@ a run under pressure measures something else, and the report says how many launc
 after the first frame on purpose (the same day, the machine busier, load average 25), it failed on two batches: idle
 205 against 223 MB (+7.5% and +8.8%, p < 0.001 each), with standby +4.1% and +5.5% (the second just at its limit).
 
+To measure first opens with and without APK cache preparation, run
+`scripts/bench-prepare.py APP.apk --rounds 8 --output result.json` from a trained macOS checkout.
+Each launch gets fresh app data and a fresh APK cache, uses the same framework AOT, and starts a new JVM.
+The test alternates the execution order and reports preparation, first frame, and their combined wall time separately.
+A trusted local `--journey FILE.py` can drive the control port and add timings for an app-specific readiness check.
+Keep private APKs, journeys and results in local storage.
+
 To compare by hand: `scripts/bench.py N APK --warm --mem` (an instance's footprint 5 s after its first frame, and the
 standby's), and `footprint -v PID` / `vmmap --summary PID` for what grew (malloc, the heap's `VM_ALLOCATE`, the AOT
 cache's written pages as `mapped file`).
