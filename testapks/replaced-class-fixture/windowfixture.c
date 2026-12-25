@@ -1,5 +1,6 @@
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -34,7 +35,11 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_replacedfixture_NativeWindowActivity_ren
   dlclose(lib);
   int format = replacement ? WINDOW_FORMAT_RGB_565 : WINDOW_FORMAT_RGBX_8888;
   if (ANativeWindow_setBuffersGeometry(window, 0, 11, format) >= 0
+      || ANativeWindow_setBuffersGeometry(window, replacement ? 8192 : 4096, 4096, format) != 0
       || ANativeWindow_setBuffersGeometry(window, 23, 11, format) != 0
+      || ANativeWindow_setBuffersGeometry(window, 5, 5, -1) != -EINVAL
+      || ANativeWindow_setBuffersGeometry(window, 16385, 1, format) != -EINVAL
+      || ANativeWindow_setBuffersGeometry(window, 8192, 4097, format) != -EINVAL
       || ANativeWindow_getFormat(window) != format)
     return fail(env, "unexpected buffer geometry result");
 
@@ -78,7 +83,9 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_replacedfixture_NativeWindowActivity_ren
       || ANativeWindow_getHeight(window) != height)
     return fail(env, "reset did not restore native window dimensions");
   if (replacement) {
+    if (ANativeWindow_lock(window, &buffer, NULL)) return fail(env, "could not lock the last frame");
     ANativeWindow_release(window);
+    if (ANativeWindow_unlockAndPost(window) != -ENODEV) return fail(env, "lost the lock after the last release");
     return 0;
   }
   if (ANativeWindow_lock(window, &buffer, NULL) != 0) return fail(env, "second frame could not be locked");

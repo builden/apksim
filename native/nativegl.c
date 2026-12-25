@@ -34,7 +34,8 @@ typedef unsigned EGLBoolean;
 typedef int EGLint;
 enum {
   EGL_FALSE = 0, EGL_TRUE = 1, EGL_PBUFFER_BIT = 1, EGL_WINDOW_BIT = 4, EGL_DONT_CARE = -1, EGL_SUCCESS = 0x3000, EGL_NOT_INITIALIZED = 0x3001, EGL_BAD_ALLOC = 0x3003,
-  EGL_BAD_NATIVE_WINDOW = 0x300B, EGL_BAD_SURFACE = 0x300D, EGL_ALPHA_SIZE = 0x3021, EGL_RED_SIZE = 0x3024,
+  EGL_BAD_ATTRIBUTE = 0x3004, EGL_BAD_NATIVE_WINDOW = 0x300B, EGL_BAD_PARAMETER = 0x300C, EGL_BAD_SURFACE = 0x300D,
+  EGL_ALPHA_SIZE = 0x3021, EGL_RED_SIZE = 0x3024,
   EGL_NATIVE_VISUAL_ID = 0x302E, EGL_SAMPLES = 0x3031, EGL_SURFACE_TYPE = 0x3033, EGL_NONE = 0x3038, EGL_HEIGHT = 0x3056, EGL_WIDTH = 0x3057, EGL_DRAW = 0x3059,
   EGL_READ = 0x305A, EGL_CONTEXT_PRIORITY_LEVEL_IMG = 0x3100, EGL_RECORDABLE_ANDROID = 0x3142,
   EGL_FRAMEBUFFER_TARGET_ANDROID = 0x3147, EGL_PLATFORM_ANGLE_ANGLE = 0x3202, EGL_PLATFORM_ANGLE_TYPE_ANGLE = 0x3203,
@@ -419,10 +420,15 @@ static WinSurface *surfaces;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int bitmap_bgra = -1;  // whether a Bitmap's bytes run B, G, R, A here (NativeWindows.bgra)
 
-static Window *window_find(void *p) {
-  pthread_mutex_lock(&lock);
+static Window *window_locked(void *p) {
   Window *w = windows;
   while (w && w != p) w = w->next;
+  return w;
+}
+
+static Window *window_find(void *p) {
+  pthread_mutex_lock(&lock);
+  Window *w = window_locked(p);
   pthread_mutex_unlock(&lock);
   return w;
 }
@@ -592,8 +598,7 @@ static Window *w_from_surface(JNIEnv *env, jobject surface) {
 // Another reference to the window [p] is, or NULL when it is none.
 static Window *window_use(void *p) {
   pthread_mutex_lock(&lock);
-  Window *w = windows;
-  while (w && w != p) w = w->next;
+  Window *w = window_locked(p);
   if (w) w->refs++;
   pthread_mutex_unlock(&lock);
   return w;
@@ -640,9 +645,19 @@ static int32_t w_height(Window *w) {
 
 static int32_t w_format(Window *w) { return window_find(w) ? window_format(w) : -EINVAL; }
 
+static int fits_buffer(int width, int height, int format) {
+  return width <= 16384 && height <= 16384 &&
+      (int64_t)width * height * (format == WINDOW_FORMAT_RGB_565 ? 2 : 4) <= (64 << 20);
+}
+
 static int32_t w_set_geometry(Window *w, int32_t width, int32_t height, int32_t format) {
-  if (!window_find(w) || width < 0 || height < 0 || (width == 0) != (height == 0)) return -EINVAL;
+  if (width < 0 || height < 0 || (width == 0) != (height == 0) || !fits_buffer(width, height, format)) return -EINVAL;
+  if (format && format != WINDOW_FORMAT_RGBA_8888 && format != WINDOW_FORMAT_RGBX_8888 && format != WINDOW_FORMAT_RGB_565) return -EINVAL;
   pthread_mutex_lock(&lock);
+  if (!window_locked(w)) {
+    pthread_mutex_unlock(&lock);
+    return -EINVAL;
+  }
   if (w->state != W_FREE) {
     pthread_mutex_unlock(&lock);
     return -EBUSY;
@@ -651,25 +666,37 @@ static int32_t w_set_geometry(Window *w, int32_t width, int32_t height, int32_t 
   w->fixed_w = width;
   w->fixed_h = height;
   // 0 is the Surface's own again.
-  if (!format || format == WINDOW_FORMAT_RGBA_8888 || format == WINDOW_FORMAT_RGBX_8888 || format == WINDOW_FORMAT_RGB_565) w->format = format;
+  w->format = format;
   pthread_mutex_unlock(&lock);
   return 0;
 }
 
-// The window's buffer goes from one state to another, if it is in the first: one thread at a time has it.
-static int w_turn(Window *w, int from, int to) {
+// The lock owns a reference until unlockAndPost, even when the app releases its last one in between.
+static int w_begin(Window *w, int from) {
   pthread_mutex_lock(&lock);
-  int was = w->state;
-  if (was == from) w->state = to;
+  int result = -EINVAL;
+  if (window_locked(w) && w->state == from) {
+    w->state = W_BUSY;
+    if (from == W_FREE) w->refs++;
+    result = w->refs == 1 ? -ENODEV : 0;
+  }
   pthread_mutex_unlock(&lock);
-  return was == from;
+  return result;
+}
+
+static void w_end(Window *w, int state) {
+  pthread_mutex_lock(&lock);
+  w->state = state;
+  pthread_mutex_unlock(&lock);
+  if (state == W_FREE) w_release(w);
 }
 
 static int32_t w_take(Window *w, WindowBuffer *out, void *dirty) {
   int width, height;
   window_size(w, &width, &height);
-  if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return -EINVAL;
+  if (width <= 0 || height <= 0) return -EINVAL;
   int format = window_format(w), bpp = format == WINDOW_FORMAT_RGB_565 ? 2 : 4;
+  if (!fits_buffer(width, height, format)) return -EINVAL;
   if (!w->bits || w->bits_w != width || w->bits_h != height || w->bits_format != format) {
     // A new size or format starts from black: a device's first buffer of a size has nothing of the last frame either.
     uint8_t *bits = calloc((size_t)width * height, bpp);
@@ -705,9 +732,9 @@ static int32_t w_take(Window *w, WindowBuffer *out, void *dirty) {
 }
 
 static int32_t w_lock(Window *w, WindowBuffer *out, void *dirty) {
-  if (!window_find(w) || !out || !w_turn(w, W_FREE, W_BUSY)) return -EINVAL;
+  if (!out || w_begin(w, W_FREE)) return -EINVAL;
   int32_t r = w_take(w, out, dirty);
-  w_turn(w, W_BUSY, r ? W_FREE : W_LOCKED);
+  w_end(w, r ? W_FREE : W_LOCKED);
   return r;
 }
 
@@ -747,12 +774,15 @@ static int32_t w_post(JNIEnv *env, Window *w) {
 }
 
 static int32_t w_unlock_and_post(Window *w) {
-  if (!window_find(w) || !w_turn(w, W_LOCKED, W_BUSY)) return -EINVAL;
-  JNIEnv *env = env_for_call();
-  jthrowable app = hold(env);
-  int32_t r = env ? w_post(env, w) : -EINVAL;
-  let_go(env, app);
-  w_turn(w, W_BUSY, W_FREE);
+  int32_t r = w_begin(w, W_LOCKED);
+  if (r == -EINVAL) return r;
+  if (!r) {
+    JNIEnv *env = env_for_call();
+    jthrowable app = hold(env);
+    r = env ? w_post(env, w) : -EINVAL;
+    let_go(env, app);
+  }
+  w_end(w, W_FREE);
   return r;
 }
 
@@ -799,7 +829,8 @@ static EGLint e_get_error(void) {
 // Android has one display. The library's default one on a Mac is desktop OpenGL (rendering.md "GLES"): its Metal one. On
 // Linux it is one without a display server, where a pbuffer is all there is; Java's has it by the image's EGL_PLATFORM.
 static EGLDisplay e_get_display(void *native) {
-  if (native || !nativegl_load()) return NULL;
+  if (native) return fail(EGL_BAD_PARAMETER), NULL;
+  if (!ready()) return NULL;
 #ifdef __APPLE__
   pthread_once(&shader_once, await_shader_cache);  // before ANGLE's display, which compiles shaders of its own
   if (real.GetPlatformDisplayEXT) {
@@ -846,11 +877,12 @@ static EGLBoolean e_terminate(EGLDisplay display) {
   return r;
 }
 
-// Attributes without those [drop] names, in [out] (room for [n] ints).
-static const EGLint *without(const EGLint *in, const EGLint *drop, EGLint *out, size_t n) {
-  if (!in) return NULL;
+// Bound the input, including attributes we drop, and never pass a truncated list to the driver.
+enum { MAX_ATTR_INTS = 128 * 2 };
+static int without(const EGLint *in, const EGLint *drop, EGLint *out) {
   size_t o = 0;
-  for (size_t i = 0; in[i] != EGL_NONE && o + 3 <= n; i += 2) {
+  for (size_t i = 0; in && in[i] != EGL_NONE; i += 2) {
+    if (i == MAX_ATTR_INTS) return fail(EGL_BAD_ATTRIBUTE);
     int dropped = 0;
     for (const EGLint *d = drop; *d != EGL_NONE; d++) dropped |= in[i] == *d;
     if (!dropped) {
@@ -859,7 +891,7 @@ static const EGLint *without(const EGLint *in, const EGLint *drop, EGLint *out, 
     }
   }
   out[o] = EGL_NONE;
-  return out;
+  return 1;
 }
 
 #ifndef __APPLE__
@@ -896,13 +928,12 @@ static EGLBoolean e_get_configs(EGLDisplay display, EGLConfig *configs, EGLint s
 static EGLBoolean e_choose_config(EGLDisplay display, const EGLint *attributes, EGLConfig *configs, EGLint size, EGLint *count) {
   if (!ready()) return EGL_FALSE;
   static const EGLint android[] = {EGL_RECORDABLE_ANDROID, EGL_FRAMEBUFFER_TARGET_ANDROID, EGL_NONE};
-  EGLint copy[131];
-  const EGLint *asked = without(attributes, android, copy, 129);
+  EGLint copy[MAX_ATTR_INTS + 3];  // room for EGL_SURFACE_TYPE
+  if (!without(attributes, android, copy)) return EGL_FALSE;
 #ifdef __APPLE__
-  return LOCKED(real.ChooseConfig(display, asked, configs, size, count));
+  return LOCKED(real.ChooseConfig(display, copy, configs, size, count));
 #else
   size_t i = 0;
-  if (!asked) copy[0] = EGL_NONE;
   while (copy[i] != EGL_NONE && copy[i] != EGL_SURFACE_TYPE) i += 2;
   if (copy[i] == EGL_NONE) {  // EGL_WINDOW_BIT, when nothing is said
     copy[i] = EGL_SURFACE_TYPE;
@@ -953,8 +984,9 @@ static EGLBoolean e_get_config_attrib(EGLDisplay display, EGLConfig config, EGLi
 static EGLContext e_create_context(EGLDisplay display, EGLConfig config, EGLContext share, const EGLint *attributes) {
   if (!ready()) return NULL;
   static const EGLint android[] = {EGL_CONTEXT_PRIORITY_LEVEL_IMG, EGL_NONE};
-  EGLint copy[65];
-  return LOCKED(externaltex_context(real.CreateContext(display, config, share, without(attributes, android, copy, 65)), share));
+  EGLint copy[MAX_ATTR_INTS + 1];
+  if (!without(attributes, android, copy)) return NULL;
+  return LOCKED(externaltex_context(real.CreateContext(display, config, share, copy), share));
 }
 
 static EGLSurface pbuffer(WinSurface *ws, int w, int h) {
@@ -964,6 +996,11 @@ static EGLSurface pbuffer(WinSurface *ws, int w, int h) {
 
 static EGLSurface e_create_window_surface(EGLDisplay display, EGLConfig config, void *native, const EGLint *attributes) {
   if (!ready()) return NULL;
+  EGLint color[] = {EGL_NONE, 0};
+  for (size_t i = 0; attributes && attributes[i] != EGL_NONE; i += 2) {
+    if (i == MAX_ATTR_INTS) return fail(EGL_BAD_ATTRIBUTE), NULL;
+    if (attributes[i] == EGL_GL_COLORSPACE) memcpy(color, attributes + i, sizeof color);
+  }
   Window *w = window_use(native);  // the surface's reference
   if (!w) return fail(EGL_BAD_NATIVE_WINDOW), NULL;
   int width, height;
@@ -975,10 +1012,7 @@ static EGLSurface e_create_window_surface(EGLDisplay display, EGLConfig config, 
   }
   ws->display = display;
   ws->config = config;
-  ws->colorspace[0] = EGL_NONE;
-  for (const EGLint *a = attributes; a && *a != EGL_NONE; a += 2) {
-    if (*a == EGL_GL_COLORSPACE) memcpy(ws->colorspace, a, sizeof ws->colorspace);
-  }
+  memcpy(ws->colorspace, color, sizeof color);
   ws->pbuffer = LOCKED(pbuffer(ws, width, height));
   if (!ws->pbuffer) {  // the library's error stands
     w_release(w);
@@ -1004,8 +1038,9 @@ static EGLSurface e_create_window_surface(EGLDisplay display, EGLConfig config, 
 
 static EGLSurface e_create_platform_window_surface(EGLDisplay display, EGLConfig config, void *native, const intptr_t *attributes) {
   EGLint color[] = {EGL_NONE, 0, EGL_NONE};
-  for (const intptr_t *a = attributes; a && *a != EGL_NONE; a += 2) {
-    if (*a == EGL_GL_COLORSPACE) color[0] = EGL_GL_COLORSPACE, color[1] = (EGLint)a[1];
+  for (size_t i = 0; attributes && attributes[i] != EGL_NONE; i += 2) {
+    if (i == MAX_ATTR_INTS) return fail(EGL_BAD_ATTRIBUTE), NULL;
+    if (attributes[i] == EGL_GL_COLORSPACE) color[0] = EGL_GL_COLORSPACE, color[1] = (EGLint)attributes[i + 1];
   }
   return e_create_window_surface(display, config, native, color);
 }
