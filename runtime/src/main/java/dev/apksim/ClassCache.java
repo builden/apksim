@@ -244,6 +244,7 @@ final class ClassCache {
   private volatile boolean exiting;
   private int hintsSaved;
   private int unsaved;
+  private boolean saveFailed;
   private final AtomicInteger hits = new AtomicInteger();
 
   int hits() {
@@ -704,18 +705,22 @@ final class ClassCache {
   }
 
   /** Saves what this process translated since the last save, before it exits (it halts, so no daemon gets to). */
-  static void flush() {
+  static boolean flush() {
+    boolean ok = true;
     String loadedCode = AppClasses.runTimeReport();
     if (loadedCode != null && !Boolean.getBoolean("apksim.quiet")) System.err.println(loadedCode);
     for (ClassCache cache : OPEN) cache.exiting = true;  // a saver in the middle of hashing lets go of `saving`
     for (ClassCache cache : OPEN) {
       synchronized (cache.saving) {
+        boolean dirty;
         synchronized (cache) {
-          if (cache.unsaved == 0) continue;
+          dirty = cache.unsaved != 0;
         }
-        cache.save(TEST_RUN ? 150_000_000L : 1_500_000_000L);
+        if (dirty) cache.save(TEST_RUN ? 150_000_000L : 1_500_000_000L);
+        ok &= !cache.saveFailed;
       }
     }
+    return ok;
   }
 
   private void save(long hashBudgetNanos) {
@@ -813,6 +818,7 @@ final class ClassCache {
       }
       if (!BeamSandbox.ON) sweep();  // a beamed instance's folder is new each launch, and the agent's to tidy
     } catch (IOException e) {
+      saveFailed = true;
       System.err.println("[apksim] could not save translated classes: " + e);
       return;
     }

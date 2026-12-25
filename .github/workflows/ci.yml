@@ -901,6 +901,7 @@ jobs:
         run: |
           python3 scripts/check-startup-diagnostics.py
           python3 scripts/check-startup-symbols.py
+          python3 scripts/check-prepare-startup.py
       - name: NativeActivity fixture
         env:
           APKSIM_STANDBY: '0'

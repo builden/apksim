@@ -4,6 +4,10 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Layout notes
+- `scripts/bench-prepare.py` interleaves first opens with and without APK preparation, using the same trained
+  framework cache for both. It reports preparation time, first frame and their sum (docs/startup-gate.md).
+  `scripts/check-prepare-startup.py` (mac-native) checks profile rules, missing and stale hints, changed DEX files,
+  extraction, failed cache writes and a subsequent full fill.
 - `scripts/check-activity-results.py` (by hand, built runtime and Android SDK 36) builds a small APK and checks
   nested result delivery, window focus and finish-time snapshots in a headless instance. See test-app.md, “Test APKs”.
 - `scripts/aaudio-output-check.sh` (Mac, default output device) checks PCM16 and float callback output, mono and stereo

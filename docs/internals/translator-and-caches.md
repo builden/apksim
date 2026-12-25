@@ -99,6 +99,12 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Whole packs are 2-3 times what a suite loads (112 MB for the test app's pair, 168 MB for a large app), so
   A sweep also drops the temporary files of saves killed over an hour ago (a whole pack's can be 170 MB). `ClassCache.capPacks` keeps the folder under 2 GB (`-Dapksim.classCacheMB`), dropping the packs used longest ago, never one used
   within the hour; it runs with the sweep after a save or a fill. `scripts/class-cache-fill-check.sh` checks all of it.
+  `apksim --prepare-startup APP.apk` builds the APK cache and partial class packs without running app code.
+  It uses compatible load hints for that package and any class rules in
+  [`--prepare-profile FILE`](../baseline-profile.md#preparing-the-recorded-classes), resolved against the current
+  DEX files. It leaves the load hints alone. With neither, it fills only the APK cache. An explicit profile with
+  no matching classes fails. The default is one worker below 1,024 names, up to two above that threshold
+  (`-Dapksim.prepareThreads`). A standalone preparation reports failure if it cannot save the DEX or class cache.
   The runtime hash (the folder's name) covers what a translation depends on, not the whole of apksim
   (`ClassCache.keyPart`): the entries of `dev/apksim/dex/`, `AppClasses` and `ClassCache` (and their nested classes),
   the stand-ins outside `dev/apksim/` an app's code may call (window extensions, GLES, wearable: what a translation

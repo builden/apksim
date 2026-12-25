@@ -7,6 +7,7 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -53,6 +54,22 @@ final class ElfLoader {
   /** The folder the APK's libraries were extracted to, once per process. */
   private static Path filesDir;
 
+  private static Path apkLibraryDir() {
+    return Path.of(System.getProperty("apksim.cache"), "lib");
+  }
+
+  static void extractAhead() {
+    if (Files.exists(apkLibraryDir().resolve(EXTRACTED))) return;
+    Timing.detail("native-extract-ahead");
+    Thread.ofPlatform().daemon().name("apksim-native-ahead").start(() -> {
+      try {
+        libraryDir();
+      } catch (IOException ignored) {
+        // Package parsing retries extraction and reports any remaining error.
+      }
+    });
+  }
+
   /**
    * The app's native library folder, its libraries extracted into it now: ApplicationInfo.nativeLibraryDir
    * (ShadowSimPackageParser). Loaders that list the folder and load each file by path rather than by
@@ -61,7 +78,7 @@ final class ElfLoader {
    */
   static synchronized Path libraryDir() throws IOException {
     if (filesDir != null) return filesDir;
-    Path dir = Path.of(System.getProperty("apksim.cache"), "lib");
+    Path dir = apkLibraryDir();
     // The cache folder is named for the APK's (or the set's) contents (ApkCache.key: its central directory, every
     // entry's CRC), so once a launch has extracted every library the marker says the folder is complete: a launch then
     // costs one stat, not opening the APK (2-4 ms on the main thread of the test app's cold launch).
@@ -260,10 +277,12 @@ final class ElfLoader {
   /** The APK's libraries for this machine's ABI, into dir (each once: a file whose CRC matches is kept). */
   private static void extract(Path apk, Path dir) throws IOException {
     try (ZipFile zip = new ZipFile(apk.toFile())) {
+      byte[] buffer = null;
       Enumeration<? extends ZipEntry> entries = zip.entries();
       while (entries.hasMoreElements()) {
         ZipEntry e = entries.nextElement();
-        if (!e.getName().startsWith(ABI_DIR) || !e.getName().endsWith(".so")) continue;
+        if (!e.getName().startsWith(ABI_DIR) || !e.getName().endsWith(".so")
+            || e.getName().indexOf('/', ABI_DIR.length()) >= 0) continue;
         Path out = dir.resolve(e.getName().substring(ABI_DIR.length()));
         Path crc = dir.resolve(out.getFileName() + ".crc");
         String want = Long.toHexString(e.getCrc());
@@ -273,8 +292,11 @@ final class ElfLoader {
         // The CRC, not the size, says whether the file is this APK's (a rebuilt library can keep its size).
         String tag = Storage.tmpTag();
         Path tmp = dir.resolve(out.getFileName() + tag);
-        try (InputStream in = zip.getInputStream(e)) {
-          Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+        if (buffer == null) buffer = new byte[128 * 1024];
+        // Fill the buffer before each write even when the inflater returns short reads.
+        try (InputStream in = zip.getInputStream(e);
+             var output = Files.newOutputStream(tmp, StandardOpenOption.CREATE_NEW)) {
+          for (int n; (n = in.readNBytes(buffer, 0, buffer.length)) > 0; ) output.write(buffer, 0, n);
         }
         Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         Path crcTmp = dir.resolve(crc.getFileName() + tag);
@@ -282,7 +304,6 @@ final class ElfLoader {
         Files.move(crcTmp, crc, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
       }
     }
-
   }
 
   /** Loads an APK library of the app's own and returns the native loader's module handle. */

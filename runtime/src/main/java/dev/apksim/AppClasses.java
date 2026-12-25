@@ -59,6 +59,7 @@ final class AppClasses {
   /** Background disk writer for freshly inflated DEX files so startup never blocks on APFS writes. */
   private static final ConcurrentLinkedQueue<DexWrite> DEX_WRITES = new ConcurrentLinkedQueue<>();
   private static final AtomicInteger DEX_PENDING = new AtomicInteger();
+  private static volatile boolean dexWriteFailed;
   private static volatile Thread dexWriterThread;
   private static final Object DEX_WRITER_LOCK = new Object();
 
@@ -341,16 +342,17 @@ final class AppClasses {
   }
 
   /** Waits briefly for any in-flight background DEX cache writes before the process halts. */
-  static void flushDexCache() {
+  static boolean flushDexCache() {
     long deadline = System.nanoTime() + 1_500_000_000L;
     while (DEX_PENDING.get() > 0 && System.nanoTime() < deadline) {
       try {
         Thread.sleep(5);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        return;
+        return false;
       }
     }
+    return DEX_PENDING.get() == 0 && !dexWriteFailed;
   }
 
   private static void enqueueDexWrite(Path file, ByteBuffer buf) {
@@ -380,7 +382,7 @@ final class AppClasses {
               }
               Files.move(tmp, w.file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException ignored) {
-              // Next launch inflates again.
+              dexWriteFailed = true;  // Ordinary launches just inflate again.
             } finally {
               DEX_PENDING.decrementAndGet();
             }
@@ -494,7 +496,8 @@ final class AppClasses {
     ready.countDown();
     // Kick off background acceleration immediately (while the main thread is still booting the framework).
     // Skip when a per-APK AOT cache already provides startup classes on -cp, or when opened offline by ApkAot.
-    if (cache != null && !Boolean.getBoolean("apksim.apkAot") && !"/isolated/".equals(root)) {
+    if (cache != null && !Boolean.getBoolean("apksim.apkAot") && !"/isolated/".equals(root)
+        && !Boolean.getBoolean("apksim.prepareStartup")) {
       if (!hints().isEmpty()) {
         startTranslateAhead();
         startLoadAhead();
@@ -945,6 +948,18 @@ final class AppClasses {
     return a == null ? null : a.bytes;
   }
 
+  /** Populate a partial pack without copying a cache hit or recording new load hints. */
+  boolean prepareClass(String name) {
+    if (cache == null) throw new IllegalStateException("the class cache is off");
+    int[] at = find(name);
+    if (at == null) return false;  // A hint from an older build.
+    if (!cache.has(at[0], name, this::answer, hashOf(at, name))
+        && translateOne(dexView(at[0]), at, name, false, true) == null) {
+      throw new IllegalStateException("cannot translate " + name);
+    }
+    return true;
+  }
+
   private void commitAhead(String internalName, int[] at, Ahead a) {
     if (a == null) return;
     if (cache != null && a.answers != null) {
@@ -968,7 +983,7 @@ final class AppClasses {
     if (whole) return new int[2];
     int[] out = new int[2];
     try (FileChannel lock = beside ? cache.fillLock(5_000, false) : cache.fillLock(60_000, true)) {
-      int threads = Integer.getInteger("apksim.prepareThreads", Math.max(1, Runtime.getRuntime().availableProcessors() * 2 / 3));
+      int threads = Math.max(1, Integer.getInteger("apksim.prepareThreads", Runtime.getRuntime().availableProcessors() * 2 / 3));
       for (int d = 0; d < dexes.size(); d++) {
         if (cache.whole(d)) continue;  // (again under the lock: another process may have filled it)
         int dex = d, defs = dexes.get(d).classDefsSize;

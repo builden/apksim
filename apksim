@@ -230,6 +230,7 @@ Usage: apksim [options] APP.apk      (or a set of splits: APP.apks, APP.xapk, AP
        apksim replay [--apk APK] [--live-network] [OPTIONS] BUNDLE.apkrec   a flight recording replayed (docs/replay.md)
        apksim rec secrets [on|off|list|forget ID|all]   passwords typed while recording kept apart, for replays
        apksim --prepare [--instrument TEST.apk] APP.apk   fill the APKs' caches and exit, running nothing (docs/parallel.md)
+       apksim --prepare-startup [--prepare-profile FILE] APP.apk   fill the APK cache and selected startup classes
        apksim --version | --train | --stop-standbys
        apksim config set|add|show|list|rm|path [NAME] [OPTION...]   saved launch options; apksim --config NAME, --no-defaults
        apksim finder install [--default]|remove|status   open .apk files from Finder (docs/saved-options.md)
@@ -661,6 +662,7 @@ if [[ -z "${SERVE:-}" && -z "$STANDBY_SOCK" && $# -gt 1 ]]; then
   fi
 fi
 ENGINE=""  # not one from the environment: only --engine chooses another
+PREPARE_MODE="" PREPARE_PROFILE=""
 while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
   case "$1" in
     # The activity to start instead of the first MAIN/LAUNCHER one: PKG/.Act, .Act, a full or simple class name;
@@ -956,7 +958,14 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     --test-worker) EXTRA+=("-Dapksim.testWorker=true"); shift ;;
     # Fills the APK's caches (with --instrument, the pair's) as a first run would, running none of their code
     # (Prepare.java, docs/parallel.md); with -e log true or --test-worker the process lists the suite as well.
-    --prepare) EXTRA+=("-Dapksim.prepare=true" "-Dapksim.headless=true"); shift ;;
+    --prepare|--prepare-startup)
+      if [[ -n "${PREPARE_MODE:-}" && "$PREPARE_MODE" != "$1" ]]; then
+        echo "choose one of --prepare and --prepare-startup" >&2; exit 2
+      fi
+      PREPARE_MODE="$1"; shift ;;
+    --prepare-profile)
+      [[ $# -ge 3 && -f "$2" && -r "$2" ]] || { echo "--prepare-profile needs a readable profile file and an APK" >&2; exit 2; }
+      PREPARE_PROFILE="$2"; shift 2 ;;
     # In a test run, the simulated clock follows real time instead of skipping idle time (timed UI as on a device).
     --realtime-clock) EXTRA+=("-Dapksim.realtimeClock=true"); shift ;;
     # With --realtime-clock: spin the last part of short waits where OS sleeps overshoot (VMs). auto probes; on forces it.
@@ -1053,6 +1062,23 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
+if [[ -n "${PREPARE_PROFILE:-}" && "${PREPARE_MODE:-}" != --prepare-startup ]]; then
+  echo "--prepare-profile requires --prepare-startup" >&2; exit 2
+fi
+# Apply the requested mode last so a conflicting --jvm property cannot launch the APK.
+if [[ -n "$PREPARE_MODE" ]]; then
+  EXTRA+=("-Dapksim.prepare=true" "-Dapksim.headless=true")
+fi
+if [[ "$PREPARE_MODE" == --prepare-startup ]]; then
+  EXTRA+=("-Dapksim.prepareStartup=true")
+  [[ -z "$PREPARE_PROFILE" ]] || EXTRA+=("-Dapksim.prepareProfile=$PREPARE_PROFILE")
+  for e in "${EXTRA[@]}"; do
+    case "$e" in
+      -Dapksim.instrument=*|-Dapksim.instrument.*|-Dapksim.testWorker=*|-Dapksim.pooled=*)
+        echo "--prepare-startup cannot be used with --instrument or test execution options" >&2; exit 2 ;;
+    esac
+  done
+fi
 # The droidsim engine: from here on the launch is scripts/droidsim-engine.py's, which reads the options again as they were
 # typed (after the saved ones) and refuses those it has no equivalent for. Nothing below (standby, sandbox, JVM) applies.
 if [[ -n "${ENGINE:-}" ]]; then

@@ -175,10 +175,20 @@ after the first frame on purpose (the same day, the machine busier, load average
 
 To measure first opens with and without APK cache preparation, run
 `scripts/bench-prepare.py APP.apk --rounds 8 --output result.json` from a trained macOS checkout.
-Each launch gets fresh app data and a fresh APK cache, uses the same framework AOT, and starts a new JVM.
+Each launch gets fresh app data and a fresh APK cache and starts a new JVM. Both arms get the framework AOT and
+any class-path indexes, font maps, and resource tables available under `work/cache/framework`. The report records
+the number of framework files copied per trial. `prepared_cache_bytes` counts only the APK cache side.
 The test alternates the execution order and reports preparation, first frame, and their combined wall time separately.
+Pass `--prepare-profile startup-prof.txt` to compare direct launches with preparation of the classes in an existing
+[startup profile](baseline-profile.md#preparing-the-recorded-classes). The reported preparation time starts after recording.
 A trusted local `--journey FILE.py` can drive the control port and add timings for an app-specific readiness check.
 Keep private APKs, journeys and results in local storage.
+
+For a slow preparation, run `./apksim --prepare-startup --prepare-profile startup-prof.txt --jvm -Dapksim.timing=verbose APP.apk`.
+The detailed marks show when Java preparation begins, when it starts acquiring the per-APK cache, and when
+native-library preparation, class translation, and each cache flush finish. Existing `apkcache`, `appinfo`,
+and `appclasses` marks show the progress of APK setup. DEX initialization can run on a background thread during
+this setup. Sample the slow process to distinguish native I/O or file-lock waits from CPU scheduling delays.
 
 To compare by hand: `scripts/bench.py N APK --warm --mem` (an instance's footprint 5 s after its first frame, and the
 standby's), and `footprint -v PID` / `vmmap --summary PID` for what grew (malloc, the heap's `VM_ALLOCATE`, the AOT

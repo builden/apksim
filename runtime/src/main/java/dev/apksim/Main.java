@@ -215,6 +215,9 @@ public final class Main {
       }
       classesHolder[0] = prepareApk(apk, taking);
       if (classesHolder[0] == null) return;
+      if (testApk == null && !Standby.isAdopted() && !BeamSandbox.ON) {
+        ElfLoader.extractAhead();
+      }
     }
     if (testApk != null) {
       int code = Instrument.run(Path.of(testApk).toAbsolutePath(), classesHolder[0]);

@@ -81,6 +81,8 @@ option	value	cli	serve	beam	mcp	note
 --permissions	value	yes	yes	yes	yes	as a session option on serve and beam
 --pooled	flag	yes	no: test runs only	no: test runs only	no: test runs only	
 --prepare	flag	yes	no: fills the caches, runs nothing	no: fills the caches, runs nothing	no: fills the caches, runs nothing	with --instrument, the pair's
+--prepare-profile	value	yes	no: reads a host file	no: reads a host file	no: reads a host file	class rules for --prepare-startup
+--prepare-startup	flag	yes	no: fills the caches, runs nothing	no: fills the caches, runs nothing	no: fills the caches, runs nothing	only startup classes
 --precise-waits	value	yes	no: test runs only	no: test runs only	no: test runs only	
 --realtime-clock	flag	yes	no: test runs only	no: test runs only	no: test runs only	
 --rec	value	yes	yes	yes	server-only	

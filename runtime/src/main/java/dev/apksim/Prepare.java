@@ -1,13 +1,18 @@
 package dev.apksim;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import java.util.concurrent.ForkJoinPool;
 
 /**
  * {@code apksim --prepare [OPTIONS] APP.apk} (with {@code --instrument TEST.apk}: the pair): fills what the first run of
  * these APKs on a machine would fill, without running any of their code. That is the APK's cache entry (the decoded manifest,
  * the extracted {@code .so} files, inflated DEX files and resource table) and every class of every DEX file
- * translated into its pack ({@link ClassCache}).
+ * translated into its pack ({@link ClassCache}). {@code --prepare-startup} fills partial packs for just the
+ * startup hints and the classes in an optional {@code --prepare-profile} file.
  *
  * <p>For test runs of many processes (instrument.py --isolate, --shards): started together on an empty cache, each
  * translates the same classes itself, in a JVM that has compiled nothing yet, and so on its first test's clock (a large
@@ -31,6 +36,7 @@ final class Prepare {
 
   /** The whole process: the APKs are opened as a launch opens them, their caches filled, and nothing is run. */
   static void main(String[] args) throws Exception {
+    Timing.detail("prepare-enter");
     MappedClassPath.install(true);
     Path apk = Path.of(args[0]).toAbsolutePath();
     // Nothing is guessed or defined ahead of a first frame that never comes, and an APK with no launcher activity (a
@@ -40,10 +46,10 @@ final class Prepare {
     String test = System.getProperty("apksim.instrument");
     if (test == null && System.getProperty("apksim.activity") == null) System.setProperty("apksim.noActivity", "true");
     Storage.initScratch();
+    Timing.detail("prepare-cache-start");
     AppClasses app = Main.prepareApk(apk, ApkCache.start(Path.of(System.getProperty("apksim.cacheRoot")), apk));
     if (app == null) return;  // it said why, and ended the process
     boolean ok = fill(app, test == null ? null : AppClasses.installTest(Path.of(test).toAbsolutePath(), app), false);
-    ClassCache.flush();
     Storage.deleteScratch();
     Standby.halt(ok ? 0 : 1);
   }
@@ -71,21 +77,82 @@ final class Prepare {
     long t0 = System.nanoTime();
     try {
       ElfLoader.libraryDir();
-      int[] n = app.translateAll(beside);
-      int classes = n[0], packs = n[1], of = app.dexFiles().size();
-      if (tests != null) {
-        n = tests.translateAll(beside);
-        classes += n[0];
-        packs += n[1];
-        of += tests.dexFiles().size();
+      Timing.detail("prepare-native");
+      String result = Boolean.getBoolean("apksim.prepareStartup") ? startup(app) : all(app, tests, beside);
+      Timing.detail("prepare-translated");
+      if (!AppClasses.flushDexCache() && !beside) throw new IOException("could not save the DEX cache");
+      Timing.detail("prepare-dex-flushed");
+      if (!beside) {
+        if (!ClassCache.flush()) throw new IOException("could not save the class cache");
+        Timing.detail("prepare-classes-flushed");
       }
-      AppClasses.flushDexCache();
-      System.err.printf("[apksim] prepare: %s (%d ms)%n", packs == 0 ? "the caches of " + of + " DEX files are filled already"
-          : classes + " classes of " + packs + " of " + of + " DEX files translated", (System.nanoTime() - t0) / 1_000_000);
+      System.err.printf("[apksim] prepare: %s (%d ms)%n", result, (System.nanoTime() - t0) / 1_000_000);
       return true;
     } catch (IOException | RuntimeException | LinkageError e) {
       System.err.println("[apksim] prepare: stopped, the rest is translated on demand: " + e);
       return false;
     }
+  }
+
+  private static String all(AppClasses app, AppClasses tests, boolean beside) throws IOException {
+    int[] n = app.translateAll(beside);
+    int classes = n[0], packs = n[1], dexes = app.dexFiles().size();
+    if (tests != null) {
+      n = tests.translateAll(beside);
+      classes += n[0];
+      packs += n[1];
+      dexes += tests.dexFiles().size();
+    }
+    return packs == 0 ? "the caches of " + dexes + " DEX files are filled already"
+        : classes + " classes of " + packs + " of " + dexes + " DEX files translated";
+  }
+
+  private static String startup(AppClasses app) throws IOException {
+    Set<String> hints = new LinkedHashSet<>(app.startupHints());
+    String profile = System.getProperty("apksim.prepareProfile");
+    String profileMatch = profile == null ? "" : addProfileClasses(app, hints, Path.of(profile));
+    if (hints.isEmpty()) return "APK cache ready; no compatible startup class hints";
+    return prepareClasses(app, hints) + " of " + hints.size() + " startup classes ready" + profileMatch;
+  }
+
+  private static int prepareClasses(AppClasses app, Set<String> hints) {
+    int defaultWorkers = hints.size() < 1024 ? 1 : 2;
+    int limit = Math.min(hints.size(), Runtime.getRuntime().availableProcessors());
+    int workers = Math.min(limit, Integer.getInteger("apksim.prepareThreads", defaultWorkers));
+    if (workers > 1) {
+      try (var pool = new ForkJoinPool(workers, p -> {
+        var worker = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(p);
+        worker.setName("apksim-prepare-" + worker.threadId());
+        return worker;
+      }, null, false)) {
+        // Finish every translation before the caller flushes its class cache.
+        return pool.submit(() -> (int) hints.parallelStream().filter(app::prepareClass).count()).join();
+      }
+    }
+    int ready = 0;
+    for (String name : hints) {
+      if (app.prepareClass(name)) ready++;
+    }
+    return ready;
+  }
+
+  /** Adds the class rules from a recorded startup profile without changing the launch-ahead hints. */
+  private static String addProfileClasses(AppClasses app, Set<String> hints, Path profile) throws IOException {
+    if (!Files.isRegularFile(profile)) throw new IOException("not a profile file: " + profile);
+    int rules = 0, matched = 0;
+    try (var reader = Files.newBufferedReader(profile)) {
+      for (String line; (line = reader.readLine()) != null; ) {
+        String rule = line.strip();
+        if (rule.length() < 3 || !rule.startsWith("L") || rule.indexOf(';') != rule.length() - 1) continue;
+        rules++;
+        String name = rule.substring(1, rule.length() - 1);
+        if (app.hasClass(name)) {
+          hints.add(name);
+          matched++;
+        }
+      }
+    }
+    if (matched == 0) throw new IOException("no class rules in the profile match this APK: " + profile);
+    return " (profile matched " + matched + " of " + rules + " class rules)";
   }
 }

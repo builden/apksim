@@ -457,5 +457,7 @@ Any other value is used as given.
 Other commands: `apksim --version`, `apksim --train` (build the startup cache now), and `apksim --stop-standbys`
 (stop this install's warm-launch standbys), and `apksim --prepare [--instrument TEST.apk] APP.apk` (fill the APKs'
 caches, such as translated classes, as their first run would, running none of their code; `instrument.py` does it by itself
-before tests run in several processes). Environment variables and the switches `--jvm` takes are in the
+before tests run in several processes). `apksim --prepare-startup [--prepare-profile FILE] APP.apk` prepares the
+APK cache and just the classes from compatible startup hints and an optional
+[recorded profile](baseline-profile.md#preparing-the-recorded-classes). Environment variables and the switches `--jvm` takes are in the
 [configuration reference](configuration-reference.md).

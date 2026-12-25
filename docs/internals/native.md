@@ -44,6 +44,10 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   library. `scopefixture.c` / `NativeLoaderTest.importsAreLookedUpInWhatTheLibraryNeeds`, `aLoadsLibrariesFindEachOther`,
   `aStrongImportFallsBackToTheAppsOtherLibraries`, `aCallIsNeverBoundToAVariable`, `anAddressAloneMayBeAVariables`,
   `DexLoadingTest.anAppsLibraryAPluginNeedsIsNotGivenThePlugins`, `aPluginsLibraryFindsTheAppsGlobalGroup`.
+  A cold launch with no extraction marker starts an `apksim-native-ahead` thread after APK setup. The package parser
+  waits in the same synchronized `libraryDir()` and retries if that first extraction failed. The verbose timing marks
+  are `native-extract-ahead`, `native-lib-dir` and `native-lib-dir-done`. Extraction batches short inflater reads
+  in one 128 KiB buffer per APK and only accepts files directly under the ABI folder.
 - **Libraries of a loader the app made** (a `DexClassLoader`'s library path, "Code loaded at run time" in
   translator-and-caches.md): each such loader has a number (`ElfLoader.SPACES`, `Module.space`; 0 is the app's own), as
   Android's linker keeps a namespace for each. Its libraries are told apart by file and not by name, so a plugin may
