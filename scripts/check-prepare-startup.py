@@ -173,7 +173,8 @@ def check(out):
     output = launch(cold, *launch_options, version_two)
     assert "native-extract-ahead" not in output and "first-frame" in output, output
 
-    output = launch(changed, "--prepare", "--jvm", "-Dapksim.prepareThreads=0", version_two)
+    output = launch(changed, "--prepare", "--jvm", "-Dapksim.prepareStartup=true",
+                    "--jvm", "-Dapksim.prepareThreads=0", version_two)
     assert re.search(r"[1-9]\d* classes of .* DEX files translated", output), output
     assert all(struct.unpack_from(">I", pack.read_bytes(), 12)[0] == 1 for pack in updated)
     assert "--prepare-startup cannot be used with --instrument" in launch(

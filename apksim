@@ -959,7 +959,7 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     # Fills the APK's caches (with --instrument, the pair's) as a first run would, running none of their code
     # (Prepare.java, docs/parallel.md); with -e log true or --test-worker the process lists the suite as well.
     --prepare|--prepare-startup)
-      if [[ -n "${PREPARE_MODE:-}" && "$PREPARE_MODE" != "$1" ]]; then
+      if [[ -n "$PREPARE_MODE" && "$PREPARE_MODE" != "$1" ]]; then
         echo "choose one of --prepare and --prepare-startup" >&2; exit 2
       fi
       PREPARE_MODE="$1"; shift ;;
@@ -1062,7 +1062,7 @@ while [[ -z "${SERVE:-}" && $# -gt 1 ]]; do
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
-if [[ -n "${PREPARE_PROFILE:-}" && "${PREPARE_MODE:-}" != --prepare-startup ]]; then
+if [[ -n "$PREPARE_PROFILE" && "$PREPARE_MODE" != --prepare-startup ]]; then
   echo "--prepare-profile requires --prepare-startup" >&2; exit 2
 fi
 # Apply the requested mode last so a conflicting --jvm property cannot launch the APK.
@@ -1078,6 +1078,8 @@ if [[ "$PREPARE_MODE" == --prepare-startup ]]; then
         echo "--prepare-startup cannot be used with --instrument or test execution options" >&2; exit 2 ;;
     esac
   done
+elif [[ "$PREPARE_MODE" == --prepare ]]; then
+  EXTRA+=("-Dapksim.prepareStartup=false")
 fi
 # The droidsim engine: from here on the launch is scripts/droidsim-engine.py's, which reads the options again as they were
 # typed (after the saved ones) and refuses those it has no equivalent for. Nothing below (standby, sandbox, JVM) applies.
