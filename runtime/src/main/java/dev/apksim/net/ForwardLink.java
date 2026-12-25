@@ -50,13 +50,15 @@ public final class ForwardLink {
       out.println("error: forward link is off (--forward-link)");
       return;
     }
-    out.println("ok fwdwatch");
     PrintWriter old;
-    synchronized (ForwardLink.class) {
-      old = sender;
-      sender = out;
-      linked = true;
-      ForwardLink.class.notifyAll();
+    synchronized (out) {  // fetch sends under it: the answer goes first, and whoever has read it finds the link there
+      synchronized (ForwardLink.class) {
+        old = sender;
+        sender = out;
+        linked = true;
+        ForwardLink.class.notifyAll();
+      }
+      out.println("ok fwdwatch");
     }
     if (old != null) failAll(old, "the agent's link was replaced by another");
     try {
@@ -114,7 +116,7 @@ public final class ForwardLink {
   static ForwardSend.Result fetch(String method, String url, List<String[]> headers, byte[] body) throws IOException, InterruptedException {
     if (body != null && body.length > MAX_BODY) throw new IOException("a request body over " + MAX_BODY + " bytes is not forwarded in a beam session");
     PrintWriter out = sender;
-    if (out == null && !linked) {  // a request from Application.onCreate can come before the agent has attached
+    if (out == null) {  // a request from Application.onCreate can come before the agent has attached
       synchronized (ForwardLink.class) {
         while (sender == null && !linked && System.currentTimeMillis() < linkDeadline) ForwardLink.class.wait(100);
         out = sender;

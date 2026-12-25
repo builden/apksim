@@ -83,6 +83,9 @@ public final class Main extends Activity {
       case "web-url":
         web().loadUrl("https://example.com/");
         break;
+      case "web-file":
+        web().loadUrl("file:///android_asset/page.html");
+        break;
       case "web-headers":
         web().loadUrl("https://example.com/", Collections.singletonMap("X-A", "b"));
         break;
@@ -106,6 +109,16 @@ public final class Main extends Activity {
         break;
       case "crash":
         Native.crash();
+        break;
+      case "gles-crash":
+        Gles.crash();
+        break;
+      case "gles-abort":
+        Gles.abort();
+        break;
+      case "gles-lookup":
+        Native.lookup();
+        say("found EGL");
         break;
       case "abort":
         Native.abort();
@@ -152,6 +165,17 @@ public final class Main extends Activity {
     say("recorded " + (f.exists() ? f.length() + " bytes" : "no file"));
   }
 
+  /** Imports OpenGL ES, which its calls need and a Mac may lack (scripts/gles-check.py). */
+  static final class Gles {
+    static {
+      System.loadLibrary("gapsgles");
+    }
+
+    static native void crash();
+
+    static native void abort();
+  }
+
   /** Loaded on its first use, so the other cases run without the library. */
   static final class Native {
     static {
@@ -163,6 +187,8 @@ public final class Main extends Activity {
     static native void crash();
 
     static native void abort();
+
+    static native void lookup();
 
     static native int syscall();
   }

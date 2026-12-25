@@ -50,11 +50,7 @@ def shim_symbols(mac, arch="arm64"):
     it asks and the tables they walk, so that a name (or a table, or a lookup) added there needs no change here."""
     root = ROOT / ("native/bionic.c" if mac else "native/linux/bionic_linux.c")
     defined = {"__APPLE__", "__aarch64__"} if mac else {"__linux__", "__x86_64__" if arch == "x86_64" else "__aarch64__"}
-    def source(path):
-        text = re.sub(r'^\s*#include "([\w-]+\.inc)"$', lambda m: path.with_name(m[1]).read_text(), path.read_text(), flags=re.M)
-        return compiled(text, defined)
-
-    sources = {f: source(f) for f in [root, *sorted((ROOT / "native").glob("*.c"))]}
+    sources = {f: compiled(f.read_text(), defined) for f in [root, *sorted((ROOT / "native").glob("*.c"))]}
     names, todo, seen = set(), ["bionic_lookup"], set()
     while todo:
         fn = todo.pop()
@@ -62,7 +58,9 @@ def shim_symbols(mac, arch="arm64"):
         text, code = next(((t, b) for t in sources.values() for b in [body(t, fn)] if b is not None), (None, None))
         if code is None:
             raise ValueError("cannot find %s in native/" % fn)
-        todo += [n for n in re.findall(r"\b(\w+_lookup)\(name\)", code) if n not in seen and n not in todo]
+        # The census describes default launches. The opt-in macOS AAudio shim returns NULL otherwise.
+        todo += [n for n in re.findall(r"\b(\w+_lookup)\(name\)", code)
+                 if n != "aaudio_lookup" and n not in seen and n not in todo]
         found = set(re.findall(r'!strcmp\(name, "([^"]+)"\)', code))
         # A lookup may take a family by its prefix and walk a table of the rest of the names (`name + N`).
         prefix = re.search(r'strncmp\(name, "([^"]+)", (\d+)\)', code)
@@ -74,7 +72,18 @@ def shim_symbols(mac, arch="arm64"):
         if not found and not (set(re.findall(r"\b(\w+_lookup)\(name\)", code)) - {fn}):
             raise ValueError("%s: no names found in native/" % fn)
         names |= found
-    return names
+    return names | gles_names(mac)
+
+
+def gles_names(mac):
+    """The NDK's GL and EGL names a GLES library answers through native/nativegl.c (missing_stub's stubs, without a table):
+    all but those its `lacking` has, and on Linux OpenGL ES 1's own (`nativegl_binds`). Without such a library on the machine
+    they are missing imports."""
+    lacking = re.search(r"\blacking\[\] = \{(.*?)^\};", (ROOT / "native/nativegl.c").read_text(), re.S | re.M)
+    census = (ROOT / "scripts/native-census.tsv").read_text()
+    found = dict(re.findall(r"^(e?gl[A-Z]\w*)\t(\S+)", census, re.M))
+    es1 = set() if mac else {n for n, lib in found.items() if lib == "GLESv1_CM" and not re.search("[A-Z]{2}$", n)}
+    return set(found) - set(re.findall(r'"(\w+)"', lacking[1])) - es1
 
 
 ABIS = {"arm64-v8a": "arm64", "x86_64": "x86_64"}
@@ -111,7 +120,7 @@ def missing(libs, names):
     return {lib: sorted(symbols & absent) for lib, symbols in sorted(imports.items()) if symbols & absent}
 
 
-def parse(d):
+def _dynamic(d):
     if d[:6] != b'\x7fELF\x02\x01':
         raise ValueError("expected a little-endian ELF64 library")
     phoff = struct.unpack_from('<Q', d, 32)[0]; phes, phn = struct.unpack_from('<HH', d, 54)
@@ -129,8 +138,22 @@ def parse(d):
         if tag == 0: break  # DT_NULL also terminates the loader's dependency walk.
         if tag == 1: needed.append(val)
         else: tags[tag] = val
-    strtab = v2o(tags[5]); symtab = v2o(tags[6])
+    strtab = v2o(tags[5])
+    if strtab is None:
+        raise ValueError("invalid string table")
     name = lambda o: d[strtab + o: d.index(b'\0', strtab + o)].decode('latin1')
+    return tags, needed, v2o, name
+
+
+def soname(d):
+    """The library's DT_SONAME, or None when it has none."""
+    tags, _, _, name = _dynamic(d)
+    return name(tags[14]) if 14 in tags and name(tags[14]) else None
+
+
+def parse(d):
+    tags, needed, v2o, name = _dynamic(d)
+    symtab = v2o(tags[6])
     # Symbol count from the relocations' max symbol index plus the hash table.
     n = 0
     if 4 in tags: n = struct.unpack_from('<I', d, v2o(tags[4]) + 4)[0]
@@ -144,7 +167,7 @@ def parse(d):
                 n = last + 1
             else: n = so
         else: raise ValueError("no DT_HASH or DT_GNU_HASH: the symbol count is unknown")
-    if symtab is None or strtab is None or n > (len(d) - symtab) // 24:
+    if symtab is None or n > (len(d) - symtab) // 24:
         raise ValueError("invalid symbol table")
     und = []; defd = []; weak = set()
     for i in range(1, n):
@@ -163,15 +186,22 @@ def main():
         print('==', apk.split('/')[-1])
         z = zipfile.ZipFile(apk)
         libs = {}
+        available = set()
         for e in z.namelist():
             if e.startswith('lib/arm64-v8a/') and e.endswith('.so'):
-                try: libs[e.split('/')[-1]] = parse(z.read(e))
+                try:
+                    data = z.read(e)
+                    name = e.split('/')[-1]
+                    libs[name] = parse(data)
+                    available.add(name)
+                    sn = soname(data)
+                    if sn: available.add(sn)
                 except Exception as ex: print('  UNREADABLE', e, ex)
         provided = set(s for v in libs.values() for s in v[2])
         allimp = collections.Counter()
         for k, (need, und, defd, weak) in sorted(libs.items()):
             ext = [u for u in und if u not in provided]
-            print(f'  {k}: needs {[x for x in need if x not in libs]} imports {len(und)}, unresolved in APK {len(ext)}')
+            print(f'  {k}: needs {[x for x in need if x not in available]} imports {len(und)}, unresolved in APK {len(ext)}')
             allimp.update(ext)
         print('  total distinct external symbols:', len(allimp))
         print('  ', ' '.join(sorted(allimp)))

@@ -80,7 +80,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ShadowSimNativeActivity_create(JNIEnv *e
     jstring function, jobject real, jstring internal, jstring obb, jstring external, jint sdk, jobject assets, jbyteArray saved) {
   const char *name = (*env)->GetStringUTFChars(env, function, NULL);
   if (!name) return 0;
-  void (*entry)(Activity *, void *, size_t) = elf_find((Module *)module, name);
+  void (*entry)(Activity *, void *, size_t) = elf_find_in_group((Module *)module, name);
   if (!entry) throw_error(env, "java/lang/UnsatisfiedLinkError", name);
   (*env)->ReleaseStringUTFChars(env, function, name);
   if (!entry) return 0;
@@ -109,8 +109,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ShadowSimNativeActivity_create(JNIEnv *e
     free_state(env, state);
     return 0;
   }
-  void *(*asset_manager)(JNIEnv *, jobject) = assets_lookup("AAssetManager_fromJava");
-  activity->asset_manager = asset_manager(env, state->assets);
+  activity->asset_manager = assets_manager_from_java(env, state->assets);
   if ((*env)->ExceptionCheck(env)) {
     free_state(env, state);
     return 0;
@@ -131,7 +130,7 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_ShadowSimNativeActivity_create(JNIEnv *e
 }
 
 static void release_window(Window *window) {
-  void (*release)(Window *) = nativewindow_lookup("ANativeWindow_release");
+  void (*release)(Window *) = nativegl_lookup("ANativeWindow_release");
   release(window);
 }
 
@@ -220,12 +219,13 @@ JNIEXPORT void JNICALL Java_dev_apksim_ShadowSimNativeActivity_surface(JNIEnv *e
     destroy_window(state);
     return;
   }
-  Window *(*from_surface)(JNIEnv *, jobject) = nativewindow_lookup("ANativeWindow_fromSurface");
+  Window *(*from_surface)(JNIEnv *, jobject) = nativegl_lookup("ANativeWindow_fromSurface");
+  if (!from_surface) return;
   Window *window = from_surface(env, surface);
   if (!window) return;
   if (!width || !height) {
-    int (*get_width)(Window *) = nativewindow_lookup("ANativeWindow_getWidth");
-    int (*get_height)(Window *) = nativewindow_lookup("ANativeWindow_getHeight");
+    int (*get_width)(Window *) = nativegl_lookup("ANativeWindow_getWidth");
+    int (*get_height)(Window *) = nativegl_lookup("ANativeWindow_getHeight");
     width = get_width(window);
     height = get_height(window);
   }

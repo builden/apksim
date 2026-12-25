@@ -38,6 +38,7 @@
 #define DT_RELA 7
 #define DT_RELASZ 8
 #define DT_INIT 12
+#define DT_SONAME 14
 #define DT_JMPREL 23
 #define DT_INIT_ARRAY 25
 #define DT_INIT_ARRAYSZ 27
@@ -115,6 +116,7 @@ uintptr_t elf_arena_lo, elf_arena_hi;
 static uintptr_t arena_next;
 
 static Module *modules;
+static Module *loading;  // those whose DT_NEEDED libraries are being loaded, the innermost first (by next, until they are in the list)
 #if !defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER) && defined(PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP)
 #define PTHREAD_RECURSIVE_MUTEX_INITIALIZER PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP
 #endif
@@ -218,21 +220,28 @@ void *elf_find_global(const char *name) {
 // with no Module (system ones) are left out: the shim has their symbols. At most GROUP_MAX: a group past that (no
 // app comes near it) is cut short, and a symbol only its tail defines falls through to the shim and host libraries.
 enum { GROUP_MAX = 256 };
-static Module *loaded_in(uint64_t space, const char *basename) {
+static Module *loaded_in(uint64_t space, const char *name) {
+  Module *by_name = NULL, *by_soname = NULL;
   for (Module *m = modules; m; m = m->next) {
-    if (m->space == space && !strcmp(m->name, basename)) return m;
+    if (m->space != space) continue;
+    if (!strcmp(m->name, name)) by_name = m;
+    if (m->soname[0] && !strcmp(m->soname, name)) by_soname = m;
   }
-  return NULL;
+  return by_name ? by_name : by_soname;
 }
 
-// The library a DT_NEEDED name of m's means: its own loader's, else the app's.
+// The library a DT_NEEDED name of m's means: its own loader's, else the app's; one that is being loaded counts too.
 static Module *needed_by(const Module *m, const char *name) {
-  Module *d = m->space ? loaded_in(m->space, name) : NULL;
-  return d ? d : loaded_in(0, name);
+  for (uint64_t space = m->space;; space = 0) {
+    Module *d = loaded_in(space, name);
+    for (Module *l = loading; l && !d; l = l->next) if (l->space == space && !strcmp(l->name, name)) d = l;
+    if (d || !space) return d;
+  }
 }
 
-static int local_group(Module *root, Module **group) {
+static int local_group(Module *root, Module **group, int max) {
   int n = 0;
+  if (!root || max <= 0) return 0;
   group[n++] = root;
   for (int i = 0; i < n; i++) {
     Module *g = group[i];
@@ -243,10 +252,28 @@ static int local_group(Module *root, Module **group) {
       if (!dep) continue;
       int seen = 0;
       for (int j = 0; j < n && !seen; j++) seen = group[j] == dep;
-      if (!seen && n < GROUP_MAX) group[n++] = dep;
+      if (!seen && n < max) group[n++] = dep;
     }
   }
   return n;
+}
+
+int elf_local_group(Module *root, Module **group, int max) {
+  pthread_mutex_lock(&load_lock);
+  int n = local_group(root, group, max > GROUP_MAX ? GROUP_MAX : max);
+  pthread_mutex_unlock(&load_lock);
+  return n;
+}
+
+void *elf_find_in_group(Module *root, const char *name) {
+  if (!root) return NULL;
+  pthread_mutex_lock(&load_lock);
+  Module *group[GROUP_MAX];
+  int n = local_group(root, group, GROUP_MAX);
+  void *p = NULL;
+  for (int i = 0; i < n && !p; i++) p = lookup_in(group[i], name);
+  pthread_mutex_unlock(&load_lock);
+  return p;
 }
 
 // dlsym(RTLD_NEXT, name) from code at `caller` (issue 875): the next definition after the caller's library, never its
@@ -269,12 +296,12 @@ void *elf_find_next(const void *caller, const char *name) {
       if (m->space != self->space) continue;
       void *q = lookup_in(m, name);
       if (!q) continue;
-      int n = local_group(m, group), needs_caller = 0;
+      int n = local_group(m, group, GROUP_MAX), needs_caller = 0;
       for (int j = 1; j < n && !needs_caller; j++) needs_caller = group[j] == self;
       if (!needs_caller) p = q;
     }
     if (!p) {
-      int n = local_group(self, group);
+      int n = local_group(self, group, GROUP_MAX);
       for (int i = 1; i < n && !p; i++) p = lookup_in(group[i], name);
     }
   }
@@ -285,32 +312,93 @@ void *elf_find_next(const void *caller, const char *name) {
 Module *elf_module_for(const void *addr) {
   uintptr_t a = (uintptr_t)addr;
   for (Module *m = modules; m; m = m->next) {
-    if (a >= m->base && a < m->base + m->size) return m;
+    if (a >= m->base - m->thunk_prefix && a < m->base + m->size) return m;
   }
   return NULL;
 }
 
 void *elf_find_visible(Module *from, const char *name) {
   if (from && from->space) {
-    Module *group[GROUP_MAX];
-    int n = local_group(from, group);
-    for (int i = 0; i < n; i++) {
-      void *p = lookup_in(group[i], name);
-      if (p) return p;
-    }
+    void *p = elf_find_in_group(from, name);
+    if (p) return p;
   }
   return elf_find_global(name);
 }
 
-/** Resolves an import: other loaded libraries, then the C library shim, then the host. */
-static void *resolve(Module *self, const Sym *sym, int is_call) {
+// The libraries [self]'s imports are looked up in, as in bionic (find_libraries): the global group, the oldest first (for a
+// plugin's library the app's too, which a new namespace is given: create_namespace, get_shared_group), then
+// the local group of the library whose load brought it here (the one that was asked for and all it needs, breadth
+// first), or its own when it was asked for itself. A load goes no further up than its own loader's libraries: one of
+// the app's that a plugin's needs is the root of its own group, and finds nothing of the plugin's. Those of the group that
+// are not relocated yet, which a device has by now, are left out: loading here goes library by library, and one that
+// then fails is unmapped.
+static void import_scope(Module *self) {
+  Module *root = self, *group[GROUP_MAX];
+  for (Module *l = loading; l && l->space == self->space; l = l->next) root = l;
+  int n = local_group(root, group, GROUP_MAX), kept = 0;
+  for (Module *m = modules; m; m = m->next) kept += m->global && (m->space == self->space || !m->space);
+  self->scope_count = 0;
+  if (!(self->scope = malloc((size_t)(kept + n) * sizeof *group))) return;
+  int at = kept;
+  for (Module *m = modules; m; m = m->next) if (m->global && (m->space == self->space || !m->space)) self->scope[--at] = m;
+  for (int i = 0; i < n; i++) {
+    int busy = 0;
+    for (Module *l = loading; l && !busy; l = l->next) busy = l == group[i];
+    if (!busy) self->scope[kept++] = group[i];
+  }
+  self->scope_count = kept;
+}
+
+/**
+ * Notes the symbols that [plt] ([n] relocations) calls. None of them is bound to a variable, nor is its address: a library
+ * asks for the address (R_GLOB_DAT) to know whether it can call, so the two have to agree. A name of which it takes only
+ * the address (a call through a pointer) is not among them: nothing tells it from a variable's.
+ */
+static void note_calls(Module *m, const Rela *plt, size_t n) {
+  uint32_t count = 0;
+  for (size_t i = 0; i < n; i++) {
+    uint32_t s = (uint32_t)(plt[i].info >> 32);
+    if ((uint32_t)plt[i].info == R_JUMP_SLOT && s >= count) count = s + 1;
+  }
+  if (!count || !(m->called = calloc(count, 1))) return;
+  m->called_count = count;
+  for (size_t i = 0; i < n; i++) {
+    if ((uint32_t)plt[i].info == R_JUMP_SLOT) m->called[plt[i].info >> 32] = 1;
+  }
+}
+
+/** What [name] is in [m] for an import; a [call] takes no variable of that name. */
+static void *import_from(Module *m, const char *name, int call) {
+  enum { STT_OBJECT = 1, STT_COMMON = 5, STT_TLS = 6 };
+  const Sym *s = find_sym(m, name);
+  int type = s ? s->info & 15 : 0;
+  if (!s || (call && (type == STT_OBJECT || type == STT_COMMON || type == STT_TLS))) return NULL;
+  return (void *)symbol_address(m, s);
+}
+
+/**
+ * Resolves an import, as bionic does: in the libraries of its scope, then the C library shim, then the host. A weak one
+ * that is in none of them is NULL: a library asks that way whether the process has a function, and must not be told of
+ * another library's by that name. For any other a device refuses to load the library; here it gets what one of the
+ * app's other libraries has by that name (no variable for a call), and else a stub.
+ */
+static void *resolve(Module *self, const Sym *sym) {
   const char *name = self->strtab + sym->name;
   if (sym->shndx != 0) return (void *)symbol_address(self, sym);
-  void *p = elf_find_visible(self, name);
+  size_t index = (size_t)(sym - (const Sym *)self->symtab);
+  // The import has a type when the linker saw a definition, and none when it did not.
+  int is_call = (sym->info & 15) == 2 /* STT_FUNC */ || (index < self->called_count && self->called[index]);
+  void *p = NULL;
+  for (int i = 0; i < self->scope_count && !p; i++) p = import_from(self->scope[i], name, is_call);
   if (p) return p;
   p = bionic_lookup(name);
   if (p) return p;
-  if ((sym->info >> 4) == 2 /* weak */) return NULL;
+  int weak = (sym->info >> 4) == 2;
+  for (Module *m = weak ? NULL : modules; m && !p; m = m->next) if (!m->space) p = import_from(m, name, is_call);
+  if (p) return p;
+  // The GLES library's: called through the stub, which loads it at the first call.
+  if (nativegl_binds(name)) return weak ? gles_symbol(name) : missing_stub(name);
+  if (weak) return NULL;
   // Once per name: a symbol is imported by a GLOB_DAT and a JUMP_SLOT relocation alike.
   for (int i = 0; i < self->missing_count; i++) {
     if (!strcmp(self->missing_seen[i], name)) return missing_stub(name);
@@ -346,6 +434,25 @@ static uint64_t sleb(const uint8_t **pp) {
   return r;
 }
 
+static uint64_t call_irelative(uintptr_t address) {
+#ifdef __aarch64__
+  // Android's sys/ifunc.h, API 30+: report the same capabilities as the guest's getauxval.
+  unsigned long (*aux)(unsigned long) = bionic_lookup("getauxval");
+  struct IfuncArgs { unsigned long size, hwcap, hwcap2; };
+  struct IfuncArgs args = {sizeof args, aux ? aux(16) : 0, aux ? aux(26) : 0};
+  return ((uint64_t (*)(uint64_t, const struct IfuncArgs *))address)(args.hwcap | (1ULL << 62), &args);
+#else
+  return ((uint64_t (*)(void))address)();
+#endif
+}
+
+// Only the second pass needs to filter by type. Keep this check out of the ordinary relocation loop.
+static void resolve_irelative(Module *m, const Rela *r) {
+  if ((uint32_t)r->info != R_IRELATIVE) return;
+  uint64_t *where = (uint64_t *)at(m, m->base + r->offset);
+  *where = call_irelative(m->base + r->addend);
+}
+
 static void apply_rela(Module *m, const Rela *r) {
   uint32_t type = (uint32_t)r->info;
   uint32_t symi = (uint32_t)(r->info >> 32);
@@ -360,7 +467,7 @@ static void apply_rela(Module *m, const Rela *r) {
     case R_ABS64:
     case R_GLOB_DAT:
     case R_JUMP_SLOT: {
-      void *t = resolve(m, sym, type == R_JUMP_SLOT);
+      void *t = resolve(m, sym);
       *where = t ? (uint64_t)t + r->addend : 0;
       break;
     }
@@ -381,22 +488,38 @@ static void apply_rela(Module *m, const Rela *r) {
       break;
     }
     case R_IRELATIVE:
-      m->pending_irelative = 1;
-      *where = ((uint64_t (*)(void))(m->base + r->addend))();
+#ifdef __APPLE__
+      // A 4 KB library can put the GOT in RELRO on the last 16 KB code page. Ordinary
+      // relocations write it now, but a resolver needs executable text before its store.
+      const Phdr *ph = m->phdr;
+      for (int i = 0; i < m->phnum; i++) {
+        if (ph[i].type != PT_LOAD || !(ph[i].flags & 1)) continue;
+        uintptr_t lo = (m->base + ph[i].vaddr) & ~(uintptr_t)16383;
+        uintptr_t hi = (m->base + ph[i].vaddr + ph[i].memsz + 16383) & ~(uintptr_t)16383;
+        if ((uintptr_t)where < hi && (uintptr_t)where + sizeof *where > lo) {
+          m->pending_irelative = -1;
+          return;
+        }
+      }
+#endif
+      if (!m->pending_irelative) m->pending_irelative = 1;
       break;
     case R_TLS_TPREL:
-      fprintf(stderr, "[apksim] %s: static TLS relocation not supported\n", m->name);
+      dprintf(bionic_log_fd(), "[apksim] %s: static TLS relocation not supported\n", m->name);
       break;
     default:
-      fprintf(stderr, "[apksim] %s: unsupported relocation %u\n", m->name, type);
+      dprintf(bionic_log_fd(), "[apksim] %s: unsupported relocation %u\n", m->name, type);
       break;
   }
 }
 
+typedef void (*Relocate)(Module *, const Rela *);
+
 // Android's compact "APS2" relocation encoding.
-static void apply_android_rela(Module *m, const uint8_t *p, size_t size) {
+static inline __attribute__((always_inline)) void apply_android_rela(
+    Module *m, const uint8_t *p, size_t size, Relocate visit) {
   if (size < 4 || memcmp(p, "APS2", 4)) {
-    fprintf(stderr, "[apksim] %s: bad packed relocations\n", m->name);
+    dprintf(bionic_log_fd(), "[apksim] %s: bad packed relocations\n", m->name);
     return;
   }
   p += 4;
@@ -418,10 +541,19 @@ static void apply_android_rela(Module *m, const uint8_t *p, size_t size) {
       if (!(flags & 1)) info = sleb(&p);
       if ((flags & 8) && !(flags & 4)) addend += sleb(&p);
       Rela r = {offset, info, addend};
-      apply_rela(m, &r);
+      visit(m, &r);
     }
     done += group;
   }
+}
+
+// Specialize the two passes so ordinary ELF entries still call apply_rela directly.
+static inline __attribute__((always_inline)) void apply_relas(
+    Module *m, uint64_t arela, size_t arelasz, uint64_t rela, size_t relasz, uint64_t jmprel, size_t pltsz, Relocate visit) {
+  uintptr_t base = m->base;
+  if (arela) apply_android_rela(m, (const uint8_t *)at(m, base + arela), arelasz, visit);
+  for (size_t i = 0; i < relasz / sizeof(Rela); i++) visit(m, (const Rela *)at(m, base + rela) + i);
+  for (size_t i = 0; i < pltsz / sizeof(Rela); i++) visit(m, (const Rela *)at(m, base + jmprel) + i);
 }
 
 static void relr_word(Module *m, uintptr_t a) {
@@ -507,6 +639,17 @@ static void patch_thread_pointer(Module *m, uint8_t *start, size_t size) {
 #endif
 
 #ifdef __aarch64__
+// Number of bytes in this code range served by the thunk bank before the image.
+static size_t prefix_bytes(uint64_t from, uint64_t to, uint64_t split) {
+  return from >= split ? 0 : (to < split ? to : split) - from;
+}
+
+static int protect_thunks(uintptr_t start, size_t bytes) {
+  if (!bytes) return 0;
+  __builtin___clear_cache((char *)start, (char *)(start + bytes));
+  return mprotect((void *)start, bytes, PROT_READ | PROT_EXEC);
+}
+
 // The file's code, range by range: every executable section when it has section headers (however many: a library built
 // with one section per function has thousands), else every executable segment, which can hold read-only data too.
 // *i starts at 0; 0 at the end.
@@ -589,6 +732,53 @@ static void load_segment(uintptr_t base, const Phdr *p, const uint8_t *file, int
 }
 
 #ifdef __APPLE__
+// A debug Flutter engine runs Dart's JIT, and on Android it starts the VM with --no_write_protect_code: code pages are
+// mapped writable and executable at once, which macOS refuses (the VM aborts: "mmap failed: 13"). The VM can keep them
+// one or the other as well, as it does in Flutter's engines for Apple's systems: it stops its threads and flips the
+// pages it writes. That is a flag of the VM's, but the engine takes none of the app's or the tool's for it (its list of
+// allowed flags ends the process at this one). So what the engine passes itself is changed, in this process's copy of its
+// constants: "--no_write_protect_code" becomes a flag the VM does not know, which the engine has it ignore
+// (--ignore-unrecognized-flags), and "--background_compilation", which is the VM's default, becomes
+// "--write-protect-code". The end of the first string is the flag's own name in the VM's table (lld merges strings that
+// end alike), so only the bytes in front of it change. The second's end is a flag's name too, so background_compilation is
+// renamed as well, to "write-protect-code": nothing finds it by that name, as the VM turns '-' into '_' before it looks
+// a flag up, and it keeps its default, true. Hence the hyphens: with underscores two flags would have one name.
+// Release and profile engines have no JIT and no --no_write_protect_code, and are left alone. The engines of 13 Flutter
+// versions, 3.13 to 3.52, have the strings in this form (scripts/flutter-engine-strings.py asks others).
+static const char *find_string(const uint8_t *file, size_t size, const Phdr *ph, int phnum, const char *s, uint64_t *va) {
+  // With the NUL before it, so that a longer string's end is not taken for it.
+  char want[64];
+  size_t n = strlen(s) + 2;
+  want[0] = 0;
+  memcpy(want + 1, s, n - 1);
+  for (int i = 0; i < phnum; i++) {
+    if (ph[i].type != PT_LOAD || (ph[i].flags & 2) || ph[i].offset + ph[i].filesz > size) continue;  // constants and code share one
+    const uint8_t *at = memmem(file + ph[i].offset, ph[i].filesz, want, n);
+    if (at) return *va = ph[i].vaddr + (uint64_t)(at + 1 - (file + ph[i].offset)), (const char *)at + 1;
+  }
+  return NULL;
+}
+
+static void dart_write_protect(uintptr_t base, const uint8_t *file, size_t size, const Phdr *ph, int phnum) {
+  static const char flag[] = "--background_compilation";
+  uint64_t no = 0, bg = 0, at;
+  int has_no = find_string(file, size, ph, phnum, "--no_write_protect_code", &no) != NULL;
+  if (has_no && find_string(file, size, ph, phnum, flag, &bg)) {
+    memcpy((char *)base + no + 2, "xx_", 3);
+    memset((char *)base + bg, 0, sizeof flag);
+    strcpy((char *)base + bg, "--write-protect-code");
+    return;
+  }
+  // The service that compiles Dart while the app runs: only a debug engine has it (a profile one has neither).
+  if (!has_no && !find_string(file, size, ph, phnum, "kernel-service", &at)) return;
+  const char *end = memmem(file, size, " on \"android_arm64\"", 19), *from = end;
+  while (from && end - from < 100 && from > (const char *)file && from[-1]) from--;
+  fprintf(stderr, "[apksim] " APK_ENTRY " is a debug Flutter engine (Dart %.*s) that does not pass its VM the settings apksim knows"
+          " how to change, so the VM will probably end the app with \"mmap failed: 13\": macOS has no memory that is"
+          " writable and executable at once. A profile or release build of the app needs none"
+          " (https://apksim.dev/latest/limitations/)\n", "libflutter.so", end ? (int)(end - from) : 7, end ? from : "unknown");
+}
+
 // macOS on Apple Silicon maps memory in 16 KB pages and never makes a page writable and executable at once: mprotect
 // and mmap refuse RWX, and MAP_JIT memory is writable or executable per thread, never both (checked on macOS 26). A
 // library linked for 4 KB pages (an NDK before r27, -z max-page-size=4096) has 16 KB pages that hold the end of its
@@ -1027,6 +1217,10 @@ static int is_system_lib(const char *n) {
 
 // Those nothing here implements a function of: dlopen answers as on a device without them (bionic_common.c).
 int elf_system_lib(const char *n) {
+#ifdef __APPLE__
+  extern int aaudio_enabled(void);
+  if (!strcmp(n, "libaaudio.so") && aaudio_enabled()) return ELF_SYSTEM;
+#endif
   static const char *none[] = {"libvulkan.so", "libaaudio.so", "libOpenSLES.so", "libOpenMAXAL.so", "libmediandk.so", "libcamera2ndk.so",
                                "libneuralnetworks.so", "libbinder_ndk.so", "libamidi.so", "libicu.so", "libsync.so"};
   if (!is_system_lib(n)) return 0;
@@ -1037,6 +1231,7 @@ int elf_system_lib(const char *n) {
 }
 
 static char search_dir[1024];
+static char syslib_dir[1024];
 
 #ifdef __APPLE__
 // --move-shared-data (ElfLoader sets it before each load): move writable data off pages it shares with code
@@ -1046,8 +1241,35 @@ void elf_set_move_shared_data(int on) { move_shared_data = on; }
 #endif
 
 void elf_set_search_dir(const char *dir) { strlcpy(search_dir, dir, sizeof search_dir); }
+void elf_set_syslib_dir(const char *dir) { strlcpy(syslib_dir, dir ? dir : "", sizeof syslib_dir); }
+const char *elf_syslib_dir(void) { return syslib_dir; }
 
-Module *elf_loaded(const char *basename) { return loaded_in(0, basename); }
+Module *elf_loaded_in(uint64_t space, const char *name) {
+  pthread_mutex_lock(&load_lock);
+  Module *m = loaded_in(space, name);
+  pthread_mutex_unlock(&load_lock);
+  return m;
+}
+
+Module *elf_loaded(const char *basename) { return elf_loaded_in(0, basename); }
+
+static Module *loaded_file_in(uint64_t space, const char *path) {
+  struct stat st;
+  int has_st = !stat(path, &st);
+  for (Module *m = modules; m; m = m->next) {
+    if (m->space != space) continue;
+    if (has_st && m->file_dev == (uint64_t)st.st_dev && m->file_ino == (uint64_t)st.st_ino) return m;
+    if (m->path && !strcmp(m->path, path)) return m;
+  }
+  return NULL;
+}
+
+Module *elf_loaded_file(uint64_t space, const char *path) {
+  pthread_mutex_lock(&load_lock);
+  Module *m = loaded_file_in(space, path);
+  pthread_mutex_unlock(&load_lock);
+  return m;
+}
 
 static Module *load_in(uint64_t space, const char *path, char *err, size_t errlen);
 
@@ -1123,6 +1345,7 @@ JNIEXPORT jstring JNICALL Java_dev_apksim_ElfLoader_nativeActiveInitializer(JNIE
 
 static void free_module(Module *m) {
   free(m->dir);
+  free(m->path);
   free(m->phdr_copy);
   free(m);
 }
@@ -1132,17 +1355,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   Module *result = NULL;
   const char *base_name = strrchr(path, '/');
   base_name = base_name ? base_name + 1 : path;
-  struct stat st;
-  if (!space) {
-    if ((result = elf_loaded(base_name))) goto done;
-  } else if (!stat(path, &st)) {
-    for (Module *m = modules; m; m = m->next) {
-      if (m->space == space && m->file_dev == (uint64_t)st.st_dev && m->file_ino == (uint64_t)st.st_ino) {
-        result = m;
-        goto done;
-      }
-    }
-  }
+  if ((result = loaded_file_in(space, path))) goto done;
   if (init_arena()) {
     snprintf(err, errlen, "cannot reserve address space");
     goto done;
@@ -1153,6 +1366,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     else snprintf(err, errlen, APK_ENTRY " cannot be opened: %s", base_name, strerror(errno));
     goto done;
   }
+  struct stat st;
   fstat(fd, &st);
   uint8_t *file = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
   if (file == MAP_FAILED || memcmp(file, "\177ELF", 4) || file[4] != 2 || *(uint16_t *)(file + 18) != ELF_MACHINE) {
@@ -1202,53 +1416,68 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   }
   if (plan) total = (move_hi + move_by + page - 1) & ~(page - 1);
 #endif
+  size_t prefix = 0;
 #ifdef __aarch64__
-  // A library that makes system calls itself (Go's runtime): room for rawsyscalls.c's thunks after everything else.
+  // Small images use the usual trailing bank. On large ones keep each site near
+  // its end of the image. Use the same split for counting and patching, even
+  // when a single executable section spans both halves.
   size_t thunks_at = total;
-  int calls = 0, reads = 0;
+  size_t split = total >= (128UL << 20) ? (total / 2) & ~(size_t)3 : 0;
+  int calls = 0, reads = 0, early_calls = 0, early_reads = 0, cache_types = 0;
   {
     uint64_t from, to;
     for (int i = 0; next_code(file, st.st_size, ph, phnum, &i, &from, &to);) {
       const uint8_t *code = in_file(file, st.st_size, ph, phnum, from, to);
-      if (code) raw_count(code, to - from, &calls, &reads);
+      if (!code) continue;
+      size_t cut = prefix_bytes(from, to, split);
+      if (cut) raw_count(code, cut, &early_calls, &early_reads, &cache_types);
+      raw_count(code + cut, to - from - cut, &calls, &reads, &cache_types);
     }
   }
-  if (calls) {
+  if (early_calls || calls) {
     if (!raw_ready()) {
       close(fd);
       munmap(file, st.st_size);
       snprintf(err, errlen, APK_ENTRY " makes its own system calls (svc), as Go code does, and this system's threads have no place for its thread data", base_name);
       goto done;
     }
+    prefix = (raw_thunks_size(early_calls, early_reads) + page - 1) & ~(page - 1);
     total += (raw_thunks_size(calls, reads) + page - 1) & ~(page - 1);
   }
 #endif
-  uintptr_t base = arena_next;
-  if (elf_arena_hi - base < page || total > elf_arena_hi - base - page) {
+  uintptr_t reservation = arena_next;
+  size_t available = elf_arena_hi - reservation;
+  if (available < page || prefix > available - page || total > available - page - prefix) {
     close(fd);
     munmap(file, st.st_size);
     snprintf(err, errlen, APK_ENTRY ": no address space left for native libraries", base_name);
     goto done;
   }
+  uintptr_t base = reservation + prefix;
   arena_next = base + total + page;
-  if (mprotect((void *)base, total, PROT_READ | PROT_WRITE)) {
+  if (mprotect((void *)reservation, prefix + total, PROT_READ | PROT_WRITE)) {
     close(fd);
     munmap(file, st.st_size);
-    release_range(base, total, page);
+    release_range(reservation, prefix + total, page);
     snprintf(err, errlen, APK_ENTRY ": mprotect failed", base_name);
     goto done;
   }
   for (int i = 0; i < phnum; i++) {
     if (ph[i].type == PT_LOAD) load_segment(base, &ph[i], file, fd, page);
   }
+#if defined(__APPLE__) && defined(__aarch64__)
+  if (!strcmp(base_name, "libflutter.so")) dart_write_protect(base, file, st.st_size, ph, phnum);
+#endif
   close(fd);
   Module *m = calloc(1, sizeof(Module));
   strlcpy(m->name, base_name, sizeof m->name);
   m->space = space;
   if (space) m->dir = strndup(path, base_name > path ? (size_t)(base_name - path - 1) : 0);
+  m->path = strdup(path);
   m->file_dev = (uint64_t)st.st_dev;
   m->file_ino = (uint64_t)st.st_ino;
   m->base = base;
+  m->thunk_prefix = prefix;
   m->size = total;
   if (startup_trace_enabled()) trace_build_id(m, file, st.st_size, ph, phnum);
 #ifdef __APPLE__
@@ -1268,7 +1497,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     if (patched < 0) {
       munmap(file, st.st_size);
       free_module(m);
-      release_range(base, total, page);
+      release_range(reservation, prefix + total, page);
       snprintf(err, errlen,
                APK_ENTRY " is 4 KB aligned with writable data on a 16 KB page with code, which macOS cannot map; moving"
                " the data left the instruction at 0x%llx out of reach of it. Rebuild it for 16 KB pages (NDK r27 or"
@@ -1279,7 +1508,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     if (move_eh_frame(m, file, st.st_size, ph, phnum, &bad_at) < 0) {
       munmap(file, st.st_size);
       free_module(m);
-      release_range(base, total, page);
+      release_range(reservation, prefix + total, page);
       snprintf(err, errlen,
                APK_ENTRY " is 4 KB aligned with writable data on a 16 KB page with code, which macOS cannot map; moving"
                " the data would leave its unwind information at 0x%llx pointing at the old place. Rebuild it for 16 KB"
@@ -1294,11 +1523,11 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
 #endif
 #ifdef __aarch64__
   m->tp = base + total;  // after any moved data, before relocations (TLSDESC)
-  m->raw = calls > 0;
+  m->raw = early_calls || calls;
   if (map_tp_page(m, page)) {
     munmap(file, st.st_size);
     free_module(m);
-    release_range(base, total, page);
+    release_range(reservation, prefix + total, page);
     snprintf(err, errlen, APK_ENTRY ": cannot set up the stack guard", base_name);
     goto done;
   }
@@ -1336,13 +1565,15 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
 
   const uint64_t *d = (const uint64_t *)at(m, base + dyn->vaddr);
   m->dynamic = d;
-  uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0, arela = 0, arelasz = 0, init = 0, inita = 0, initasz = 0;
+  uint64_t rela = 0, relasz = 0, jmprel = 0, pltsz = 0, relr = 0, relrsz = 0, arela = 0, arelasz = 0, init = 0, inita = 0, initasz = 0, soname = 0;
+  int has_soname = 0;
   for (const uint64_t *e = d; e[0] != DT_NULL; e += 2) {
     switch (e[0]) {
       case DT_STRTAB: m->strtab = (const char *)at(m, base + e[1]); break;
       case DT_SYMTAB: m->symtab = (const void *)at(m, base + e[1]); break;
       case DT_HASH: m->sysv_hash = (const uint32_t *)at(m, base + e[1]); break;
       case DT_GNU_HASH: m->gnu_hash = (const uint32_t *)at(m, base + e[1]); break;
+      case DT_SONAME: soname = e[1]; has_soname = 1; break;
       case DT_RELA: rela = e[1]; break;
       case DT_RELASZ: relasz = e[1]; break;
       case DT_JMPREL: jmprel = e[1]; break;
@@ -1351,11 +1582,13 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
       case DT_RELRSZ: case DT_ANDROID_RELRSZ: relrsz = e[1]; break;
       case DT_ANDROID_RELA: arela = e[1]; break;
       case DT_ANDROID_RELASZ: arelasz = e[1]; break;
+      case 0x6ffffffb: /* DT_FLAGS_1 */ m->global = (e[1] & 2 /* DF_1_GLOBAL */) != 0; break;
       case DT_INIT: init = e[1]; break;
       case DT_INIT_ARRAY: inita = e[1]; break;
       case DT_INIT_ARRAYSZ: initasz = e[1]; break;
     }
   }
+  if (has_soname && m->strtab && m->strtab[soname]) strlcpy(m->soname, m->strtab + soname, sizeof m->soname);
   for (int i = 0; i < phnum; i++) {
     if (ph[i].type == PT_TLS) {
       m->tls_image = (const void *)at(m, base + ph[i].vaddr);
@@ -1364,15 +1597,19 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     }
   }
   // Dependencies first: their symbols must be visible to our relocations.
+  m->next = loading;
+  loading = m;
   for (const uint64_t *e = d; e[0] != DT_NULL; e += 2) {
     if (e[0] != DT_NEEDED) continue;
     const char *dep = m->strtab + e[1];
-    // Impeller needs Flutter-specific EGL integration. An invalid EGL config once crashed libflutter (#845).
-    if (!strcmp(base_name, "libflutter.so") && !strcmp(dep, "libEGL.so")) {
-      snprintf(err, errlen, APK_ENTRY " needs native EGL (eglGetDisplay, eglInitialize) for Flutter rendering, "
-               "which needs integration beyond the core --gles on path", base_name);
+    if (!strcmp(dep, m->name) || (m->soname[0] && !strcmp(dep, m->soname))) continue;
+    // Without a GLES library the EGL calls are stubs, and Impeller goes on with an invalid config after they fail,
+    // then crashes in libflutter (#845). Refuse only the engine that needs native EGL: merely packaging Flutter or
+    // using Java's EGL is harmless. It always draws with GL, so the library is loaded here to know that it can be.
+    if (!strcmp(base_name, "libflutter.so") && !strcmp(dep, "libEGL.so") && !nativegl_load()) {
+      snprintf(err, errlen, APK_ENTRY " draws with OpenGL ES%s", base_name, nativegl_problem());
       // ReLinker catches UnsatisfiedLinkError and can replace it with a misleading missing-library message.
-      fprintf(stderr, "[apksim] %s\n", err);
+      dprintf(bionic_log_fd(), "[apksim] %s\n", err);
     } else {
       char dep_path[1200];
       int system = elf_system_lib(dep);
@@ -1385,18 +1622,25 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
           goto dep_failed;
         }
       }
+      if (system == ELF_SYSTEM || loaded_in(0, dep)) continue;
       snprintf(dep_path, sizeof dep_path, "%s/%s", search_dir, dep);
       // The APK's own copy of one nothing here implements goes ahead of stubs, as it does on a device.
-      if (system == ELF_SYSTEM || elf_loaded(dep) || (system && access(dep_path, F_OK))) continue;
+      if (access(dep_path, F_OK)) {
+        if (system) continue;
+        snprintf(err, errlen, APK_ENTRY " is not in the APK", dep);
+        goto dep_failed;
+      }
       if (elf_load(dep_path, err, errlen)) continue;
     }
   dep_failed:
     // A required dependency failed. Leave err intact for the caller.
+    loading = m->next;
     munmap(file, st.st_size);
     free_module(m);
-    release_range(base, total, page);
+    release_range(reservation, prefix + total, page);
     goto done;
   }
+  loading = m->next;
   m->next = modules;
   modules = m;
   startup_trace("elf-mapped", "instant", m, NULL, NULL, 0);
@@ -1415,10 +1659,17 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     }
   }
 
+  import_scope(m);
+  note_calls(m, (const Rela *)at(m, base + jmprel), pltsz / sizeof(Rela));
   if (relr) apply_relr(m, (const uint64_t *)at(m, base + relr), relrsz);
-  if (arela) apply_android_rela(m, (const uint8_t *)at(m, base + arela), arelasz);
-  for (size_t i = 0; i < relasz / sizeof(Rela); i++) apply_rela(m, (const Rela *)at(m, base + rela) + i);
-  for (size_t i = 0; i < pltsz / sizeof(Rela); i++) apply_rela(m, (const Rela *)at(m, base + jmprel) + i);
+  apply_relas(m, arela, arelasz, rela, relasz, jmprel, pltsz, apply_rela);
+  free(m->scope);
+  free(m->called);
+  m->scope = NULL, m->scope_count = 0, m->called = NULL, m->called_count = 0;
+  if (m->pending_irelative < 0) {
+    snprintf(err, errlen, APK_ENTRY ": IRELATIVE target shares a code page, rebuild for 16 KB pages", base_name);
+    goto protection_failed;
+  }
   // One line per library: a call to one of these says which function, but a library that only dies later in its own
   // code (a function it expected, a NULL it dereferences) is explained by this line (issue 523).
   if (m->missing_count) {
@@ -1427,8 +1678,16 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
       snprintf(refused, sizeof refused, "; the host has %d of them but not as Android's (%s): --jvm -Dapksim.nativeFallthrough=true binds those, for one release",
                m->refused_count, m->refused_names);
     }
-    fprintf(stderr, "[apksim] " APK_ENTRY ": %d import%s no implementation: %s%s%s\n", base_name, m->missing_count,
-            m->missing_count == 1 ? " has" : "s have", m->missing_names, m->missing_cut ? " (list cut)" : "", refused);
+    int gl = 0, egl = 0;
+    for (int i = 0; i < m->missing_count; i++) {
+      gl |= is_gl(m->missing_seen[i]) && !nativegl_available();
+      egl |= is_egl(m->missing_seen[i]) && !nativegl_available();
+    }
+    // (Java's EGL would have the same library.)
+    if (gl || egl) dprintf(bionic_log_fd(), "[apksim] " APK_ENTRY " draws with OpenGL ES%s\n", base_name, nativegl_problem());
+    dprintf(bionic_log_fd(), "[apksim] " APK_ENTRY ": %d import%s no implementation: %s%s%s\n", base_name, m->missing_count,
+            m->missing_count == 1 ? " has" : "s have", m->missing_names, m->missing_cut ? " (list cut)" : "",
+            refused);
     crash_note_missing(m, base_name);
   }
   crash_notes_install();
@@ -1437,27 +1696,38 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
     move_dynamic_addresses(m, (uint64_t *)d);
     if (m->symtab) move_symbol_values(m);
   }
+#ifdef __aarch64__
+  if (cache_types) {
+    uint64_t from, to;
+    for (int i = 0; next_code(file, st.st_size, ph, phnum, &i, &from, &to);) {
+      if (in_file(file, st.st_size, ph, phnum, from, to)) raw_patch_cache_type((uint8_t *)(base + from), to - from);
+    }
+  }
+#endif
   patch_clear_cache(m);
 #endif
 
 #ifdef __aarch64__
   if (m->raw) {
+    uint32_t *early = (uint32_t *)reservation;
     uint32_t *thunks = (uint32_t *)(base + thunks_at);
     uint64_t from, to;
     int failed = 0;
     for (int i = 0; !failed && next_code(file, st.st_size, ph, phnum, &i, &from, &to);) {
-      if (in_file(file, st.st_size, ph, phnum, from, to)) failed = raw_patch((uint8_t *)(base + from), to - from, &thunks);
+      if (!in_file(file, st.st_size, ph, phnum, from, to)) continue;
+      size_t cut = prefix_bytes(from, to, split);
+      uint8_t *code = (uint8_t *)(base + from);
+      if (cut) failed = raw_patch(code, cut, &early, (uint32_t *)base);
+      if (!failed) failed = raw_patch(code + cut, to - from - cut, &thunks, (uint32_t *)(base + total));
     }
-    __builtin___clear_cache((char *)(base + thunks_at), (char *)(base + total));
-    if (failed || mprotect((void *)(base + thunks_at), total - thunks_at, PROT_READ | PROT_EXEC)) {
+    if (failed || protect_thunks(reservation, prefix) || protect_thunks(base + thunks_at, total - thunks_at)) {
       snprintf(err, errlen, APK_ENTRY " makes its own system calls (svc), as Go code does, which cannot be redirected: %s", base_name,
-               failed ? "it is larger than 128 MB" : strerror(errno));
+               failed ? "a thunk is out of branch range" : strerror(errno));
       munmap(file, st.st_size);
       if (modules == m) {
         modules = m->next;
-        free(m->phdr_copy);
-        free(m);
-        release_range(base, total, page);
+        free_module(m);
+        release_range(reservation, prefix + total, page);
       }
       goto done;
     }
@@ -1491,12 +1761,13 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
 #endif
       if (mprotect((void *)from, to - from, prot) && (make_anonymous(from, to - from) || mprotect((void *)from, to - from, prot))) {
         snprintf(err, errlen, "cannot make " APK_ENTRY " executable", base_name);
+protection_failed:
         munmap(file, st.st_size);
         // Not loaded after all: out of the list (it is the newest unless a relocation loaded more) and the range back.
         if (modules == m) {
           modules = m->next;
           free_module(m);
-          release_range(base, total, page);
+          release_range(reservation, prefix + total, page);
         }
         goto done;
       }
@@ -1504,6 +1775,14 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
   }
   munmap(file, st.st_size);
 
+  // What these open (dlopen) is a load of its own, not a part of the one that brought this library.
+  Module *outer = loading;
+  loading = NULL;
+  // Replay only IRELATIVE entries after patching and RX protection, before any constructor.
+  if (m->pending_irelative) {
+    apply_relas(m, arela, arelasz, rela, relasz, jmprel, pltsz, resolve_irelative);
+    m->pending_irelative = 0;
+  }
   if (init) run_initializer(m, (InitializerFn)(base + init), SIZE_MAX);
   if (inita) {
     InitializerFn *fn = (void *)at(m, base + inita);
@@ -1511,6 +1790,7 @@ static Module *load_in(uint64_t space, const char *path, char *err, size_t errle
       if (fn[i] && (uintptr_t)fn[i] != (uintptr_t)-1) run_initializer(m, fn[i], i);
     }
   }
+  loading = outer;
   result = m;
 done:
   pthread_mutex_unlock(&load_lock);
@@ -1551,7 +1831,7 @@ typedef struct { Module *module; uint64_t offset; } TlsIndex;
 void *elf_tls_get_addr(TlsIndex *i) { return tls_block(i->module) + i->offset; }
 // TLSDESC (-mtls-dialect=gnu2) is not used by the NDK on x86_64; fail loudly if it ever is.
 void tlsdesc_resolver(void) {
-  fprintf(stderr, "[apksim] TLSDESC relocations are not supported on x86_64\n");
+  dprintf(bionic_log_fd(), "[apksim] TLSDESC relocations are not supported on x86_64\n");
   abort();
 }
 #else

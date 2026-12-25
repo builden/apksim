@@ -5,7 +5,10 @@ import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.SurfaceTexture
+import android.hardware.HardwareBuffer
 import android.os.Build
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -25,13 +28,17 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.MediaStore
+import android.view.Surface
 import androidx.test.core.app.ActivityScenario
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.fail
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -104,6 +111,59 @@ class CameraTest {
     } finally { reader.release() }
   }
 
+  /**
+   * A MediaCodec's Surface as a session's output: an encoder's packets have the times of their frames on System.nanoTime's clock,
+   * which an app times its sound by, not on SENSOR_TIMESTAMP's.
+   */
+  @Test fun aCameraSessionWritesToAnEncodersSurface() {
+    assumeTrue(mode == "fake")
+    shell("pm grant ${context.packageName} ${Manifest.permission.CAMERA}")
+    val surfaces = android.media.MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+    val format = android.media.MediaFormat.createVideoFormat("video/avc", 640, 480).apply {
+      setInteger(android.media.MediaFormat.KEY_COLOR_FORMAT, surfaces)
+      setInteger(android.media.MediaFormat.KEY_BIT_RATE, 1_000_000)
+      setInteger(android.media.MediaFormat.KEY_FRAME_RATE, 30)
+      setInteger(android.media.MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+    }
+    val codec = android.media.MediaCodec.createEncoderByType("video/avc")
+    assumeTrue("no encoder takes a Surface without OpenGL", surfaces in codec.codecInfo.getCapabilitiesForType("video/avc").colorFormats)
+    codec.configure(format, null, null, android.media.MediaCodec.CONFIGURE_FLAG_ENCODE)
+    val surface = codec.createInputSurface()
+    codec.start()
+    val device = open(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
+    var session: CameraCaptureSession? = null
+    val encoded = mutableListOf<Long>()
+    val before = System.nanoTime() / 1000
+    try {
+      @Suppress("DEPRECATION")
+      device.createCaptureSession(listOf(surface), object : CameraCaptureSession.StateCallback() {
+        override fun onConfigured(s: CameraCaptureSession) { session = s }
+        override fun onConfigureFailed(s: CameraCaptureSession) { fail("encoder session") }
+      }, handler)
+      waitFor("an encoder's session") { session != null }
+      val request = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply { addTarget(surface) }.build()
+      session!!.setRepeatingRequest(request, null, handler)
+      val info = android.media.MediaCodec.BufferInfo()
+      waitFor("six encoded frames") {
+        val o = codec.dequeueOutputBuffer(info, 10_000)
+        if (o >= 0) {
+          if (info.size > 0 && info.flags and android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) encoded += info.presentationTimeUs
+          codec.releaseOutputBuffer(o, false)
+        }
+        encoded.size >= 6
+      }
+      session!!.stopRepeating()
+    } finally {
+      session?.close()
+      device.close()
+      codec.release()
+      surface.release()
+    }
+    val after = System.nanoTime() / 1000
+    assertEquals("times in order", encoded.sorted().distinct(), encoded)
+    assertTrue("$encoded within $before..$after", encoded.first() >= before && encoded.last() <= after)
+  }
+
   @Test fun recordingProfilesMatchTheFakeCameras() {
     assumeTrue(mode == "fake" && android.os.Build.VERSION.SDK_INT >= 31)
     for (id in 0..1) {
@@ -127,6 +187,14 @@ class CameraTest {
     assertEquals(want, pm.hasSystemFeature(PackageManager.FEATURE_CAMERA))
     assertEquals(want, pm.hasSystemFeature(PackageManager.FEATURE_CAMERA_FRONT))
     assertEquals(want, ComposeApp.cameraAnyAtCreate)
+  }
+
+  /** The camera app apksim stands in for: there with a camera, and for photos alone. Taking one is in scripts/ci-smoke.sh. */
+  @Test
+  fun aCameraAppIsThereOnlyWithACamera() {
+    val photo = Intent(MediaStore.ACTION_IMAGE_CAPTURE).resolveActivity(context.packageManager)
+    assertEquals(mode == "fake", photo != null)
+    assertNull(Intent(MediaStore.ACTION_VIDEO_CAPTURE).resolveActivity(context.packageManager))
   }
 
   @Test
@@ -293,6 +361,14 @@ class CameraTest {
       waitFor("the camera to become unavailable") { "unavailable 0" in events }
       device.close()
       waitFor("the camera to become available again") { "available 0" in events }
+      // Closed from onOpened, which this executor runs before openCamera returns: free again all the same.
+      events.clear()
+      cm.openCamera("0", Executor { it.run() }, object : CameraDevice.StateCallback() {
+        override fun onOpened(camera: CameraDevice) { camera.close() }
+        override fun onDisconnected(camera: CameraDevice) {}
+        override fun onError(camera: CameraDevice, e: Int) {}
+      })
+      waitFor("the camera closed in onOpened to become available") { events.toList() == listOf("unavailable 0", "available 0") }
     } finally {
       cm.unregisterAvailabilityCallback(callback)
     }
@@ -315,6 +391,58 @@ class CameraTest {
     }
     shell("pm grant ${context.packageName} ${Manifest.permission.CAMERA}")
     open(cm).close()
+  }
+
+  // Where a Flutter app's camera preview goes: an opaque ImageReader, whose images are hardware buffers, or a
+  // SurfaceTexture that no view shows.
+  @Test
+  fun aPreviewFillsAnOpaqueReaderAndASurfaceTexture() {
+    assumeTrue(mode == "fake")
+    shell("pm grant ${context.packageName} ${Manifest.permission.CAMERA}")
+    val device = open(context.getSystemService(Context.CAMERA_SERVICE) as CameraManager)
+    val reader = ImageReader.newInstance(640, 480, Formats.PRIVATE, 4, HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
+    val texture = SurfaceTexture(false).apply { setDefaultBufferSize(640, 480) }
+    val surface = Surface(texture)
+    val colours = CopyOnWriteArrayList<Int>()
+    val frames = CopyOnWriteArrayList<Long>()
+    val sensor = ConcurrentHashMap.newKeySet<Long>()
+    reader.setOnImageAvailableListener({ r ->
+      r.acquireLatestImage()?.use { image ->
+        val b = image.hardwareBuffer!!.use { Bitmap.wrapHardwareBuffer(it, null)!!.copy(Bitmap.Config.ARGB_8888, false) }
+        if (colours.isEmpty()) for (i in 0 until 64) colours.addIfAbsent(b.getPixel((i % 8 * 2 + 1) * 40, (i / 8 * 2 + 1) * 30))
+      }
+    }, handler)
+    texture.setOnFrameAvailableListener({ it.updateTexImage(); frames.add(it.timestamp) }, handler)
+    var session: CameraCaptureSession? = null
+    try {
+      val outputs = listOf(OutputConfiguration(reader.surface), OutputConfiguration(surface))
+      device.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, { handler.post(it) },
+        object : CameraCaptureSession.StateCallback() {
+          override fun onConfigured(s: CameraCaptureSession) { session = s }
+          override fun onConfigureFailed(s: CameraCaptureSession) { fail("session configure failed") }
+        }))
+      waitFor("camera session") { session != null }
+      val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        addTarget(reader.surface)
+        addTarget(surface)
+      }.build()
+      session!!.setRepeatingRequest(request, object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
+          sensor.add(result.get(CaptureResult.SENSOR_TIMESTAMP)!!)
+        }
+      }, handler)
+      waitFor("the reader's frame") { colours.isNotEmpty() }
+      assertTrue("the preview is one colour: $colours", colours.size > 1)
+      waitFor("the SurfaceTexture's frames") { frames.size >= 3 }
+      val times = frames.take(3)
+      waitFor("results with the frames' times: $times, not $sensor") { sensor.containsAll(times) }
+    } finally {
+      session?.close()
+      device.close()
+      reader.close()
+      surface.release()
+      texture.release()
+    }
   }
 
   @Test

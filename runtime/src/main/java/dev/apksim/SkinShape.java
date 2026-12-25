@@ -68,8 +68,11 @@ final class SkinShape {
     // The side it is on is the nearest edge to its centre; the safe inset on that side clears it.
     double cx = r.exactCenterX(), cy = r.exactCenterY();
     double[] dist = {cx, cy, w - cx, h - cy};
-    int side = 0;
-    for (int i = 1; i < 4; i++) if (dist[i] < dist[side]) side = i;
+    // A square corner cutout touches two edges equally. Android assigns it to the short
+    // edge (top on a portrait phone), which rotates with the display. Rounding the scaled
+    // bounds and screen origin separately can move the centre by a pixel.
+    int side = w < h ? (cy <= h - cy ? 1 : 3) : (cx <= w - cx ? 0 : 2);
+    for (int i = 0; i < 4; i++) if (dist[i] < dist[side] - 1) side = i;
     return switch (side) {
       case 0 -> new DisplayCutout(Insets.of(r.right, 0, 0, 0), r, null, null, null);
       case 1 -> new DisplayCutout(Insets.of(0, r.bottom, 0, 0), null, r, null, null);
@@ -125,6 +128,7 @@ final class SkinShape {
 
   /** Every window gets its insets again (the skin, or the display under it, changed). */
   static void changed() {
+    SystemBars.applyBehavior(Device.current());
     SystemBars.notifyWindows();
   }
 
@@ -173,7 +177,8 @@ final class SkinShape {
     }
   }
 
-  /** Each window's insets state, as it arrives from the window session, gets the skin's cutout and corners. */
+  /** Each window's insets state, as it arrives from the window session, gets the skin's cutout and corners, and whether
+   *  the navigation bar needs a scrim. */
   @Implements(value = InsetsController.class, isInAndroidSdk = false)
   public static class ShadowSimInsetsController {
     @RealObject private InsetsController controller;
@@ -181,6 +186,7 @@ final class SkinShape {
     @Implementation
     protected boolean onStateChanged(InsetsState state) {
       into(state);
+      SystemBars.scrim(state);
       return Shadow.directlyOn(controller, InsetsController.class, "onStateChanged", ClassParameter.from(InsetsState.class, state));
     }
   }

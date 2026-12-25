@@ -28,20 +28,27 @@ public class ShadowSimNativeActivity extends TestActivities.ShadowSimActivity {
   protected long loadNativeCode(String path, String function, MessageQueue queue, String internal, String obb,
                                 String external, int sdk, AssetManager assets, byte[] state, ClassLoader loader,
                                 String libraryPath) {
+    loadError = null;
     ClassLoader caller = real.getClass().getClassLoader();
     String previous = Watchdog.beginNativeLoad(Path.of(path));
     try {
       long module = ElfLoader.loadFile(path, caller == ElfLoader.class.getClassLoader() ? null : loader, false);
       return create(module, function, real, internal, obb, external, sdk, assets, state);
     } catch (UnsatisfiedLinkError error) {
-      loadError = error.getMessage();
+      loadError = error.getMessage() != null ? error.getMessage() : error.toString();
       return 0;
     } finally {
       Watchdog.endNativeLoad(previous);
     }
   }
 
-  @Implementation protected String getDlError() { return loadError; }
+  @Implementation
+  protected String getDlError() {
+    String error = loadError;
+    loadError = null;
+    return error;
+  }
+
   @Implementation
   protected void unloadNativeCode(long h) {
     inputConnected = false;

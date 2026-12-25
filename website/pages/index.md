@@ -40,7 +40,7 @@ hide:
 
 ## What you can do with it
 
-[All features](features.md)
+[All features](features.md) · [Roadmap](https://apksim.dev/roadmap/)
 </div>
 
 <div class="showcase" markdown>
@@ -66,7 +66,7 @@ Send a teammate a link to an interactive APK. Compare two builds side by side, s
 </div>
 <div markdown>
 
-[![An adb shell finds the screen dimensions and taps Trips by label, opening the trip list](site-assets/showcase/automation.webp){ loading=lazy width=660 height=412 }](automation.md)
+[![An agent uses the apksim MCP tap tool to open Trips. Three trip names appear in the response and on the phone.](site-assets/showcase/automation.webp){ loading=lazy width=660 height=412 }](automation.md)
 
 ### Automate a user journey
 
@@ -76,13 +76,13 @@ Tap by label, enter text and capture the result. Use the control port from a scr
 </div>
 <div markdown>
 
-[![Four passing Compose tests from the sample app’s HomeScreenTest suite](site-assets/showcase/tests.webp){ loading=lazy width=660 height=412 }](instrumented-tests.md)
+[![M4 Pro benchmark of 4,134 tests. One suite at a time took 152 seconds. Four at once with the longest split in two took 59 seconds, 2.6× faster.](site-assets/showcase/tests.webp){ loading=lazy width=660 height=412 }](instrumented-tests.md)
 
-### Run device tests in CI
+### Speed up UI tests in CI
 
-Run Compose, Espresso and UiAutomator tests on macOS or headless Linux. Split a suite across workers, export JUnit results and open a failure bundle to see what broke.
+Run UI tests in parallel across simulators on macOS or headless Linux. On an M4 Pro, we ran four suites at once and split the longest in two. All 4,134 tests passed in 59 seconds.
 
-[Instrumented tests](instrumented-tests.md) · [Linux and Docker](linux-and-docker.md)
+[Test runner](instrumented-tests.md) · [Parallel runs](parallel.md#measured) · [Linux and Docker](linux-and-docker.md)
 </div>
 <div markdown>
 
@@ -109,9 +109,10 @@ Save the moments before a failure in a flight recording. Scrub through taps, log
 ## Install with Homebrew
 
 ```bash
-brew tap aglose/apksim
-brew trust aglose/apksim
-brew install apksim
+brew install aglose/apksim/apksim
+```
+
+```bash
 apksim app-debug.apk
 ```
 

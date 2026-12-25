@@ -4,10 +4,18 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## The launcher
+- `--plugin FILE.jar` is a local option, repeated in order. The launcher gives each absolute path its own
+  `apksim.plugin.N` property, outside the standby hand-off list, and skips per-APK AOT. Never extend the JVM
+  class path for these JARs. `Main` captures the selection before APK code and only then loads
+  [ServicePlugins](external-binders.md#local-service-plugins) for a launch with plugins.
 - Mac launches default to `--window canvas` (mac-window.md). The launcher passes `-Dapksim.owner` on every
   hand-off, even for `--headless` (`ctl.py list`). A standby's environment belongs to an earlier caller.
+  The same applies to `APKSIM_CANVAS_PREVIEW` (`apksim.canvasPreview`, default local, 1 permits sending previews to the host, 0 disables all previews for this run).
   `APKSIM_OWNER` takes precedence, then T3 Code with the agent when known, Codex, Claude Code or Cursor,
   else Local. At most the last eight characters of a thread or session ID go in the label. Beam passes an empty owner.
+  `apksim.harness` and `apksim.agent` name the two apart for the canvas row, also beside an `APKSIM_OWNER`. The whole
+  session ID and the agent's folder (`apksim.agentSession`, `apksim.agentHome`) go only to a canvas instance
+  (mac-window.md), never to a headless, served or beamed one, a test run without a typed `--window`, or on Linux. All four are passed on every launch, as the owner is.
 - `apksim compat [--json] APP.apk` runs scripts/compat.py under isolated Python 3 after handing off to a
   pinned release and before standby or AOT work. It reads a local APK only. The running instance's `compat`
   command is unrelated (control-commands.md).
@@ -17,6 +25,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   "Android Studio's Device Manager") are handled there too: an AVD's shim names the launcher, and `emulator` ends by
   running the launcher again with `--avd`, which the pin then applies to. The pin and its releases are in `~/.apksim-versions`, never under the state folder: apps
   may write that, and the launcher runs the pin unsandboxed. `scripts/check-use.sh` (CI) checks both.
+  `apksim gles [status|install|remove]` (`scripts/gles.sh`, native.md "Native EGL") is there as well: one copy for every version.
   The beam agent changes the pin too, for a page (`VersionSwitch`, docs/beam.md "Versions", issue 768): the launcher
   gives `apksim beam` the install's folder in `APKSIM_INSTALL`, kept across the hand-off, since a pinned release
   cannot find the install that pinned it, and the agent runs that install's `use.sh --check|--fetch|--pin X.Y.Z`, whose
@@ -107,7 +116,8 @@ docs/droidsim-engine.md is the user's page. `--engine droidsim` hands the whole 
   for the first frame (the log line `DROIDSIM-GPU first frame`, or `windows` after 15 s without it).
 - `EngineHint`: the one-line suggestion when apksim itself could not start an app. Java ends (`Crashes` exit 10, `Main`
   exit 1) give it for a `LinkageError`, `ClassNotFoundException` or their kin in the causes; native ends (the launcher's
-  `--crash-summary`, `crashnotes.c` for an abort) when native code had called a missing import. `Host` creates
+  `--crash-summary`, `crashnotes.c` for an abort) when native code had called a missing import. Neither suggests it when what was
+  missing is OpenGL ES: they say `apksim gles install` (native.md "Flutter", host.md "Fatal signals"). `Host` creates
   `first-frame` in the scratch folder at the first frame, and none speaks once it exists (`Main` creates it at once for `--instrument`, which the engine does not take). The text is in three places
   (Java, C, the launcher); `droidsim-engine-check.py --offline` fails when they differ. `serve/Crash` and
   `pr-evidence.py` skip the line, so it is never a run's reason. Never switch engines by itself: the exit status, the
@@ -122,17 +132,36 @@ on the APK, as Android's zygote does, and waits on a Unix socket (`$TMPDIR/apksi
 it). The launcher's client (`native/apksim-client.c`) sends the APK, the launch's options and working directory, and
 its own stdin/stdout/stderr (SCM_RIGHTS); the standby (`Standby.java`, `native/standby.c`) puts those on fds 0-2,
 moves to that directory, and becomes the instance, so its output reaches the terminal and its exit code becomes the
-client's. If the client is killed (Ctrl-C, closed terminal, `kill`), the instance quits. Before waiting, a standby runs
+client's. When the sandbox lets nobody read that directory (`~/Documents`, `~/Desktop`), `getcwd` and `stat(".")`
+fail there with EPERM and a Flutter app that asked in `main` drew nothing, so the standby goes on to `/`, an app's
+directory on a device; `user.dir` stays the launch's (`scripts/standby-folder-check.sh`). A cold launch from such a
+folder draws only by luck: HotSpot enters `hsperfdata_USER` to set up its perf data and cannot go back, as opening `.`
+is denied, so that folder becomes both the app's directory and its `user.dir`. If the client is killed
+(Ctrl-C, closed terminal, `kill`), the instance quits. Before waiting, a standby runs
 `StandbyWarmup` as a Robolectric test with no APK: the sandbox `Host` reuses, the native runtime, an application,
-then three rounds of a framework-only activity (views, text, a RenderNode drawn through `GpuCanvas`, HWUI frames
-through `HwRenderer` on a 128×160 surface so Robolectric's native `HostBufferQueue` stays ~80 KB and 1:1 bitmaps avoid
-initializing Metal/`GpuBitmaps` in every standby, touches), so call sites Robolectric links through invokedynamic and
-framework classes are done, plus the codec list, networks, XML parser, runtime hash and the natives' class cache
+then one round of a bare framework activity (no views and no HWUI frame since PR 830, which cut a waiting standby to
+~44 MB), so call sites Robolectric links through invokedynamic and framework classes are done, plus the host's networks,
+Conscrypt, the runtime hash and the natives' class cache
 (`TestActivities.ShadowSimInstrumentation.initJniConstants before providers and Application.onCreate`, issue 945); Robolectric then resets as
 between tests. No app code runs before the launch. It then waits for the JIT queue to drain, replaces class-path
 `JarLoader`s with `MappedClassPath` (below), drains finalizers, collects, and gives the heap's unused pages back
 (`HeapTrim`): ~1.5 s from start to ready, ~44 MB while it waits on macOS (PR 830, 0.92.0; ~100 MB in 0.91.0 after Track
 A4, 2026-12-13, ~147 MB on `v0.88.0`, ~350 MB before 2026-11-14).
+- **What the warm-up must do, and what it may leave** (2026-12-23, the test app, main-thread CPU of a warm launch's steps,
+  which holds to ~1 ms on a busy Mac where wall time does not): PR 830 left the host's networks to the first lookup,
+  but AndroidX WorkManager looks as the app starts, so every such launch paid for ~200 android.net classes. Installing
+  them in the warm-up took `install-state` from 33 to 19 ms for ~0.5 MB a standby. The ZIP tables (~128 KB) are kept
+  while a standby waits: rebuilding the framework's was 4-6 ms of `activity-resumed`. Measured and not kept: looking up
+  jobs, alarms and notifications (2 ms for ~2 MB), text layout, opening SQLite, keeping `ShadowWrangler`'s and
+  `CppAssetManager2`'s caches (nothing). Services the warm-up looked up are forgotten at its end
+  (`LazySystemServices.forgetLoaded`): a loaded one would skip what its first lookup sets up, the networks among it
+  (`standby-pool-check.sh` compares a warm app's network with a cold one's; without the step it saw `cellular`).
+- **Class bytes without copies** (`MappedClass`, 2026-12-23): a class the class cache's pack has reaches the JDK as a
+  stream that is `sun.nio.ByteBuffered`, so it is defined from the mapped pack. Copied (out of the pack, then by the
+  JDK) the classes loaded ahead filled the 24 MB young generation: 99 MB allocated and 5 collections a warm launch,
+  58 MB and 3 without. Needs the launcher's `--add-exports=java.base/sun.nio`; a JVM without it copies as before, as
+  does `-Dapksim.mappedClasses=false` (A/B, read as the JVM starts: `_JAVA_OPTIONS` for a standby). A larger young
+  generation on top (40 MB) made one collection and ~15 ms less, but 14 ms pauses while scrolling: not kept.
 - `-Dapksim.prewarmShaders=record|true` passes through the launcher to a standby. Host reads it after
   hand-off, with the APK known, before starting the first activity (rendering.md). A waiting standby
   never reads another APK's shader profile.
@@ -238,7 +267,9 @@ A4, 2026-12-13, ~147 MB on `v0.88.0`, ~350 MB before 2026-11-14).
 - The client's answer from the instance is `X` + the exit code, or `R` + a length + state when the app restarted its
   own process (`Standby.relaunch`, host.md "An app's restart"): the client waits for the connection's end (the old
   instance gone, at most 10 s), sets `APKSIM_RESTART` and `APKSIM_T0` and `execv`s the launcher with the launch's own
-  arguments (the ones it keeps for a cold fallback), so the shell still waits for the same PID. `-Dapksim.relaunch`
+  arguments (the ones it keeps for a cold fallback), so the shell still waits for the same PID. Sockets sent with the
+  `R` (adb's, `Updates`) stay open in the client, which adds `;fds=N:N` to the state; the launcher's next client hands them
+  to a standby after stdin, stdout and stderr (`nativeHanded`), and a cold JVM inherits them. `-Dapksim.relaunch`
   and `-Dapksim.restart` are on the warm list. macOS's bash 3.2 refuses a regex repeat count above 255, hence the
   launcher's `+` and a length test for `APKSIM_RESTART`.
 - An instance from a standby has the standby's environment and PID, not the launcher's: `scripts/ctl.py` reads the
@@ -432,7 +463,8 @@ before the hand-off and after the first frame (`jcmd` cannot attach inside the s
 - `FrameworkFlattener` (B2, `scripts/build.sh` -> `work/runtime/android-all-flat.jar`): offline ASM rewriter that
   flattens unshadowed non-native `invokedynamic` trampolines (97%), reflective `<clinit>` trampolines, and unshadowed-
   hierarchy `$$robo$init()` sites (using `InvokeDynamicSupport.NO_SHADOW`), stamp-cached and toggleable with
-  `APKSIM_FLAT_FRAMEWORK=0`. `package-release.sh` and `docker/Dockerfile` strip duplicate `*.class` from
+  `APKSIM_FLAT_FRAMEWORK=0`. It also redirects the framework's calls into JDK internals to `JdkInternals`
+  (robolectric-overrides.md). `package-release.sh` and `docker/Dockerfile` strip duplicate `*.class` from
   `android-all-instrumented-*.jar`. With B2, cold launches and standbys default to `-XX:TieredStopAtLevel=1` (matching
   C2's 120 fps with lower CPU/memory; `APKSIM_STANDBY_C2=1` restores C2 on standbys, `--jvm -XX:TieredStopAtLevel=4` on
   cold). `scripts/relocate-libs.java` also strips per-entry SHA-256 digest blocks from `META-INF/MANIFEST.MF` (such as
@@ -462,8 +494,10 @@ before the hand-off and after the first frame (`jcmd` cannot attach inside the s
   `DexFile`/`ClassCache` idle trimming. Measured and not kept: `-XX:+UnlockExperimentalVMOptions
   -XX:+UseCompactObjectHeaders` (JEP 450 on JDK 24 grew `app.aot` from 101 to 105 MB and its RW dirty mapping from 31
   to 35 MB, raising standby footprint 111 → 114 MB).
-- Per-APK AOT cache (`ApkAot`, `apksim --build-apk-aot [--background] [--wait-pid PID] [--test TEST.apk] APK`, PR 830): a second JDK AOT
-  cache per APK, in `STATE/cache/cds/KEY.{jar,aot,stamp}` (KEY: the APK's inode, size and mtime; the stamp holds the
+- Per-APK AOT cache (`ApkAot`, `apksim --build-apk-aot [--background] [--wait-pid PID] [--test TEST.apk] [--gles on|off] [--skip-library NAME] [--move-shared-data] APK`, PR 830): a second JDK AOT
+  cache per APK, in `STATE/cache/cds/KEY.{jar,aot,stamp}` (KEY: the APK's inode, size and mtime, digits only, or no
+  cache: `apk_cds_info` calls `/usr/bin/stat` by its path on a Mac, as GNU coreutils' `stat -f` ahead of it in PATH
+  gave file system text for a name and no cache was ever built, issue 1113; the stamp holds the
   folder, the runtime jar's, flattened framework jar's and `app.aot`'s stat, and the class path, any change
   invalidating it). `ApkAot` takes the APK's startup hints (`PKG.classes`, recorded before the first frame by
   `AppClasses`; one sandboxed `--no-network --fresh --exit-after-first-frame` launch makes them if missing) and their
@@ -475,10 +509,17 @@ before the hand-off and after the first frame (`jcmd` cannot attach inside the s
   from clean shared file pages rather than private Metaspace (the launcher's comment: ~9 MB less idle, a faster cold
   first frame). Built in the background (`apksim-client detach`, `taskpolicy -c utility` / `nice`, log in
   `cache/cds/build.log`, one build at a time through `build.pid`, a `KEY.failed` marker stops retries until
-  the runtime changes, after a timeout only from the second one on; the 5 built last are kept) by the first eligible cold launch that finds none. Eligible: a cold launch (not a standby, so warm
+  the runtime changes, after a timeout only from the second one on, or until a launch with another `--gles`,
+  `--skip-library` or `--move-shared-data` than the failed build had: a launch hands these on, as an app that needs one crashes in a
+  recording without it. No `--gles` is a third state beside on and off, but in a test run the same as on; the 5 built last are kept) by the first eligible cold launch that finds none. Eligible: a cold launch (not a standby, so warm
   launches do not use it), not beam, `--jvm` (but for `-Dapksim.gapsAtExit`, which corpus-run.py adds; a test run: below), `--debug`, `--coverage`, `--ui-inspect`, `-Dapksim.deps`,
   `-Dapksim.classCache=false`, `APKSIM_AOT_RELOCATE=1` or `APKSIM_FLAT_FRAMEWORK=0`, with `app.aot` built for this
-  folder. `APKSIM_APK_AOT=0` turns it off, `APKSIM_APK_AOT_AUTO=0` only the background build. The sandbox denies the
+  folder. Asked for by name it must be there at the end (issue 1176): `--build-apk-aot` without `--background` exits 0
+  only with a current cache (the launcher looks at the stamp, not at `ApkAot`'s status), else 2 for a bad command line
+  or 1, with a line saying why, and waits up to 15 minutes for another build; `train.sh` then exits 3, with the framework
+  cache kept (1: that was not built). `setup.sh` goes on after a 3, the image trains with `APKSIM_APK_AOT=0` (it ships no
+  such cache), and `--background` always exits 0 (background training asks for no such cache). `check-train-status.sh` (quick check).
+  `APKSIM_APK_AOT=0` turns it off, `APKSIM_APK_AOT_AUTO=0` only the background build. The sandbox denies the
   app writes to `cache/cds/`.
 - Per-APK AOT cache, test runs (`ApkAot --test`, `TestAot`, `APKSIM_TEST_AOT`): a process of `--instrument` uses a cache
   of its *pair*, the app's and the test APK's classes (KEY is both APKs' inode, size and mtime). It is used whenever

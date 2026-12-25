@@ -218,8 +218,13 @@ public final class DexFile {
 
   /** Whether class definition {@code def} declares a method with this name and descriptor. */
   public boolean declaresMethod(int def, String name, String descriptor) {
+    return methodAccess(def, name, descriptor) >= 0;
+  }
+
+  /** The access flags of the method the class declares itself, or -1 when it declares none of that name and descriptor. */
+  public int methodAccess(int def, String name, String descriptor) {
     int data = i32(classDefOffset(def) + 24);
-    if (data == 0) return false;
+    if (data == 0) return -1;
     Cursor cur = new Cursor(data);
     int sf = cur.uleb();
     int inf = cur.uleb();
@@ -233,13 +238,13 @@ public final class DexFile {
       int idx = 0;
       for (int i = 0; i < n; i++) {
         idx += cur.uleb();
-        cur.uleb();
+        int access = cur.uleb();
         cur.uleb();
         MethodRef m = method(idx);
-        if (m.name().equals(name) && m.descriptor().equals(descriptor)) return true;
+        if (m.name().equals(name) && m.descriptor().equals(descriptor)) return access & 0xffff;
       }
     }
-    return false;
+    return -1;
   }
 
   /**
@@ -285,6 +290,32 @@ public final class DexFile {
     }
   }
 
+  /** Whether the file has a string that starts with {@code prefix}, which is ASCII: a binary search, as strings are sorted. */
+  public boolean hasStringStarting(String prefix) {
+    int lo = 0;
+    int hi = stringIdsSize - 1;
+    while (lo <= hi) {
+      int mid = (lo + hi) >>> 1;
+      int c = compareStart(mid, prefix);
+      if (c < 0) lo = mid + 1; else if (c > 0) hi = mid - 1; else return true;
+    }
+    return false;
+  }
+
+  /** Compares the start of string {@code idx} with {@code prefix} by UTF-16 values: 0 if the string starts with it. */
+  private int compareStart(int idx, String prefix) {
+    int p = i32(stringIds + idx * 4);
+    while (d.get(p++) < 0) {
+      // Skip the ULEB128 length.
+    }
+    for (int i = 0; i < prefix.length(); i++) {
+      int a = d.get(p + i) & 0xff;
+      if (a == 0xc0) a = 0; // U+0000 is written C0 80; every other character past ASCII has a lead byte above ASCII.
+      if (a != prefix.charAt(i)) return a < prefix.charAt(i) ? -1 : 1;
+    }
+    return 0;
+  }
+
   public String className(int classDefIdx) {
     return type(i32(classDefOffset(classDefIdx)));
   }
@@ -307,6 +338,167 @@ public final class DexFile {
       if (cur.uleb() != 0) out[n++] = idx;
     }
     return java.util.Arrays.copyOf(out, n);
+  }
+
+  /** A DEX annotation names an enum field. The JVM expects the String passed to Enum's constructor.
+   * Tracks registers across a straight-line prefix of simple enum constant construction (including R8's omitted
+   * sput-object for unreferenced constants and high-register moves), stopping at any other instruction. */
+  public String enumName(int def, String fieldName) {
+    if (def < 0 || (classAccess(def) & 0x4000) == 0) return fieldName;
+    int data = i32(classDefOffset(def) + 24);
+    if (data == 0) return fieldName;
+    Cursor cur = new Cursor(data);
+    int fields = cur.uleb() + cur.uleb(), direct = cur.uleb();
+    cur.uleb();
+    for (int i = 0; i < fields; i++) {
+      cur.uleb();
+      cur.uleb();
+    }
+    int idx = 0;
+    for (int i = 0; i < direct; i++) {
+      idx += cur.uleb();
+      cur.uleb();
+      int code = cur.uleb();
+      if (code == 0 || !method(idx).name().equals("<clinit>")) continue;
+      String owner = className(def);
+      int regs = u16(code);
+      if (regs <= 0) break;
+      String[] str = new String[regs];
+      String[] named = new String[regs];
+      int[] freshId = new int[regs];
+      boolean[] hasInt = new boolean[regs];
+      int nextId = 0;
+      int end = code + 16 + 2 * i32(code + 12);
+      for (int p = code + 16; p + 2 <= end;) {
+        int w = u16(p), op = w & 255;
+        switch (op) {
+          case 0x01: case 0x07: {  // move, move-object (12x)
+            int dst = (w >>> 8) & 15, src = w >>> 12;
+            if (dst >= regs || src >= regs) return fieldName;
+            str[dst] = str[src];
+            named[dst] = named[src];
+            freshId[dst] = freshId[src];
+            hasInt[dst] = hasInt[src];
+            p += 2;
+            break;
+          }
+          case 0x02: case 0x08: {  // move/from16, move-object/from16 (22x)
+            if (p + 4 > end) return fieldName;
+            int dst = w >>> 8, src = u16(p + 2);
+            if (dst >= regs || src >= regs) return fieldName;
+            str[dst] = str[src];
+            named[dst] = named[src];
+            freshId[dst] = freshId[src];
+            hasInt[dst] = hasInt[src];
+            p += 4;
+            break;
+          }
+          case 0x03: case 0x09: {  // move/16, move-object/16 (32x)
+            if (p + 6 > end) return fieldName;
+            int dst = u16(p + 2), src = u16(p + 4);
+            if (dst >= regs || src >= regs) return fieldName;
+            str[dst] = str[src];
+            named[dst] = named[src];
+            freshId[dst] = freshId[src];
+            hasInt[dst] = hasInt[src];
+            p += 6;
+            break;
+          }
+          case 0x12: {  // const/4 (11n)
+            int dst = (w >>> 8) & 15;
+            if (dst >= regs) return fieldName;
+            str[dst] = null; named[dst] = null; freshId[dst] = 0; hasInt[dst] = true;
+            p += 2;
+            break;
+          }
+          case 0x13: case 0x15: {  // const/16 (21s), const/high16 (21h)
+            if (p + 4 > end) return fieldName;
+            int dst = w >>> 8;
+            if (dst >= regs) return fieldName;
+            str[dst] = null; named[dst] = null; freshId[dst] = 0; hasInt[dst] = true;
+            p += 4;
+            break;
+          }
+          case 0x14: {  // const (31i)
+            if (p + 6 > end) return fieldName;
+            int dst = w >>> 8;
+            if (dst >= regs) return fieldName;
+            str[dst] = null; named[dst] = null; freshId[dst] = 0; hasInt[dst] = true;
+            p += 6;
+            break;
+          }
+          case 0x1a: {  // const-string (21c)
+            if (p + 4 > end) return fieldName;
+            int dst = w >>> 8;
+            if (dst >= regs) return fieldName;
+            str[dst] = string(u16(p + 2)); named[dst] = null; freshId[dst] = 0; hasInt[dst] = false;
+            p += 4;
+            break;
+          }
+          case 0x1b: {  // const-string/jumbo (31c)
+            if (p + 6 > end) return fieldName;
+            int dst = w >>> 8;
+            if (dst >= regs) return fieldName;
+            str[dst] = string(i32(p + 2)); named[dst] = null; freshId[dst] = 0; hasInt[dst] = false;
+            p += 6;
+            break;
+          }
+          case 0x22: {  // new-instance (21c)
+            if (p + 4 > end) return fieldName;
+            int dst = w >>> 8;
+            if (dst >= regs || !type(u16(p + 2)).equals(owner)) return fieldName;
+            str[dst] = null; named[dst] = null; freshId[dst] = ++nextId; hasInt[dst] = false;
+            p += 4;
+            break;
+          }
+          case 0x70: case 0x76: {  // invoke-direct (35c), invoke-direct/range (3rc)
+            if (p + 6 > end) return fieldName;
+            int obj, nameReg, ordReg;
+            if (op == 0x70) {
+              if ((w >>> 12) != 3) return fieldName;
+              int args = u16(p + 4);
+              obj = args & 15;
+              nameReg = (args >>> 4) & 15;
+              ordReg = (args >>> 8) & 15;
+            } else {
+              if ((w >>> 8) != 3) return fieldName;
+              obj = u16(p + 4);
+              nameReg = obj + 1;
+              ordReg = obj + 2;
+            }
+            if (obj >= regs || nameReg >= regs || ordReg >= regs) return fieldName;
+            MethodRef init = method(u16(p + 2));
+            if ((!init.owner().equals(owner) && !init.owner().equals("Ljava/lang/Enum;"))
+                || !init.name().equals("<init>") || !init.descriptor().equals("(Ljava/lang/String;I)V")) return fieldName;
+            int id = freshId[obj];
+            String n = str[nameReg];
+            if (id == 0 || n == null || !hasInt[ordReg]) return fieldName;
+            for (int r = 0; r < regs; r++) {
+              if (freshId[r] == id) {
+                freshId[r] = 0;
+                named[r] = n;
+              }
+            }
+            p += 6;
+            break;
+          }
+          case 0x69: {  // sput-object (21c): optional (R8 omits it for unreferenced constants)
+            if (p + 4 > end) return fieldName;
+            int src = w >>> 8;
+            if (src >= regs || named[src] == null) return fieldName;
+            FieldRef field = field(u16(p + 2));
+            if (!field.owner().equals(owner) || !field.type().equals(owner)) return fieldName;
+            if (field.name().equals(fieldName)) return named[src];
+            p += 4;
+            break;
+          }
+          default:
+            return fieldName;
+        }
+      }
+      break;
+    }
+    return fieldName;
   }
 
   public int classAccess(int classDefIdx) {

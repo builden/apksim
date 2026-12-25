@@ -38,6 +38,10 @@ import org.robolectric.annotation.RealObject;
  * checksum; a file opened for a loader is freed with the loader, whatever is closed before.
  */
 final class DexLoading {
+  static {
+    ElfLoader.installSystemLibraryPath();
+  }
+
   private DexLoading() {}
 
   private static final ClassLoader SYSTEM = ClassLoader.getSystemClassLoader();
@@ -279,12 +283,13 @@ final class DexLoading {
   }
 
   /**
-   * Whether the file is the app's APK, its test APK or one of its splits: the system's files on a device, which an app
-   * can read (class path scanners open them as a DexFile) and never write. Here they are the user's files, writable.
+   * Whether the file is the app's APK, its test APK, one of its splits or the tile host ({@link WearTiles}): the system's
+   * files on a device, which an app can read (class path scanners open them as a DexFile) and never write. Here they
+   * are the user's files, writable.
    */
   private static boolean installedApk(String sourceName) {
     List<Path> apks = new ArrayList<>(Splits.splitPaths());
-    for (String property : new String[] {"apksim.apk", "apksim.testApk"}) {
+    for (String property : new String[] {"apksim.apk", "apksim.testApk", "apksim.tileHost"}) {
       String apk = System.getProperty(property);
       if (apk != null) apks.add(Path.of(apk));
     }
@@ -335,6 +340,7 @@ final class DexLoading {
    * device has those, and a plugin that brings its own copy must get its own.
    */
   static Class<?> platformClass(String name) {
+    name = name.replace('/', '.');
     try {
       return ClassLoader.getPlatformClassLoader().loadClass(name);
     } catch (ClassNotFoundException e) {
@@ -363,7 +369,8 @@ final class DexLoading {
     return source == null || source.getLocation() == null ? null : source.getLocation().toString();
   }
 
-  private static final Method DEFINE, FIND_LOADED, FIND_CLASS, FIND_RESOURCE, FIND_RESOURCES;
+  private static final Method DEFINE, FIND_RESOURCE, FIND_RESOURCES;
+  static final Method FIND_LOADED, FIND_CLASS;
 
   static {
     try {
@@ -380,7 +387,7 @@ final class DexLoading {
 
   /** Calls one of ClassLoader's protected methods on the app's loader, with what it throws. */
   @SuppressWarnings("unchecked")
-  private static <T, X extends Throwable> T call(Method m, ClassLoader loader, Object... args) throws X {
+  static <T, X extends Throwable> T call(Method m, ClassLoader loader, Object... args) throws X {
     try {
       return (T) m.invoke(loader, args);
     } catch (InvocationTargetException e) {
@@ -580,7 +587,7 @@ final class DexLoading {
     protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
       // The loader's own lock, as ClassLoader.loadClass takes it for a loader that is not parallel capable.
       synchronized (self) {
-        Class<?> loaded = DexLoading.<Class<?>, RuntimeException>call(FIND_LOADED, self, name);
+        Class<?> loaded = DexLoading.<Class<?>, RuntimeException>call(FIND_LOADED, self, name.replace('/', '.'));
         if (loaded != null) return loaded;
         Class<?> platform = platformClass(name);
         if (platform != null) return platform;
@@ -593,7 +600,7 @@ final class DexLoading {
         ClassLoader parent = self.getParent();
         if (parent == null) throw fromOwnFiles;
         try {
-          return parent.loadClass(name);
+          return JniNames.load(parent, name);
         } catch (ClassNotFoundException e) {
           throw fromOwnFiles;
         }

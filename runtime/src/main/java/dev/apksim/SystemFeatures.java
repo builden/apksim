@@ -18,7 +18,7 @@ import org.robolectric.util.ReflectionHelpers;
  * package manager starts each test with a few (touchscreen, wifi*, telephony*); a device has many more, and apps
  * read them to decide what to offer: one treated a device without android.hardware.bluetooth as having no Bluetooth.
  * apksim adds what it simulates (Bluetooth and BLE, location, multitouch, audio output, a fingerprint sensor, both
- * screen orientations, the MIDI and device lock services), and per device kind what an emulator of that kind reports: a TV has no touchscreen,
+ * screen orientations, the MIDI, device lock and credential services), and per device kind what an emulator of that kind reports: a TV has no touchscreen,
  * telephony, GPS or fingerprint, and has leanback; a desktop is android.hardware.type.pc. No camera unless `--camera fake`
  * (Cameras: the three camera features, a back and a front camera with frames), and
  * `--feature android.hardware.camera.any` is for an app that must see one without a CameraManager camera. Then the launch's {@code --feature NAME[=false]} (-Dapksim.features=a,b=false), which
@@ -38,7 +38,7 @@ final class SystemFeatures {
     "android.hardware.touchscreen.multitouch.distinct", "android.hardware.touchscreen.multitouch.jazzhand",
     "android.hardware.screen.portrait", "android.hardware.screen.landscape", "android.hardware.audio.output",
     "android.hardware.fingerprint", "android.software.input_methods", "android.software.secure_lock_screen",
-    "android.software.midi", "android.software.device_lock",
+    "android.software.midi", "android.software.device_lock", "android.software.credentials",
   };
 
   /** A Wear OS watch's: round, touch (single), no telephony or fingerprint, standalone. */
@@ -47,6 +47,7 @@ final class SystemFeatures {
     "android.hardware.location.gps", "android.hardware.location.network", "android.hardware.touchscreen",
     "android.hardware.screen.portrait", "android.hardware.screen.landscape", "android.hardware.audio.output",
     "android.hardware.type.watch", "android.software.input_methods", "android.software.secure_lock_screen",
+    "android.software.credentials",
   };
 
   /** A TV's (an Android TV emulator's, of the features above). */
@@ -67,6 +68,22 @@ final class SystemFeatures {
   static void beforeApplicationOnCreate(Application app) {
     robolectric.clear();
     apply(app, Device.peek());
+    watchServices(Device.peek());
+  }
+
+  private static boolean wasWatch;
+
+  /** Health Services and the weather are a watch's (dev.apksim.wear): no other device loads their classes. */
+  private static void watchServices(Device d) {
+    if (!d.watch() && !wasWatch) return;
+    wasWatch = d.watch();
+    dev.apksim.wear.HealthServices.install(d.watch());
+    dev.apksim.wear.Weather.install(d.watch());
+  }
+
+  /** The app lost a permission: Health Services on a watch ends what needed it. */
+  static void permissionLost() {
+    if (Device.current().watch()) dev.apksim.wear.HealthServices.permissionLost();
   }
 
   /** The `device` command switched to another kind of device (a TV and back). */
@@ -81,6 +98,7 @@ final class SystemFeatures {
     Bluetooth.featuresChanged(app);
     Sensors.deviceChanged(app, d);
     apply(app, d);  // again, for the new kind's sensor features
+    watchServices(d);
   }
 
   /** The device's sensors changed (`sensor NAME off|on`): their android.hardware.sensor.* features follow. */
@@ -106,6 +124,7 @@ final class SystemFeatures {
     for (String f : Sensors.ALL_FEATURES) want.put(f, false);
     for (String f : Sensors.features()) want.put(f, true);
     if (Cameras.fake()) for (String f : Cameras.FEATURES) want.put(f, true);  // --camera fake
+    if (Microphone.present()) want.put(Microphone.FEATURE, true);  // --mic
     want.putAll(launchOptions());
     Map<String, Boolean> list = list();
     for (Map.Entry<String, Boolean> e : want.entrySet()) {

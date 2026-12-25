@@ -7,25 +7,33 @@
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <locale.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <setjmp.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/ptrace.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
+#include <unwind.h>
 #include <wchar.h>
 
 #include "../elfloader.h"
@@ -47,20 +55,24 @@ static char *s_gnu_strerror_r(int errnum, char *buf, size_t len) {
 // Not over 1 and 2 (bionic_common.c). A library's own dup3: rawsyscalls.c.
 static int s_dup2(int from, int to) { return bionic_keeps_output(from, to) ? to : dup2(from, to); }
 static int s_dup3(int from, int to, int flags) { return bionic_keeps_output(from, to) ? to : dup3(from, to, flags); }
-static void s_set_abort_message(const char *m) { fprintf(stderr, "F/libc: %s\n", m); }
+// A container's process may not raise a thread's priority, as Android lets an app: that is accepted and changes nothing,
+// as on a Mac. Flutter's engine logs an error for each thread otherwise. Lowering one works.
+static int s_setpriority(int which, id_t who, int priority) {
+  int before = errno;
+  if (!setpriority(which, who, priority)) return 0;
+  if (errno != EACCES && errno != EPERM) return -1;
+  errno = before;
+  return 0;
+}
+static void s_set_abort_message(const char *m) { dprintf(bionic_log_fd(), "F/libc: %s\n", m); }
 static void s_noop(void) {}
 static int s_zero(void) { return 0; }
 
-static const char *log_level(int p) {
-  static const char *l = "??VDIWEF";
-  static char out[2];
-  out[0] = p >= 0 && p < 8 ? l[p] : '?';
-  return out;
-}
 static int s_log_vprint(int prio, const char *tag, const char *f, va_list v) {
-  fprintf(stderr, "%s/%s: ", log_level(prio), tag ? tag : "");
-  vfprintf(stderr, f, v);
-  fputc('\n', stderr);
+  char *text = NULL;
+  if (vasprintf(&text, f, v) < 0) text = NULL;
+  bionic_log(prio, tag, text);
+  free(text);
   return 1;
 }
 static int s_log_print(int prio, const char *tag, const char *f, ...) {
@@ -70,11 +82,8 @@ static int s_log_print(int prio, const char *tag, const char *f, ...) {
   va_end(v);
   return r;
 }
-static int s_log_write(int prio, const char *tag, const char *msg) {
-  fprintf(stderr, "%s/%s: %s\n", log_level(prio), tag ? tag : "", msg ? msg : "");
-  return 1;
-}
-// Android's log buffers (main, crash, ...) are all stderr here.
+static int s_log_write(int prio, const char *tag, const char *msg) { return bionic_log(prio, tag, msg); }
+// Android's log buffers (main, crash, ...) are all one here.
 static int s_log_buf_write(int buf, int prio, const char *tag, const char *msg) { return s_log_write(prio, tag, msg); }
 static int s_log_buf_print(int buf, int prio, const char *tag, const char *f, ...) {
   va_list v;
@@ -84,14 +93,14 @@ static int s_log_buf_print(int buf, int prio, const char *tag, const char *f, ..
   return r;
 }
 static void s_log_assert(const char *cond, const char *tag, const char *f, ...) {
-  fprintf(stderr, "F/%s: assertion failed: %s ", tag ? tag : "", cond ? cond : "");
+  dprintf(bionic_log_fd(), "F/%s: assertion failed: %s ", tag ? tag : "", cond ? cond : "");
   if (f) {
     va_list v;
     va_start(v, f);
-    vfprintf(stderr, f, v);
+    vdprintf(bionic_log_fd(), f, v);
     va_end(v);
   }
-  fputc('\n', stderr);
+  dprintf(bionic_log_fd(), "\n");
   abort();
 }
 
@@ -232,12 +241,28 @@ static void s_fd_clr_chk(int fd, fd_set *s, size_t c) { FD_CLR(fd, s); }
 static int s_fd_isset_chk(int fd, const fd_set *s, size_t c) { return FD_ISSET(fd, s); }
 static void *s_memcpy_chk(void *d, const void *s, size_t n, size_t c) { return memcpy(d, s, n); }
 static long s_gettid(void) { return syscall(SYS_gettid); }
+// The kernel's, or the seals of a region of shared memory (../sharedmem.c).
+static int s_fcntl(int fd, int cmd, long arg) {
+  if (cmd == 1034 /* F_GET_SEALS */) {
+    int saved = errno, seals = sharedmem_seals(fd);
+    if (seals >= 0) return errno = saved, seals;
+    errno = saved;
+  }
+  return fcntl(fd, cmd, arg);
+}
+// The kernel's, but for signals and masks (../bionic_signals.c) and F_GET_SEALS. A library's own system calls do not come here.
+static long s_syscall(long n, long a, long b, long c, long d, long e, long f) {
+  long r;
+  if (signal_syscall(n, a, b, c, d, &r)) return r < 0 ? -1 : r;
+  if (n == SYS_fcntl && b == 1034 /* F_GET_SEALS */) return s_fcntl((int)a, (int)b, c);
+  return syscall(n, a, b, c, d, e, f);
+}
 
 static size_t s_fwrite(const void *p, size_t a, size_t b, FILE *f) { return fwrite(p, a, b, bionic_file(f)); }
 // FORTIFY's fwrite (React Native's glog writes through it): bionic aborts when the write would read past the buffer.
 static size_t s_fwrite_chk(const void *p, size_t a, size_t b, FILE *f, size_t buf_size) {
   if (b && a > buf_size / b) {
-    fprintf(stderr, "[apksim] __fwrite_chk: %zu * %zu bytes read past a %zu-byte buffer\n", a, b, buf_size);
+    dprintf(bionic_log_fd(), "[apksim] __fwrite_chk: %zu * %zu bytes read past a %zu-byte buffer\n", a, b, buf_size);
     abort();
   }
   return s_fwrite(p, a, b, f);
@@ -246,7 +271,7 @@ static size_t s_fwrite_chk(const void *p, size_t a, size_t b, FILE *f, size_t bu
 // arguments in another order, so finding them by name would be wrong), assert, h_errno and libandroid's ATrace
 // (issue 829). Like bionic, a call that would go past the compiler's buffer size aborts.
 static void fortify_fatal(const char *fn, size_t n, size_t c) {
-  fprintf(stderr, "F/libc: FORTIFY: %s: prevented %zu-byte access past a %zu-byte buffer\n", fn, n, c);
+  dprintf(bionic_log_fd(), "F/libc: FORTIFY: %s: prevented %zu-byte access past a %zu-byte buffer\n", fn, n, c);
   abort();
 }
 static void *s_memchr_chk(const void *s, int ch, size_t n, size_t c) {
@@ -283,8 +308,25 @@ static ssize_t s_readlink_chk(const char *p, char *b, size_t n, size_t c) {
   if (n > c) fortify_fatal("readlink", n, c);
   return readlink(p, b, n);
 }
+// The 64-bit names and those glibc never had. Its own __poll_chk, __ppoll_chk and __recvfrom_chk take the same arguments.
+static ssize_t s_sendto_chk(int fd, const void *b, size_t n, size_t c, int flags, const struct sockaddr *a, socklen_t alen) {
+  if (n > c) fortify_fatal("sendto", n, c);
+  return sendto(fd, b, n, flags, a, alen);
+}
+static void *s_memrchr_chk(const void *s, int ch, size_t n, size_t c) {
+  if (n > c) fortify_fatal("memrchr", n, c);
+  return memrchr(s, ch, n);
+}
+static mode_t s_umask_chk(mode_t m) {
+  if (m & ~0777) fortify_fatal("umask", m, 0777);
+  return umask(m);
+}
+static int s_ppoll64_chk(struct pollfd *fds, nfds_t n, const struct timespec *t, const sigset_t *mask, size_t c) {
+  if (n > c / sizeof *fds) fortify_fatal("ppoll64", n * sizeof *fds, c);
+  return ppoll(fds, n, t, mask);
+}
 static void s_assert2(const char *file, int line, const char *fn, const char *msg) {
-  fprintf(stderr, "F/libc: %s:%d: %s: assertion \"%s\" failed\n", file, line, fn, msg);
+  dprintf(bionic_log_fd(), "F/libc: %s:%d: %s: assertion \"%s\" failed\n", file, line, fn, msg);
   abort();
 }
 static int *s_get_h_errno(void) { return __h_errno_location(); }
@@ -331,17 +373,61 @@ static void s_syslog(int priority, const char *f, ...) {
   s_vsyslog(priority, f, v);
   va_end(v);
 }
-static void *s_null(void) { return NULL; }
 // An app's descriptors are never a terminal on a device; here 0 to 2 can be. glibc's termios is 60 bytes, bionic's 36.
 static int s_no_terminal(int fd) {
   if (fcntl(fd, F_GETFD) >= 0) errno = ENOTTY;
   return -1;
 }
 
+// A library's data is a copy here, not its file's pages (load_segment). MADV_DONTNEED, which on a device has them read from
+// the file again when they are next used, would leave zeros: Dart's debug VM does it to the snapshot in libflutter.so. So
+// the pages with bytes of a loaded file keep what they hold; the rest of a range (.bss, any other memory) is the kernel's.
+static int s_madvise(void *addr, size_t len, int advice) {
+  uintptr_t page = (uintptr_t)getpagesize(), at = (uintptr_t)addr, end = (at + len + page - 1) & ~(page - 1);
+  if (advice != MADV_DONTNEED || at % page || end <= elf_arena_lo || at >= elf_arena_hi) return madvise(addr, len, advice);
+  while (at < end) {
+    uintptr_t from = end, to = end;  // the next pages to keep
+    for (Module *m = elf_modules(); m; m = m->next) {
+      const ElfW(Phdr) *p = m->phdr;
+      for (int i = 0; i < m->phnum; i++) {
+        if (p[i].p_type != PT_LOAD || !p[i].p_filesz) continue;
+        uintptr_t lo = (m->base + p[i].p_vaddr) & ~(page - 1);
+        uintptr_t hi = (m->base + p[i].p_vaddr + p[i].p_filesz + page - 1) & ~(page - 1);
+        if (hi > at && lo < from) from = lo > at ? lo : at, to = hi;
+      }
+    }
+    if (from > at && madvise((void *)at, from - at, advice)) return -1;
+    at = to;
+  }
+  return 0;
+}
+
+// The kernel's, but for what a region of shared memory still allows (../sharedmem.c). A map to read of one that may no
+// longer be written is made from a descriptor open for reading only, so that mprotect cannot give it back: EACCES. The
+// kernel does not refuse it for a private map, nor PROT_EXEC for any.
+static void *s_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
+  int may = flags & MAP_ANONYMOUS || fd < 0 ? PROT_WRITE : sharedmem_limit(fd, len, prot);
+  if (may < 0) {
+    errno = -may;
+    return MAP_FAILED;
+  }
+  int reader = -1;
+  if (!(may & PROT_WRITE)) {
+    char path[32];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    reader = open(path, O_RDONLY | O_CLOEXEC);
+  }
+  void *p = mmap(addr, len, prot, flags, reader < 0 ? fd : reader, off);
+  int e = errno;
+  if (reader >= 0) close(reader);
+  errno = e;
+  return p;
+}
+
 // setjmp: bionic's jmp_buf is 88 bytes on x86_64 and 256 on arm64, while glibc's setjmp and sigsetjmp also save the
 // signal mask after the registers, 200 and 312 bytes in all: past the end of Android's buffer (libpng keeps one in its
 // png_struct). glibc's _setjmp saves the registers only (68 and 180 bytes), and the mask is the JVM's anyway: the
-// sigprocmask above never changes it. glibc has no `sigsetjmp` symbol (a macro there), so that one was missing too.
+// sigprocmask (../bionic_signals.c) never changes it. glibc has no `sigsetjmp` symbol (a macro there), so that one was missing too.
 // These must be glibc's own entry points, not wrappers: setjmp returns twice into its caller's frame.
 
 // ---------------------------------------------------------------- pthread
@@ -426,7 +512,6 @@ static int s_getattr_np(pthread_t t, void *a) {
   atomic_store(&shell_of(a)->host, h);
   return 0;
 }
-static int s_pthread_create(pthread_t *t, void *a, void *(*fn)(void *), void *arg) { return pthread_create(t, host_attr(a), fn, arg); }
 #define ATTR1(name, T) static int s_attr_##name(void *a, T v) { return pthread_attr_##name(host_attr(a), v); }
 #define ATTR2(name, T, U) static int s_attr_##name(void *a, T v, U w) { return pthread_attr_##name(host_attr(a), v, w); }
 ATTR1(setdetachstate, int) ATTR1(getdetachstate, int *) ATTR1(setstacksize, size_t) ATTR1(getstacksize, size_t *)
@@ -453,6 +538,54 @@ static int s_mutex_trylock(void *m) { return pthread_mutex_trylock(host_mutex(m)
 static int s_mutex_timedlock(void *m, const struct timespec *t) { return pthread_mutex_timedlock(host_mutex(m), t); }
 static int s_mutex_clocklock(void *m, clockid_t c, const struct timespec *t) { return pthread_mutex_clocklock(host_mutex(m), c, t); }
 #endif
+
+// A thread has its maker's signal mask (../bionic_signals.c).
+typedef struct { void *(*fn)(void *); void *arg, *signals; } ThreadStart;
+// pthread_exit goes back to where the thread began. glibc's own unwinds the stack to get there, and would run the C++
+// destructors and handlers on the way once libgcc knows the app's frames (know_modules); Android's runs none.
+static __thread jmp_buf *beginning;
+static __thread void *exit_value;
+// Not FORTIFY's __longjmp_chk, which <setjmp.h> would take: it aborts for a thread that ends on a stack of its own, above.
+extern void unchecked_longjmp(struct __jmp_buf_tag *there, int value) __asm__("_longjmp") __attribute__((noreturn));
+static void *thread_start(void *p) {
+  ThreadStart s = *(ThreadStart *)p;
+  free(p);
+  signals_begin(s.signals);
+  jmp_buf here;
+  if (_setjmp(here)) return exit_value;
+  beginning = &here;
+  void *value = s.fn(s.arg);
+  beginning = NULL;  // the keys' destructors run after this frame
+  return value;
+}
+void leave_thread(void *value) {
+  if (!beginning) return;
+  jmp_buf *there = beginning;
+  beginning = NULL;
+  exit_value = value;
+  unchecked_longjmp(*there, 1);
+}
+static int s_pthread_create(pthread_t *t, void *a, void *(*fn)(void *), void *arg) {
+#ifdef __aarch64__
+  const pthread_attr_t *h = host_attr(a);
+#else
+  const pthread_attr_t *h = a;
+#endif
+  ThreadStart *s = malloc(sizeof *s);
+  if (!s) return EAGAIN;
+  void *signals = signals_new_thread();
+  *s = (ThreadStart){fn, arg, signals};
+  int r = pthread_create(t, h, thread_start, s);
+  signals_made(signals, r ? 0 : *t, r);
+  if (r) free(s);
+  return r;
+}
+// C11's, over the two above.
+static int s_thrd_create(pthread_t *t, int (*fn)(void *), void *arg) {
+  int r = s_pthread_create(t, NULL, (void *(*)(void *))fn, arg);  // thrd_join takes the low half of what it returns
+  return !r ? 0 : r == ENOMEM ? 3 : 2;  // thrd_success, thrd_nomem, thrd_error, on both
+}
+static void s_thrd_exit(int value) { bionic_pthread_exit((void *)(uintptr_t)value); }
 
 // pthread_cond_t is 48 bytes on both, but bionic's is only int-aligned while glibc uses 64-bit atomics on its
 // sequence counters: one at an address that is 4 mod 8 (after an int in a struct) faults with SIGBUS on arm64, and on
@@ -593,6 +726,227 @@ static int s_dl_iterate_phdr(int (*cb)(APhdrInfo *, size_t, void *), void *data)
   return 0;
 }
 
+#ifdef __x86_64__
+// ---------------------------------------------------------------- Go's runtime (x86_64; rawsyscalls.c has arm64's)
+// Go keeps each thread's goroutine in a word of the thread's own block, found once per process (runtime/cgo's
+// gcc_android.c, inittls). Where dlsym finds android_get_device_api_level, Android 10's mark, it takes bionic's
+// TLS_SLOT_APP, %fs:0x10. glibc keeps a pointer to the thread there: a Go library's first call from Java took that for its
+// goroutine and crashed. Told that the function is missing, Go does as it did before Android 10: it makes a pthread key and
+// looks for the key's value in the 384 words from %fs:0. glibc has its first 32 keys there, and later ones elsewhere.
+enum { GO_KEYS = 4 };
+static pthread_key_t go_keys[GO_KEYS];
+static _Atomic int go_keys_left;
+FILE *_Atomic bionic_log_output;
+static _Atomic int log_fd = STDERR_FILENO;
+int bionic_log_fd(void) { return atomic_load(&log_fd); }
+
+// Kept until a Go library asks, as other libraries' keys could take all the low ones by then.
+__attribute__((constructor)) static void keep_go_keys(void) {
+  for (int n = 0; n < GO_KEYS && !pthread_key_create(&go_keys[n], NULL); n++) go_keys_left = n + 1;
+}
+
+static void keep_log_output(void) {
+  int fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+  FILE *out = fd < 0 ? NULL : fdopen(fd, "w");
+  if (out) setvbuf(out, NULL, _IONBF, 0), atomic_store(&log_fd, fd);
+  atomic_store(&bionic_log_output, out);
+}
+
+int bionic_is_go_asking(const char *name, const void *caller) {
+  if (!name || strcmp(name, "android_get_device_api_level")) return 0;
+  Module *m = elf_module_for(caller);
+  if (!m || !elf_find(m, "x_cgo_inittls")) return 0;
+  // gomobile then puts a pipe over 1 and 2 with a system call of its own, which nothing here sees (bionic_keeps_output),
+  // and logs what it reads from it. So from here on the log goes to a copy of the stderr there is now.
+  static pthread_once_t once = PTHREAD_ONCE_INIT;
+  pthread_once(&once, keep_log_output);
+  // Go makes its key next, and pthread_key_create gives the lowest that is free.
+  int n = atomic_fetch_sub(&go_keys_left, 1);
+  if (n > 0) pthread_key_delete(go_keys[n - 1]);
+  return 1;
+}
+
+// ---------------------------------------------------------------- the unwinder (x86_64)
+// Android's libc has the whole of it (_Unwind_*), and a Rust or C++ library built without its own takes it from there. The
+// host's, libgcc's, does the same for frames it can describe. It knows of the libraries that glibc loaded, so before it walks
+// the stack it is told where each of the app's keeps its frames' descriptions.
+extern void __register_frame_info(const void *frames, void *object);
+
+// Whether the records from [at] on end as libgcc needs, with an empty one, within the module.
+static int is_terminated(const Module *m, uintptr_t at) {
+  uintptr_t end = m->base + m->size;
+  uint32_t length;
+  for (; at >= m->base && at + 4 <= end; at += 4 + (uint64_t)length) {
+    memcpy(&length, (const void *)at, sizeof length);
+    if (!length) return 1;
+    if (length == 0xffffffff) return 0;  // a record of 4 GB or more
+  }
+  return 0;
+}
+
+static void know_modules(void) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static Module *newest;  // a module is never unloaded once it has run, and a new one goes to the front
+  Module *first = elf_modules();
+  if (first == __atomic_load_n(&newest, __ATOMIC_ACQUIRE)) return;
+  pthread_mutex_lock(&lock);
+  first = elf_modules();
+  for (Module *m = first; m && m != newest; m = m->next) {
+    const ElfW(Phdr) *ph = (const void *)m->phdr;
+    for (int i = 0; ph && i < m->phnum; i++) {
+      if (ph[i].p_type != PT_GNU_EH_FRAME) continue;
+      // Version 1, and .eh_frame's place as a distance from its own field: what every linker writes.
+      const uint8_t *header = (const uint8_t *)(m->base + ph[i].p_vaddr);
+      if (header[0] != 1 || header[1] != 0x1b) continue;
+      int32_t distance;
+      memcpy(&distance, header + 4, sizeof distance);
+      const uint8_t *frames = header + 4 + distance;
+      uint32_t length;
+      memcpy(&length, frames, sizeof length);
+      void *object = length && is_terminated(m, (uintptr_t)frames) ? calloc(1, 64) : NULL;  // libgcc's struct object, 48 bytes, which it keeps
+      if (object) __register_frame_info(frames, object);
+    }
+  }
+  __atomic_store_n(&newest, first, __ATOMIC_RELEASE);
+  pthread_mutex_unlock(&lock);
+}
+
+// The exceptions that this unwinder has raised on this thread and that are not over, the newest last: a cleanup may raise and
+// catch one of its own. By these _Unwind_Resume tells them from those of an unwinder that a library has to itself. The oldest
+// is forgotten when there are more.
+// One that was caught may be gone, and its place another's, so its kind is compared too.
+enum { RAISED = 16 };
+typedef struct { struct _Unwind_Exception *exception; uint64_t kind; void *cleanup; } Raised;
+static __thread Raised raised[RAISED];
+static __thread int raised_count;
+
+static void forget(struct _Unwind_Exception *exception) {
+  int n = 0;
+  for (int i = 0; i < raised_count; i++) if (raised[i].exception != exception) raised[n++] = raised[i];
+  raised_count = n;
+}
+static void begin_unwinding(struct _Unwind_Exception *exception) {
+  know_modules();
+  forget(exception);
+  if (raised_count == RAISED) memmove(raised, raised + 1, (size_t)--raised_count * sizeof raised[0]);
+  raised[raised_count++] = (Raised){exception, exception->exception_class, (void *)exception->exception_cleanup};
+}
+static int was_raised(const struct _Unwind_Exception *exception) {
+  for (int i = raised_count; i-- > 0;) {
+    if (raised[i].exception != exception) continue;
+    if (raised[i].kind != exception->exception_class || raised[i].cleanup != (void *)exception->exception_cleanup) return 0;
+    return raised_count = i + 1;  // those after it are over by now
+  }
+  return 0;
+}
+
+// A frame's personality asks about it by these, also for an exception of an unwinder that a library has to itself, LLVM's,
+// whose context is an object of its own: its first word is its class's table, in that library. libgcc's has the place of a
+// register there, on the stack. Of LLVM's nothing can be said, and with no data for the frame a personality passes it by.
+static int is_foreign(struct _Unwind_Context *context) { return elf_module_for(*(void **)context) != NULL; }
+#define ASKS(result, name) static result s_##name(struct _Unwind_Context *c) { return is_foreign(c) ? (result)0 : _Unwind_##name(c); }
+ASKS(_Unwind_Word, GetCFA) ASKS(_Unwind_Ptr, GetIP) ASKS(void *, GetLanguageSpecificData) ASKS(_Unwind_Ptr, GetRegionStart)
+ASKS(_Unwind_Ptr, GetDataRelBase) ASKS(_Unwind_Ptr, GetTextRelBase)
+static _Unwind_Ptr s_GetIPInfo(struct _Unwind_Context *c, int *before) { return is_foreign(c) ? (*before = 0) : _Unwind_GetIPInfo(c, before); }
+static _Unwind_Word s_GetGR(struct _Unwind_Context *c, int i) { return is_foreign(c) ? 0 : _Unwind_GetGR(c, i); }
+static void s_SetGR(struct _Unwind_Context *c, int i, _Unwind_Word v) { if (!is_foreign(c)) _Unwind_SetGR(c, i, v); }
+static void s_SetIP(struct _Unwind_Context *c, _Unwind_Ptr v) { if (!is_foreign(c)) _Unwind_SetIP(c, v); }
+
+static _Unwind_Reason_Code s_raise_exception(struct _Unwind_Exception *exception) {
+  begin_unwinding(exception);
+  return _Unwind_RaiseException(exception);
+}
+static _Unwind_Reason_Code s_resume_or_rethrow(struct _Unwind_Exception *exception) {
+  begin_unwinding(exception);
+  return _Unwind_Resume_or_Rethrow(exception);
+}
+static _Unwind_Reason_Code s_forced_unwind(struct _Unwind_Exception *exception, _Unwind_Stop_Fn stop, void *arg) {
+  begin_unwinding(exception);
+  return _Unwind_ForcedUnwind(exception, stop, arg);
+}
+static void s_delete_exception(struct _Unwind_Exception *exception) {
+  forget(exception);
+  _Unwind_DeleteException(exception);
+}
+static _Unwind_Reason_Code s_backtrace(_Unwind_Trace_Fn trace, void *arg) {
+  know_modules();
+  return _Unwind_Backtrace(trace, arg);
+}
+static void *s_find_enclosing_function(void *pc) {
+  know_modules();
+  return _Unwind_FindEnclosingFunction(pc);
+}
+
+// ---------------------------------------------------------------- C++ exceptions (x86_64)
+// Android's libc has the C++ unwinder's _Unwind_Resume, and a library built without its own (React Native's Reanimated)
+// imports it: its functions call it once they have cleaned up after an exception that passes through them. The host's
+// (libgcc) will not do, as it would call the app's libc++_shared with frames of its own kind, and libc++_shared keeps its
+// unwinder to itself. But it has what throws an exception again, from where it is called: the frames above are the same, so
+// the exception goes on to the handler it was on its way to.
+typedef struct { void *thrown; void *rethrow; } Rethrow;  // returned in rax and rdx
+
+// _Unwind_Exception's first field is the exception's class: LLVM's C++, whose last byte tells an exception from a
+// reference to one (std::rethrow_exception's).
+#define CXX_EXCEPTION 0x434C4E47432B2B00ull  // "CLNGC++\0"
+
+// The library's own C++ runtime, as another one may be loaded for all to see.
+static void *runtime_function(Module *from, const char *name) {
+  void *p = elf_find_in_group(from, name);
+  return p ? p : elf_find_visible(from, name);
+}
+
+__attribute__((visibility("hidden"), used)) Rethrow bionic_rethrow(uint64_t *exception, void *caller) {
+  if (was_raised((const struct _Unwind_Exception *)exception)) return (Rethrow){exception, (void *)_Unwind_Resume};  // the unwinder above goes on with its own
+  static __thread void *held;
+  static __thread void (*release)(void *);
+  Module *from = elf_module_for(caller);
+  void *(*begin)(void *) = runtime_function(from, "__cxa_begin_catch");
+  void (*end)(void) = runtime_function(from, "__cxa_end_catch");
+  void *(*current)(void) = runtime_function(from, "__cxa_current_primary_exception");
+  void (*drop)(void *) = runtime_function(from, "__cxa_decrement_exception_refcount");
+  void *rethrow = runtime_function(from, "__cxa_rethrow_primary_exception");
+  int foreign = (*exception & ~0xffull) != CXX_EXCEPTION;
+  if (foreign || !begin || !end || !current || !drop || !rethrow) {
+    dprintf(bionic_log_fd(), "[apksim] an exception passed through %s, which uses Android's own unwinder (_Unwind_Resume), and %s\n",
+            from ? from->name : "a library",
+            foreign ? "it is not one of libc++'s, the only kind apksim can go on with" : "no libc++_shared.so is loaded to go on with it");
+    abort();
+  }
+  // Caught here, which undoes the throw's count of uncaught exceptions, and kept past the catch.
+  begin(exception);
+  void *thrown = current();
+  end();
+  if (!thrown) abort();  // the class above is one libc++ keeps, so this is not reached
+  // The rethrow takes a reference of its own, so this one is over once it has. It does not return, so the next exception
+  // on this thread is what lets it go: before the new one is kept, as the old one's destructor can come through here too,
+  // and would let that go. What it leaves here itself goes the same way.
+  while (held) {
+    void *old = held;
+    held = NULL;
+    release(old);
+  }
+  held = thrown;
+  release = drop;
+  return (Rethrow){thrown, rethrow};
+}
+
+// Leaves no frame of its own, as an unwinder that knows only the app's libraries could not pass one.
+void bionic_unwind_resume(void *exception);
+__asm__(
+    ".text\n"
+    ".hidden bionic_unwind_resume\n"
+    ".globl bionic_unwind_resume\n"
+    ".type bionic_unwind_resume, @function\n"
+    "bionic_unwind_resume:\n"
+    "  movq (%rsp), %rsi\n"
+    "  subq $8, %rsp\n"
+    "  call bionic_rethrow\n"
+    "  addq $8, %rsp\n"
+    "  movq %rax, %rdi\n"
+    "  jmp *%rdx\n"
+    ".size bionic_unwind_resume, .-bionic_unwind_resume\n");
+#endif
+
 // ---------------------------------------------------------------- symbol table
 
 typedef struct { const char *name; void *fn; } Entry;
@@ -602,7 +956,7 @@ static const Entry table[] = {
     E("pthread_mutex_lock", s_mutex_lock), E("pthread_mutex_trylock", s_mutex_trylock),
     E("pthread_mutex_timedlock", s_mutex_timedlock), E("pthread_mutex_clocklock", s_mutex_clocklock),
 #endif
-    E("__errno", s_errno), E("dup2", s_dup2), E("dup3", s_dup3),
+    E("__errno", s_errno), E("mmap", s_mmap), E("mmap64", s_mmap), E("madvise", s_madvise), E("dup2", s_dup2), E("dup3", s_dup3),
     E("pthread_cond_init", s_cond_init), E("pthread_cond_destroy", s_cond_destroy), E("pthread_cond_signal", s_cond_signal),
     E("pthread_cond_broadcast", s_cond_broadcast), E("pthread_cond_wait", s_cond_wait), E("pthread_cond_timedwait", s_cond_timedwait), E("pthread_cond_clockwait", s_cond_clockwait),
     E("pthread_cond_timedwait_monotonic_np", s_cond_timedwait_monotonic),
@@ -611,13 +965,19 @@ static const Entry table[] = {
     E("sem_clockwait", s_sem_clockwait), E("sem_getvalue", s_sem_getvalue), E("sem_open", s_sem_open), E("sem_close", s_sem_close),
     E("sem_unlink", s_sem_unlink),
 #ifdef __x86_64__
-    E("__tls_get_addr", elf_tls_get_addr),
+    E("__tls_get_addr", elf_tls_get_addr), E("_Unwind_Resume", bionic_unwind_resume),
+    E("_Unwind_RaiseException", s_raise_exception), E("_Unwind_Resume_or_Rethrow", s_resume_or_rethrow),
+    E("_Unwind_ForcedUnwind", s_forced_unwind), E("_Unwind_DeleteException", s_delete_exception), E("_Unwind_Backtrace", s_backtrace),
+    E("_Unwind_FindEnclosingFunction", s_find_enclosing_function), E("_Unwind_GetCFA", s_GetCFA),
+    E("_Unwind_GetDataRelBase", s_GetDataRelBase), E("_Unwind_GetTextRelBase", s_GetTextRelBase),
+    E("_Unwind_GetGR", s_GetGR), E("_Unwind_SetGR", s_SetGR), E("_Unwind_GetIP", s_GetIP), E("_Unwind_SetIP", s_SetIP),
+    E("_Unwind_GetIPInfo", s_GetIPInfo), E("_Unwind_GetLanguageSpecificData", s_GetLanguageSpecificData),
+    E("_Unwind_GetRegionStart", s_GetRegionStart),
 #else
     E("pthread_mutex_init", s_mutex_init), E("pthread_mutex_destroy", s_mutex_destroy), E("pthread_mutex_lock", s_mutex_lock),
     E("pthread_mutex_trylock", s_mutex_trylock), E("pthread_mutex_unlock", s_mutex_unlock),
     E("pthread_mutex_timedlock", s_mutex_timedlock), E("pthread_mutex_clocklock", s_mutex_clocklock),
     E("pthread_attr_init", s_attr_init), E("pthread_attr_destroy", s_attr_destroy), E("pthread_getattr_np", s_getattr_np),
-    E("pthread_create", s_pthread_create),
     E("pthread_attr_setdetachstate", s_attr_setdetachstate), E("pthread_attr_getdetachstate", s_attr_getdetachstate),
     E("pthread_attr_setstacksize", s_attr_setstacksize), E("pthread_attr_getstacksize", s_attr_getstacksize),
     E("pthread_attr_setstack", s_attr_setstack), E("pthread_attr_getstack", s_attr_getstack),
@@ -634,7 +994,7 @@ static const Entry table[] = {
     E("fwscanf", s_fwscanf),
     // By address, for the same reason: dlsym finds the plain symbol.
     E("sscanf", sscanf), E("vsscanf", vsscanf), E("swscanf", swscanf), E("vswscanf", vswscanf), E("scanf", scanf), E("vscanf", vscanf),
-    E("wscanf", wscanf), E("vwscanf", vwscanf), E("vfwscanf", s_vfwscanf), E("syslog", s_syslog), E("vsyslog", s_vsyslog), E("eglGetCurrentContext", s_null),
+    E("wscanf", wscanf), E("vwscanf", vwscanf), E("vfwscanf", s_vfwscanf), E("syslog", s_syslog), E("vsyslog", s_vsyslog),
     E("getprogname", s_getprogname), E("pthread_atfork", s_zero),
     E("android_set_abort_message", s_set_abort_message),
     E("android_fdsan_exchange_owner_tag", s_noop), E("android_fdsan_close_with_tag", close), E("android_fdsan_get_owner_tag", s_zero),
@@ -643,7 +1003,7 @@ static const Entry table[] = {
     E("tcgetattr", s_no_terminal), E("tcsetattr", s_no_terminal),
     E("sysconf", s_sysconf), E("getaddrinfo", s_getaddrinfo), E("freeaddrinfo", s_freeaddrinfo), E("gai_strerror", s_gai_strerror),
     E("getnameinfo", s_getnameinfo),
-    E("newlocale", s_newlocale), E("setlocale", s_setlocale), E("gettid", s_gettid), E("ptrace", s_ptrace),
+    E("newlocale", s_newlocale), E("setlocale", s_setlocale), E("gettid", s_gettid), E("fcntl", s_fcntl), E("syscall", s_syscall), E("pthread_create", s_pthread_create), E("thrd_create", s_thrd_create), E("thrd_exit", s_thrd_exit), E("ptrace", s_ptrace),
     E("__gnu_strerror_r", s_gnu_strerror_r),
     E("__strlen_chk", s_strlen_chk), E("__strchr_chk", s_strchr_chk), E("__strrchr_chk", s_strrchr_chk),
     E("__strlcpy_chk", s_strlcpy_chk), E("__strlcat_chk", s_strlcat_chk), E("strlcpy", s_strlcpy), E("strlcat", s_strlcat),
@@ -651,9 +1011,11 @@ static const Entry table[] = {
     E("__memcpy_chk", s_memcpy_chk),
     E("__memchr_chk", s_memchr_chk),
     E("__strncpy_chk2", s_strncpy_chk2), E("__fgets_chk", s_fgets_chk), E("__fread_chk", s_fread_chk), E("__pread_chk", s_pread_chk),
+    E("__pwrite64_chk", s_pwrite_chk), E("__sendto_chk", s_sendto_chk), E("__memrchr_chk", s_memrchr_chk), E("__umask_chk", s_umask_chk),
+    E("ppoll64", ppoll), E("__ppoll64_chk", s_ppoll64_chk),
     E("__pwrite_chk", s_pwrite_chk), E("__write_chk", s_write_chk), E("__readlink_chk", s_readlink_chk), E("__assert2", s_assert2), E("__get_h_errno", s_get_h_errno),
     E("__cxa_atexit", s_cxa_atexit), E("__cxa_finalize", s_cxa_finalize), E("__cxa_thread_atexit_impl", s_cxa_atexit),
-    E("dladdr", s_dladdr),
+    E("dladdr", s_dladdr), E("setpriority", s_setpriority),
     E("dl_iterate_phdr", s_dl_iterate_phdr),
 };
 
@@ -664,8 +1026,8 @@ void *bionic_lookup(const char *name) {
   if (wide) return wide;
   void *libc = libc_lookup(name);
   if (libc) return libc;
-  void *egl = nativeegl_lookup(name);
-  if (egl) return egl;
+  void *fts = fts_lookup(name);
+  if (fts) return fts;
   void *graphics = jnigraphics_lookup(name);
   if (graphics) return graphics;
   void *assets = assets_lookup(name);
@@ -674,8 +1036,12 @@ void *bionic_lookup(const char *name) {
   if (looper) return looper;
   void *atrace = atrace_lookup(name);
   if (atrace) return atrace;
-  void *nativewindow = nativewindow_lookup(name);
-  if (nativewindow) return nativewindow;
+  void *gl = nativegl_lookup(name);
+  if (gl) return gl;
+  void *shared = sharedmem_lookup(name);
+  if (shared) return shared;
+  void *activity = nativeactivity_lookup(name);
+  if (activity) return activity;
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++) {
     if (!strcmp(table[i].name, name)) return table[i].fn;
   }

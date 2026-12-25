@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""Checks how scripts/maestro.py starts the app, and what it does with a stopped one (issue 1240), without apksim, adb, grpcio or Maestro: a
+stand-in worker says how it was launched and which shell lines it ran. launchApp and a link then start a new process with
+no activity, so that the driver's intent or the CLI's line, as it is, brings the only one; what am refuses leaves the app stopped, and its words and status reach
+the CLI; Home, Back and an empty screen are answered after stopApp and once the user left the app, but not after a
+crash or an exit of the app's own. `python3 scripts/maestro-link-check.py [OTHER/maestro.py]`, about a second. The
+real thing, by hand: scripts/maestro-link.yaml and scripts/maestro-launch.yaml."""
+import asyncio
+import importlib.util
+import io
+import os
+from pathlib import Path
+import signal
+import struct
+import sys
+import tempfile
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+spec = importlib.util.spec_from_file_location("maestro", sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "maestro.py"))
+maestro = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(maestro)
+
+PKG = "com.example.app"
+VIEW = "am start -a android.intent.action.VIEW -d "
+UNRESOLVED = b"Starting: Intent { }\nError: Activity not started, unable to resolve Intent { }\n"
+bad = 0
+
+
+def check(ok, what):
+    global bad
+    print(("ok   " if ok else "FAIL ") + what)
+    bad += 0 if ok else 1
+
+
+class Refused(Exception):
+    pass
+
+
+class Context:
+    async def abort(self, code, details):
+        raise Refused(details)
+
+    def time_remaining(self):
+        return 5
+
+
+class RpcError(Exception):
+    def code(self):
+        return 14
+
+    def details(self):
+        return "Socket closed"
+
+
+class Channel:
+    """The driver's channel: every call answers its own name, or finds the process on its way out by the signal `dies`."""
+    dies = None
+
+    def __init__(self, device):
+        self.device = device
+
+    def unary_unary(self, method):
+        async def call(request, timeout):
+            if self.dies:
+                self.device.proc.send_signal(self.dies)
+                raise RpcError
+            self.device.calls += ((method.rpartition("/")[2], self.device.proc.pid),)
+            return method.rpartition("/")[2].encode()
+        return call
+
+    async def close(self):
+        pass
+
+
+class Device(maestro.Device):
+    ran = ()
+    calls = ()  # the driver's, each with the process it reached
+
+    async def instrument(self):
+        self.channel = Channel(self)
+
+    async def stream(self, service):
+        self.ran += (service,)
+        out, status = (UNRESOLVED, 1) if "other:" in service else (b"Starting: Intent { }\n", 0)
+        reader = asyncio.StreamReader()
+        if "crash:" not in service:
+            reader.feed_data(struct.pack("<BI", 1, len(out)) + out + struct.pack("<BIB", 3, 1, status))
+        reader.feed_eof()
+        return reader, types.SimpleNamespace(close=lambda: None)
+
+
+async def shell(port, line):
+    """The CLI's side of one adb stream: (stdout and stderr, exit status)."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+
+    def send(tag, a, b, data=b""):
+        writer.write(struct.pack("<4s5I", tag, a, b, len(data), 0, 0) + data)
+    got = b""
+    send(b"OPEN", 1, 0, b"shell,v2,raw:" + line.encode() + b"\0")
+    while True:
+        tag, _, _, size, _, _ = struct.unpack("<4s5I", await reader.readexactly(24))
+        got += await reader.readexactly(size)
+        if tag == b"WRTE":
+            send(b"OKAY", 1, 1)
+        if tag == b"CLSE":
+            break
+    writer.close()
+    out, status = b"", None
+    while got:
+        kind, size = struct.unpack("<BI", got[:5])
+        if kind == 3:
+            status = got[5]
+        else:
+            out += got[5:5 + size]
+        got = got[5 + size:]
+    return out.decode(), status
+
+
+async def run(tmp):
+    launched = tmp / "launched"
+    # USR1: Back from the last activity, whose exit line comes in two writes, behind more than one read's worth of log.
+    # USR2: the app's own exit 0, as a crash handler or a restart ends. The traps are set before the port says it is up.
+    (tmp / "apksim").write_text(f'#!/bin/sh\ntrap \'cat "{tmp}/log" >&2; printf "[apksim] exit 0: the last" >&2; sleep .1; '
+                                'echo " activity, a.Main, finished" >&2; exit 0\' USR1\n'
+                                'trap \'echo "I/App: [apksim] exit 0: the last activity, " >&2; '
+                                'echo "[apksim] exit 0: the app called System.exit(0) on thread main" >&2; exit 0\' USR2\n'
+                                f'echo "$@" >> "{launched}"\nmkdir -p "$APKSIM_HOME/tmp/$$"\n'
+                                'echo 1 > "$APKSIM_HOME/tmp/$$/adb.port"\nwhile :; do sleep .05; done\n')
+    (tmp / "log").write_text("a line of the app's log\n" * 10000)
+    (tmp / "apksim").chmod(0o755)
+
+    async def adb(*args):
+        return PKG if "getprop" in args else "Success"
+    maestro.ROOT, maestro.adb = tmp, adb
+    maestro.grpc = types.SimpleNamespace(
+        StatusCode=types.SimpleNamespace(FAILED_PRECONDITION=9, UNAVAILABLE=14), unary_unary_rpc_method_handler=lambda call: call,
+        aio=types.SimpleNamespace(AioRpcError=RpcError))
+    log = io.BytesIO()  # what maestro.py passes on, which must not bury a FAIL above it
+    maestro.sys = types.SimpleNamespace(stderr=types.SimpleNamespace(buffer=log))
+    device = Device(tmp / "app.apk", tmp)
+    device.driver = 7001
+
+    async def call(method, request=b"\n\x0f" + PKG.encode()):
+        try:
+            return await device.service(types.SimpleNamespace(method="/maestro_android.MaestroDriver/" + method))(request, Context())
+        except Refused as e:
+            return str(e)
+    launches = lambda: launched.read_text().splitlines() if launched.exists() else []
+    server = await asyncio.start_server(lambda r, w: maestro.transport(device, r, w), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    fds = len(os.listdir("/dev/fd")) + 2  # and one adb stream's two ends, which may be closing yet
+    try:
+        await device.start(activity=True)
+        device.untouched = True
+        check(len(launches()) == 1 and "--no-activity" not in launches()[0], "the run's own start is at the launcher activity")
+        await call("deviceInfo")
+        first = device.proc.pid
+        check(await shell(port, "am force-stop " + PKG) == ("", 0) and not device.proc, "stopApp ends the process")
+
+        check(await shell(port, "input keyevent 3") == ("", 0) and await shell(port, "input keyevent 4") == ("", 0),
+              "Home and Back after stopApp do nothing, and do not fail")
+        screen = await call("viewHierarchy")
+        check(b"<hierarchy" in screen and screen[1] == len(screen) - 2 if isinstance(screen, bytes) else False,
+              f"the screen after stopApp is empty: {screen!r}")
+        check(await call("deviceInfo") == b"deviceInfo", "and has the size it had")
+        check("App stopped" in str(await call("tap")), "a tap after stopApp still says that the app is stopped")
+        check(len(launches()) == 1, "none of them starts the app")
+
+        link = VIEW + "\"example://notes/1?a=1&b=it's x;y\""
+        out, status = await shell(port, link)
+        check(status == 0 and out.startswith("Starting: Intent"), f"openLink after stopApp starts the app: {status} {out!r}")
+        check(len(launches()) == 2 and "--no-activity" in launches()[-1] and device.proc is not None and device.proc.pid != first,
+              "in a new process, started with no activity")
+        check(device.ran == ("shell,v2,raw:" + link,), f"which runs the CLI's line, unchanged: {device.ran}")
+        check(await call("viewHierarchy") == b"viewHierarchy", "and has a driver")
+
+        await shell(port, f"pm revoke {PKG} android.permission.CAMERA")
+        await shell(port, "am force-stop " + PKG)
+        out, status = await shell(port, f"am start -n {PKG}/.Main")
+        check(status == 0 and "-android.permission.CAMERA" in launches()[-1],
+              "am start -n starts it too, with the permissions the flow set")
+
+        await shell(port, "pm clear " + PKG)
+        out, status = await shell(port, VIEW + '"other://x"')
+        check(status == 1 and "unable to resolve" in out, f"a link nothing takes fails with am's words: {status} {out!r}")
+        check(not device.proc, "and leaves the app stopped")
+        out, status = await shell(port, "input keyevent 4")
+        check(status == 1 and "unable to resolve" in out, f"the next shell line that needs the app fails with them: {status} {out!r}")
+        said = await call("viewHierarchy")
+        check("unable to resolve" in str(said), f"which the next call says too, for a CLI that ignored the status: {said!r}")
+
+        out, status = await shell(port, VIEW + '"crash://x"')
+        check(status == 1 and "FAILED" in out and not device.proc, f"an app that dies at the link fails it: {status} {out!r}")
+        await call("launchApp")
+        check(bool(device.proc) and "--no-activity" in launches()[-1] and device.calls[-1] == ("launchApp", device.proc.pid),
+              f"launchApp starts a process with no activity, and the driver's call starts the only one: {launches()[-1]!r} {device.calls[-1:]}")
+        device.proc.kill()
+        await device.proc.wait()
+        said = await call("viewHierarchy")
+        check("App stopped" in str(said), f"after a crash the screen is not an empty one: {said!r}")
+        for sig, how in ((signal.SIGUSR2, "exits by itself with status 0"), (signal.SIGUSR1, "ends as its last activity finished")):
+            await call("launchApp")
+            await call("deviceInfo")
+            device.proc.send_signal(sig)
+            await device.proc.wait()
+            said = await call("viewHierarchy")
+            home, status = await shell(port, "input keyevent 3")
+            if sig == signal.SIGUSR2:
+                check("App stopped" in str(said) and status == 1 and "App stopped" in home,
+                      f"nor after the app {how}: {said!r} {status} {home!r}")
+            else:
+                check(isinstance(said, bytes) and b"<hierarchy" in said and (home, status) == ("", 0),
+                      f"after the app {how} it is: {said!r} {status} {home!r}")
+        for sig, how, left in ((signal.SIGUSR1, "leaves", True), (signal.SIGUSR2, "exits by itself", False)):
+            await call("launchApp")
+            await call("deviceInfo")
+            device.channel.dies = sig
+            said = await call("viewHierarchy")
+            check(isinstance(said, bytes) and b"<hierarchy" in said if left else "Socket closed" in str(said),
+                  f"a call that finds the process ending as the app {how}: {said!r}")
+        await device.stop()
+        arguments = b"\n\x0f" + PKG.encode() + b"\x12\x0a\n\x03who\x12\x03you"
+        for request, before, again, how in (
+                (None, (), False, "launchApp without stopping the app, first in the flow, uses the run's own process"),
+                (arguments, ("viewHierarchy",), True, "with arguments, which that one did not get, a new one with no activity"),
+                (arguments, ("addMedia",), True, "also once the flow put a file on the device"),
+                (arguments, ("tap",), False, "but not once the flow did something in it"),
+                (arguments, ("launchApp",), False, "or launched it")):
+            await device.start(activity=True)
+            device.untouched = True
+            pid, count = device.proc.pid, len(launches())
+            for method in ("deviceInfo", *before):
+                await call(method)
+            said = await (call("launchApp", request) if request else call("launchApp"))
+            check(said == b"launchApp" and (device.proc.pid != pid) == again and len(launches()) == count + again
+                  and ("--no-activity" in launches()[-1]) == again, f"{how}: {said!r} {launches()[count:]}")
+            check(again or device.ran[-1:] == ("shell,v2,raw:apksim resume",), f"  and the app comes back from the home screen: {device.ran[-1:]}")
+            await device.stop()
+        passed = log.getvalue()
+        check(passed.count(b"a line of the app's log\n") == 20000 and b"\n[apksim] exit 0: the last activity, a.Main, finished\n" in passed,
+              f"the app's own log is passed on, whole ({len(passed)} bytes)")
+        check(getattr(device, "log", None) is None and len(os.listdir("/dev/fd")) <= fds, "no pipe of an ended process is left open")
+    finally:
+        await device.stop()
+        server.close()
+
+
+with tempfile.TemporaryDirectory(prefix="maestro-link-check-") as folder:
+    asyncio.run(run(Path(folder).resolve()))
+print("maestro link check: " + ("ok" if not bad else f"{bad} failed"))
+raise SystemExit(1 if bad else 0)

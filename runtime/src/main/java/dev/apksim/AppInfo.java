@@ -25,8 +25,22 @@ final class AppInfo {
     }
   }
 
-  private record ParsedManifest(Path apk, Path manifestFile, String pkg, String applicationName,
-      String appComponentFactory, int minSdk, int targetSdk, List<ReceiverSpec> receivers) {}
+  private record ParsedManifest(Path apk, Path manifestFile, String pkg, String applicationName, String process,
+      String appComponentFactory, int minSdk, int targetSdk, List<ReceiverSpec> receivers, boolean hasQueriesOrAll) {}
+
+  /**
+   * Whether the launch APK's manifest declared {@code <queries>} or {@code QUERY_ALL_PACKAGES}, or null when
+   * {@code sourceDir} is not the APK {@link #load} parsed. Lets {@link InstallState#standInBrowser} skip a second
+   * XML parse of the manifest when neither is present.
+   */
+  static Boolean manifestHasQueriesOrAll(String sourceDir) {
+    ParsedManifest pm = parsed;
+    if (pm == null || sourceDir == null) return null;
+    if (!pm.apk.toString().equals(sourceDir) && !pm.apk.equals(Path.of(sourceDir).toAbsolutePath().normalize())) {
+      return null;
+    }
+    return pm.hasQueriesOrAll;
+  }
 
   private AppInfo() {}
 
@@ -70,6 +84,12 @@ final class AppInfo {
     @Override
     public String getApplicationName() {
       return pm.applicationName;
+    }
+
+    /** The application's android:process as written (":name" too), or the package. */
+    @Override
+    public String getProcessName() {
+      return pm.process != null ? pm.process : pm.pkg;
     }
 
     @Override
@@ -149,9 +169,11 @@ final class AppInfo {
     String[] pkgRef = {""};
     String[] appNameRef = {null};
     String[] appFactoryRef = {null};
+    String[] processRef = {null};
     int[] targetSdk = {0};
     int[] minSdk = {0};
     boolean[] seenUsesSdk = {false};
+    boolean[] hasQueriesOrAll = {false};
     Map<String, ActivityEntry> activities = new LinkedHashMap<>();
     List<ActivityEntry> activityOrder = new ArrayList<>();
     List<ReceiverSpec> receivers = new ArrayList<>();
@@ -179,9 +201,17 @@ final class AppInfo {
               minSdk[0] = parseSdk(attrs.getOrDefault(NS + "minSdkVersion", ""));
             }
           }
+          case "queries" -> hasQueriesOrAll[0] = true;
+          case "uses-permission" -> {
+            if ("android.permission.QUERY_ALL_PACKAGES".equals(attrs.get(NS + "name"))) {
+              hasQueriesOrAll[0] = true;
+            }
+          }
           case "application" -> {
             String f = attrs.get(NS + "appComponentFactory");
             String n = attrs.get(NS + "name");
+            String p = attrs.get(NS + "process");
+            if (p != null && !p.isEmpty()) processRef[0] = p;
             if (f != null && !f.isEmpty()) appFactoryRef[0] = fullName(pkgRef[0], f);
             if (n != null && !n.isEmpty()) appNameRef[0] = fullName(pkgRef[0], n);
             addSeed(seeds, pkgRef[0], f);
@@ -253,8 +283,8 @@ final class AppInfo {
       }
     });
 
-    parsed = new ParsedManifest(apk, manifest, pkgRef[0], appNameRef[0], appFactoryRef[0], minSdk[0], targetSdk[0],
-        List.copyOf(receivers));
+    parsed = new ParsedManifest(apk, manifest, pkgRef[0], appNameRef[0], processRef[0], appFactoryRef[0], minSdk[0],
+        targetSdk[0], List.copyOf(receivers), hasQueriesOrAll[0]);
 
     if (needWrite && xml != null) {
       // Written beside it and renamed: processes started together (instrument.py --isolate) read it while others write.
@@ -291,7 +321,7 @@ final class AppInfo {
       start = home;  // a home app with no launcher entry
     }
     if (none) start = null;
-    if (start == null && !testRun && !none) {
+    if (start == null && !testRun && !none && Restarts.updateId() == null && !Restarts.stopped()) {
       throw new LaunchError("no launcher activity in " + apk + " (choose one with --activity, or start it with none: --no-activity)");
     }
     System.setProperty("apksim.cache", cache.toString());

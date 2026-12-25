@@ -48,7 +48,7 @@ each; a plain build gets the same pass with itself as the only copy):
     matter, descriptions.tsv) is set, and its title; that is how a release built before they were written gets them.
   - Open Graph and Twitter card tags, and JSON-LD: SoftwareApplication and WebSite on the home page, a
     BreadcrumbList from the copy's nav on the others.
-  - sitemap.xml at the root lists the dashboard and /latest/ pages with their source dates (`last_changed`),
+  - sitemap.xml at the root lists the dashboard, roadmap and /latest/ pages with their source dates (`last_changed`),
     and robots.txt names it. A copy's own sitemap.xml stays, because
     the theme's script reads it (instant navigation, and the version picker's "same page in the other version"),
     but lists /latest/ addresses: the script rebases them onto the copy it runs in.
@@ -559,8 +559,9 @@ def overlay_ui(dest):
     """Apply this checkout's site UI (assets, theme/chrome config, hidden-page filter, and website/pages/*.md)
     onto an exported release tag so readability and nav cleanup reach every published version while each tag
     keeps its own version-specific docs (README.md, docs/, and remaining nav)."""
+    # Not the sample app map (6 MB): a tag that has the page about it (docs/app-map.md) has its own.
     shutil.copytree(os.path.join(ROOT, "website", "assets"),
-                    os.path.join(dest, "website", "assets"), dirs_exist_ok=True)
+                    os.path.join(dest, "website", "assets"), dirs_exist_ok=True, ignore=shutil.ignore_patterns("app-map"))
     # The shared home and System design pages reference the same SVG as the README.
     shutil.copyfile(os.path.join(ROOT, "docs", "architecture.svg"),
                     os.path.join(dest, "docs", "architecture.svg"))
@@ -574,6 +575,11 @@ def overlay_ui(dest):
     if marker in main_cfg and marker in tag_cfg:
         main_head = main_cfg.split(marker, 1)[0]
         tag_nav = strip_hidden_nav(tag_cfg.split(marker, 1)[1], DOCS_HIDDEN)
+        # Earlier releases called their detailed plan "Roadmap". Keep it available alongside
+        # the current overview so /latest/ gets the new destination on the first deploy.
+        tag_nav = tag_nav.replace("      - 'Roadmap': public-roadmap.md",
+                                  "      - 'Roadmap ↗': " + SITE + "roadmap/\n"
+                                  "      - 'Roadmap details': public-roadmap.md")
         tag_cfg = main_head + marker + tag_nav
         with open(tag_cfg_path, "w", encoding="utf-8") as f:
             f.write(tag_cfg)
@@ -584,6 +590,9 @@ def overlay_ui(dest):
     overlaid = set()
     for name in sorted(os.listdir(pages_src)):
         if name.endswith(".md") and name in listed:
+            with open(os.path.join(pages_src, name), encoding="utf-8") as f:
+                if "](app-map.md" in f.read() and "app-map.md" not in listed:
+                    continue  # about the app map, which that release does not have: its own page stays
             shutil.copy(os.path.join(pages_src, name), os.path.join(pages_dst, name))
             overlaid.add(name)
     # Patch the tag's docs-site.py so:
@@ -1043,7 +1052,9 @@ def finish_tree(tree, copies, newest, about, configs, changed=None):
 
     pages = [p for p in page_files(latest) if os.path.basename(p) != "404.html"]
     days = {SITE + "latest/" + page_path(p): (changed or {}).get(page_source(p)) for p in pages}
-    days[SITE + "compatibility/"] = None  # Refreshed independently from the versioned pages.
+    # Refreshed independently from the versioned pages.
+    days[SITE + "compatibility/"] = None
+    days[SITE + "roadmap/"] = None
     write_if_changed(os.path.join(tree, "sitemap.xml"), sitemap(sorted(days), days))
     # every copy may be crawled: an older copy's pages say where their current one is, which a crawler must read
     write_if_changed(os.path.join(tree, "robots.txt"), "User-agent: *\nAllow: /\n\nSitemap: %ssitemap.xml\n" % SITE)
@@ -1117,11 +1128,11 @@ def check_tree(tree, newest):
     except OSError:
         pass                # a tree with no /latest/404.html has none
     wanted = [SITE + "latest/" + page_path(p) for p in pages if os.path.basename(p) != "404.html"]
-    wanted.append(SITE + "compatibility/")
+    wanted.extend([SITE + "compatibility/", SITE + "roadmap/"])
     if listed is None:
         problems.append("sitemap.xml is missing")
     elif sorted(listed) != sorted(wanted):
-        problems.append("sitemap.xml lists %d addresses, expected %d including the dashboard" % (len(listed), len(wanted)))
+        problems.append("sitemap.xml lists %d addresses, expected %d including the dashboard and roadmap" % (len(listed), len(wanted)))
     for copy in sorted(os.listdir(tree)):
         own = os.path.join(tree, copy, "sitemap.xml")
         if os.path.isfile(own):
@@ -1141,6 +1152,41 @@ def page_about(described, config, release):
     """What finish_copy needs to know that is the same for every copy."""
     return {"site_name": site_setting(config, "site_name"),
             "site_description": site_setting(config, "site_description"), "pages": described, "release": release}
+
+
+def check_roadmap(tree):
+    """Check the shared topic URLs and their destinations after the dashboard has been built."""
+    problems = []
+    try:
+        with open(os.path.join(tree, "roadmap", "index.html"), encoding="utf-8") as f:
+            roadmap = f.read()
+        if '<link rel="canonical" href="%sroadmap/">' % SITE not in roadmap:
+            problems.append("roadmap/index.html needs its own canonical for copied links")
+        # Each disclosure is a share target. A duplicate id would open the wrong topic.
+        topics = re.findall(r'<details\b[^>]*>', roadmap)
+        ids = re.findall(r'\bid="([^"]*)"', roadmap)
+        for topic in topics:
+            match = re.search(r'\bid="([a-z0-9-]+)"', topic)
+            if not match or ids.count(match.group(1)) != 1:
+                problems.append("roadmap/index.html needs a unique topic id on %s" % topic)
+    except OSError:
+        return ["roadmap/index.html is missing"]
+
+    for link in set(re.findall(r'(?:href|src)="([^"]+)"', roadmap)):
+        url = urllib.parse.urljoin(SITE + "roadmap/", link)
+        if not url.startswith(SITE):
+            continue
+        target = urllib.parse.urlsplit(url)
+        path = os.path.join(tree, target.path.lstrip("/"))
+        if os.path.isdir(path):
+            path = os.path.join(path, "index.html")
+        if not os.path.isfile(path):
+            problems.append("roadmap/index.html: missing target " + link)
+        elif target.fragment:
+            with open(path, encoding="utf-8") as f:
+                if 'id="%s"' % target.fragment not in f.read():
+                    problems.append("roadmap/index.html: missing anchor " + link)
+    return problems
 
 
 def build_tree(args, work, tool, publishing):
@@ -1209,14 +1255,15 @@ def build_tree(args, work, tool, publishing):
     problems = finish_tree(tree, built + ["dev"], newest,
                            page_about(site.describe(descriptions([])), configs["dev"], release), configs,
                            last_changed(newest, rels))
-    for p in problems:
-        print("docs-site: " + p, file=sys.stderr)
-    if problems and (publishing or args.strict):
-        return 1
     # Build this once, outside the releases. CI refreshes before the separate deploy step.
     dashboard = [sys.executable, os.path.join(ROOT, "scripts", "compatibility.py"),
                  "--out", os.path.join(tree, "compatibility")]
     if subprocess.call(dashboard + (["--refresh"] if args.deploy else []), env=env):
+        return 1
+    problems.extend(check_roadmap(tree))
+    for p in problems:
+        print("docs-site: " + p, file=sys.stderr)
+    if problems and (publishing or args.strict):
         return 1
     print("docs-site: tree in %s: %s; latest is %s" % (os.path.relpath(tree, ROOT), ", ".join(built + ["dev"]), newest))
     return 0

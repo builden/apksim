@@ -4,7 +4,8 @@
     scripts/subsystem-audit.py [--json] [--all] APK...
 
 Reads every classes*.dex (stored or deflated), the binary manifest and the lib/*/*.so imports, with the standard
-library only. Detection uses names the platform fixes and R8 never renames: framework class and method names,
+library only. A no-DEX APK is read from its manifest and libraries. Detection uses names the platform fixes and R8
+never renames: framework class and method names,
 AIDL descriptors and intent actions in the strings code loads, permission and feature names, and native symbol
 imports. Library classes (androidx, Play Services) are renamed by R8, so they are found by those strings too.
 
@@ -12,7 +13,8 @@ References are attributed to the class that makes them: the instructions of ever
 type, method, field and string operands, and a class's superclass and interfaces count. A class is the APP's when
 its descriptor is under the manifest's package (the last segment dropped when no class is under the full name, as
 for a `.debug` applicationId suffix); every other class is a LIBRARY (androidx, kotlin, Play Services and anything
-R8 moved to the root). The table has one count for each, and one for the manifest (permissions, features, actions).
+R8 moved to the root). The table has one count for each, and one for the manifest (permissions, features, actions,
+declared activities).
 A count is the number of distinct matching names, not of call sites, and a library's code that is never reached
 still counts: "library" means a dependency could ask for it, "app" that the app's own classes do. Exit 0 unless an
 APK cannot be read (2 for a bad option).
@@ -36,19 +38,21 @@ STATUS = {
     'nfc': ('missing', '', 'no NFC adapter'),
     'telephony-sms': ('missing', '', 'Robolectric TelephonyManager/SmsManager stubs: no radio, SMS or calls'),
     'usb': ('missing', '', 'no USB host or accessory'),
-    'camera': ('partial', '--camera fake, camera', 'Camera2 and CameraX see a test pattern or image, not a webcam; no encoder surfaces'),
+    'camera': ('partial', '--camera fake, camera', 'Camera2 and CameraX see a test pattern or image, not a webcam; MediaRecorder records it, and an encoder\'s Surface takes it with --gles on; CameraX\'s VideoCapture does not work yet'),
     'camera-legacy': ('missing', '', 'android.hardware.Camera (the deprecated API) is not simulated'),
-    'microphone': ('missing', '', 'AudioRecord/MediaRecorder/SpeechRecognizer have no input device (audio output plays)'),
+    'microphone': ('partial', '--mic FILE.wav, mic', 'AudioRecord hears a WAV file or a test pattern; MediaRecorder records silence, SpeechRecognizer has no service'),
     'location-manager': ('simulated', 'location, --permissions', 'LocationManager fed by `location LAT LNG|run|bike|drive|gpx`'),
     'biometrics': ('simulated', 'biometrics, --biometrics', 'BiometricPrompt and FingerprintManager answered by `biometrics`'),
     'keystore': ('partial', '', 'test keystore: keys persist in the clear, no use restrictions enforced'),
-    'mediacodec': ('partial', '--video, --audio', 'MediaCodec: H.264, HEVC, AAC, MP3 decoders; no VP9/AV1/Opus/Vorbis; encoders get nothing'),
-    'media-other': ('partial', '', 'MediaExtractor, MediaMuxer and MediaMetadataRetriever on MP4 files; MediaPlayer keeps time without sound or picture; no MediaDrm or MediaCrypto (ExoPlayer is the path that is checked)'),
+    'mediacodec': ('partial', '--video, --audio', 'MediaCodec: H.264, HEVC, VP9, AAC, MP3, Opus decoders, AAC and H.264 encoders, H.264 from a Surface too with --gles on; no AV1/VP8/Vorbis/FLAC'),
+    'media-other': ('partial', '', 'MediaExtractor, MediaMuxer and MediaMetadataRetriever on MP4 files, MediaExtractor on Ogg Opus too; MediaPlayer keeps time without sound or picture; no MediaDrm or MediaCrypto (ExoPlayer is the path that is checked)'),
     'mediastore': ('partial', '--sdcard-file', 'MediaStore over /sdcard: insert, query, update, delete, pending items, observers; no confirmation dialogs, albums or playlists'),
-    'webview': ('missing', '', 'pages do not load: a WebView stays blank (Robolectric stand-in)'),
+    'documents': ('partial', 'pick', 'files, folders and new files from the system documents app: a folder or a new file on /sdcard only, opened files read-only; grants are not enforced or kept'),
+    'webview': ('partial', '', 'on a Mac, pages from memory and from the web, from assets and files, with cookies, history, downloads and shouldInterceptRequest; no dialogs; Linux: a WebView stays blank'),
     'background-work': ('simulated', 'jobs, services, alarms', 'WorkManager, JobScheduler, AlarmManager and services run on the simulated clock'),
-    'native-gles': ('missing', '', 'GLES called from native libraries is a stub (`--gles` covers the Java GLES20/30 API only)'),
-    'native-audio': ('missing', '', 'OpenSL ES / AAudio libraries are stubs (Java AudioTrack plays)'),
+    'native-gles': ('partial', '--gles', 'EGL, GLES and ANativeWindow called from native libraries work on an Apple Silicon Mac with ANGLE (the Android SDK emulator has it, or APKSIM_GLES_DIR) and in the Linux image (Mesa, on the CPU), stubs without either'),
+    'native-audio': ('missing', '', 'OpenSL ES / AAudio missing by default (macOS APKSIM_AAUDIO=1 enables muted PCM callback output)'),
+    'native-activity': ('partial', '', 'NativeActivity lifecycle, window and touch input work. Key events through AInputQueue, soft input requests and Vulkan are missing'),
 }
 
 # Detection rules. Each rule: kind 't' (a type a class refers to: new-instance, const-class, check-cast, the owner
@@ -93,6 +97,8 @@ RULES = {
     'keystore': [('t', r'^Landroid/security/keystore/'), ('s', r'^AndroidKeyStore$'), ('t', r'^Landroid/security/KeyChain')],
     'mediacodec': [('t', r'^Landroid/media/(MediaCodec|MediaCodecList|MediaCodecInfo|MediaFormat)$'), ('n', r'^AMediaCodec\w*$')],
     'media-other': [('t', r'^Landroid/media/(MediaPlayer|MediaExtractor|MediaMuxer|MediaMetadataRetriever|MediaDrm|MediaCrypto)$')],
+    'documents': [('t', r'^Landroid/provider/DocumentsContract(\$\w+)*$|^Landroidx/documentfile/'),
+                  ('s', r'^android\.intent\.action\.(OPEN_DOCUMENT|OPEN_DOCUMENT_TREE|CREATE_DOCUMENT|GET_CONTENT)$')],
     'mediastore': [('t', r'^Landroid/provider/MediaStore(\$\w+)*$|^Landroid/media/MediaScannerConnection$')],
     'webview': [('t', r'^Landroid/webkit/(WebView|WebViewClient|WebChromeClient|CookieManager|WebSettings)$'), ('t', r'^Landroidx/webkit/')],
     'background-work': [('t', r'^Landroidx/work/(WorkManager|Worker|CoroutineWorker|ListenableWorker|OneTimeWorkRequest|PeriodicWorkRequest|WorkRequest|Configuration)$'),
@@ -100,6 +106,7 @@ RULES = {
                         ('p', r'^android\.permission\.(SCHEDULE_EXACT_ALARM|USE_EXACT_ALARM|RECEIVE_BOOT_COMPLETED|FOREGROUND_SERVICE)')],
     'native-gles': [('n', r'^(gl[A-Z]\w+|egl[A-Z]\w+)$')],
     'native-audio': [('n', r'^(slCreateEngine|SL_IID_\w+|AAudio\w+)$')],
+    'native-activity': [('t', r'^Landroid/app/NativeActivity$')],
 }
 RULES_C = {k: [(kind, re.compile(rx)) for kind, rx in v] for k, v in RULES.items()}
 CODE_KINDS = 'tmsn'   # what code, as opposed to the manifest, can refer to
@@ -217,12 +224,13 @@ RES_ATTRS = {0x01010003: 'name', 0x0101020c: 'minSdkVersion', 0x01010270: 'targe
              0x0101028e: 'required', 0x01010281: 'glEsVersion', 0x01010024: 'value',
              0x01010591: 'isSplitRequired', 0x0101064e: 'requiredSplitTypes',
              0x01010011: 'process', 0x010103a9: 'isolatedProcess', 0x0101000b: 'sharedUserId',
-             0x0101064d: 'sharedUserMaxSdkVersion', 0x0101000e: 'enabled'}
+             0x0101064d: 'sharedUserMaxSdkVersion', 0x0101000e: 'enabled', 0x01010202: 'targetActivity'}
 
 
-def parse_axml(d):
+def parse_axml(d, ends=False):
     """Yield (element name, {attribute name: value}) for each start tag of a binary manifest. Attributes are keyed by
-    their resource id's name when they have one, else by their name when it is in the android namespace or none."""
+    their resource id's name when they have one, else by their name when it is in the android namespace or none.
+    With ends=True, also yield (element name, None) for each end tag, in document order."""
     typ, hsz, size = struct.unpack_from('<HHI', d, 0)
     if typ != 0x0003:
         raise ValueError('not binary XML')
@@ -282,11 +290,15 @@ def parse_axml(d):
                     val = vdata
                 attrs[key] = val
             yield name, attrs
+        elif t == 0x0103 and ends:
+            idx = struct.unpack_from('<i', d, pos + 20)[0]
+            yield (pool[idx] if 0 <= idx < len(pool) else ''), None
         pos += sz
 
 
 def manifest_info(d):
-    info = {'package': None, 'minSdk': None, 'targetSdk': None, 'permissions': [], 'features': [], 'actions': []}
+    info = {'package': None, 'minSdk': None, 'targetSdk': None, 'permissions': [], 'features': [], 'actions': [],
+            'activities': []}
     for el, a in parse_axml(d):
         if el == 'manifest':
             info['package'] = a.get('package')
@@ -304,6 +316,15 @@ def manifest_info(d):
                 info['features'].append((a['name'], req))
             elif 'glEsVersion' in a and isinstance(a['glEsVersion'], int):
                 info['features'].append(('glEsVersion=0x%x' % a['glEsVersion'], req))
+        elif el in ('activity', 'activity-alias'):
+            name = a.get('targetActivity') if el == 'activity-alias' else a.get('name')
+            if isinstance(name, str) and name:
+                pkg = info['package'] or ''
+                if name.startswith('.'):
+                    name = pkg + name
+                elif '.' not in name:
+                    name = pkg + '.' + name
+                info['activities'].append('L' + name.replace('.', '/') + ';')
     return info
 
 
@@ -374,7 +395,7 @@ def audit(apk):
         warnings.append('no uses-sdk found in the manifest: it may be unreadable')
     dexes = sorted(n for n in names if re.fullmatch(r'classes\d*\.dex', n))
     if not dexes:
-        raise ValueError('no classes.dex')
+        warnings.append('no classes*.dex: only the manifest and libraries were read')
     refs = {}      # (kind, text) -> set of referring classes
     classes = set()
 
@@ -388,7 +409,7 @@ def audit(apk):
         except Exception as e:
             raise ValueError('%s: %s' % (dn, e))
     pre = app_prefix(man['package'], classes)
-    if pre is None:
+    if pre is None and classes:
         warnings.append('no class is under the manifest package %s: every reference counts as a library\'s' % man['package'])
     is_app = lambda c: pre is not None and c.startswith(pre)
 
@@ -406,10 +427,11 @@ def audit(apk):
                 if any(not is_app(c) for c in who):
                     add(sub, 'lib', text)
     mrefs = [('p', p) for p in set(man['permissions'])] + [('u', f) for f, _ in man['features']] + \
-            [('a', x) for x in set(man['actions'])]
+            [('a', x) for x in set(man['actions'])] + [('t', c) for c in set(man['activities'])]
     for kind, text in mrefs:
+        mt = text[:-1] if kind == 't' and text.endswith(';') else text
         for sub, rules in RULES_C.items():
-            if any(k == kind and rx.search(text) for k, rx in rules):
+            if any(k == kind and rx.search(mt) for k, rx in rules):
                 add(sub, 'manifest', text)
     libs = {}
     for n in names:

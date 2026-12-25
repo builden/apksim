@@ -5,7 +5,6 @@ import android.webkit.CookieManager;
 import android.webkit.ValueCallback;
 import android.webkit.WebView;
 import java.io.IOException;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +28,10 @@ import org.robolectric.shadows.ShadowCookieManager;
 /**
  * Replaces Robolectric's RoboCookieManager with an RFC 6265-compliant CookieManager that defaults acceptCookie() to
  * true, enforces Domain and Path attributes, reports accurately whether removeAllCookies/removeSessionCookies removed
- * anything, and persists non-session cookies across runs in the app's data directory on flush().
+ * anything, and keeps cookies in the app's data directory: on flush(), once a web page has loaded, and as the app ends.
+ *
+ * <p>Pages on a Mac ({@link Pages}) have WebKit's cookies, and those are the same as the ones here: from the app's first
+ * web page on, what is changed here is changed there too, and what is read here is read from there first.
  */
 @Implements(CookieManager.class)
 public class ShadowSimCookieManager extends ShadowCookieManager {
@@ -40,6 +42,7 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
     if (instance == null) {
       instance = new SimCookieManager();
       instance.load();
+      SlotDevice.cookies = ShadowSimCookieManager::pageLoaded;
     }
     return instance;
   }
@@ -50,52 +53,82 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
     ShadowCookieManager.resetCookies();
   }
 
+  /** The cookies web pages have. Every call but {@link #all} only queues, in order with the loads of pages. */
+  public interface Pages {
+    /** False if WebKit has no such cookie (one without a name, say): it is then for the app alone. */
+    boolean set(Cookie c);
+
+    void delete(Cookie c);
+
+    /** Whether pages may have cookies. */
+    void accept(boolean accept);
+
+    /** What was set before this is there now: {@link #all} answers from here on. */
+    void filled();
+
+    /** Null: not filled yet, or no answer in time. */
+    All all();
+
+    /** `lost`: those of before are no longer there, and what is has come since. */
+    record All(List<Cookie> cookies, boolean lost) {}
+  }
+
+  private static volatile Pages pages;
+
+  /** Before a web page loads: it finds the app's cookies. Again for the first page after a test's reset. */
+  public static void share(Pages with) {
+    pages = with;
+    ((SimCookieManager) getInstance()).fill();
+  }
+
+  /** A web page has loaded, or the app ends: its cookies are to last if the app never asks for them. Waits for WebKit. */
+  public static void pageLoaded() {
+    SimCookieManager m;
+    synchronized (ShadowSimCookieManager.class) {
+      m = instance;
+    }
+    if (m != null) m.flush();
+  }
+
+  /** A cookie; {@code expiresAt} is {@link #SESSION} for one without a date, else epoch milliseconds. */
+  public record Cookie(String name, String value, String domain, boolean hostOnly, String path, boolean secure, boolean httpOnly,
+      String sameSite, long expiresAt) {
+    public static final long SESSION = Long.MIN_VALUE;
+
+    boolean isExpired(long now) {
+      return expiresAt != SESSION && expiresAt <= now;
+    }
+
+    String headerPair() {
+      return name.isEmpty() ? value : name + "=" + value;
+    }
+
+    /** One replaces the other. */
+    boolean replaces(Cookie c) {
+      return name.equals(c.name) && domain.equals(c.domain()) && hostOnly == c.hostOnly && path.equals(c.path);
+    }
+  }
+
   private static final class SimCookieManager extends android.webkit.RoboCookieManager {
-    private static final long SESSION = Long.MIN_VALUE;
+    private static final long SESSION = Cookie.SESSION;
     private static final String STORE_FILE = "apksim-cookies.tsv";
     private static final String[] MONTHS = {
         "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"
     };
 
+    /** All cookies in the order they were made; while pages have them too ({@link #shared}), as of the last look at theirs. */
     private final List<Cookie> store = new ArrayList<>();
+    /** Those WebKit would not have. */
+    private final List<Cookie> notInPages = new ArrayList<>();
+    /** What the file has. */
+    private List<String> saved = List.of();
+    /** Whether pages have these cookies: from {@link #fill} on, but not while the app accepts none. */
+    private boolean shared;
+    /** What pages were last told of {@link #accept}; null: they have not been given anything. */
+    private Boolean told;
     private final Map<WebView, Boolean> thirdParty = Collections.synchronizedMap(new WeakHashMap<>());
     private volatile boolean accept = true;
     private volatile boolean allowFileScheme = false;
-
-    private static final class Cookie {
-      final String name;
-      final String value;
-      final String domain;
-      final boolean hostOnly;
-      final String path;
-      final boolean secure;
-      final boolean httpOnly;
-      final long expiresAt; // SESSION for session cookies, else epoch millis
-
-      Cookie(String name, String value, String domain, boolean hostOnly, String path,
-          boolean secure, boolean httpOnly, long expiresAt) {
-        this.name = name;
-        this.value = value;
-        this.domain = domain;
-        this.hostOnly = hostOnly;
-        this.path = path;
-        this.secure = secure;
-        this.httpOnly = httpOnly;
-        this.expiresAt = expiresAt;
-      }
-
-      boolean isExpired(long now) {
-        return expiresAt != SESSION && expiresAt <= now;
-      }
-
-      boolean isPersistent(long now) {
-        return expiresAt != SESSION && expiresAt > now;
-      }
-
-      String headerPair() {
-        return name.isEmpty() ? value : name + "=" + value;
-      }
-    }
 
     private static final class ParsedUrl {
       final String scheme;
@@ -111,7 +144,80 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     @Override
     public void setAcceptCookie(boolean accept) {
-      this.accept = accept;
+      synchronized (store) {
+        if (this.accept == accept) return;
+        if (!accept) look();
+        this.accept = accept;
+        if (pages != null) fill();
+      }
+    }
+
+    /**
+     * Gives pages the cookies there are. An app that accepts none has them to itself (pages send none and cannot set any, as in
+     * Chromium), so then pages get none.
+     */
+    void fill() {
+      synchronized (store) {
+        if (told != null && told == accept) return;
+        told = accept;
+        Pages p = pages;
+        if (accept) {
+          p.accept(true);
+          purgeExpiredLocked(System.currentTimeMillis());
+          notInPages.clear();
+          for (Cookie c : store) give(p, c);
+          p.filled();
+        } else {
+          for (Cookie c : store) p.delete(c);
+          p.accept(false);
+        }
+        shared = accept;
+      }
+    }
+
+    private void give(Pages p, Cookie c) {
+      if (!p.set(c)) notInPages.add(c);
+    }
+
+    /** Takes over what pages have set, changed and removed. */
+    private void look() {
+      if (!shared) return;
+      Pages.All theirs = pages.all();
+      if (theirs == null) return;
+      if (theirs.lost()) {
+        store.removeIf(c -> theirs.cookies().stream().anyMatch(c::replaces));
+        store.addAll(theirs.cookies());
+        told = null;
+        fill();
+        return;
+      }
+      List<Cookie> left = new ArrayList<>(theirs.cookies());
+      List<Cookie> now = new ArrayList<>();
+      for (Cookie c : store) {
+        int at = 0;
+        while (at < left.size() && !left.get(at).replaces(c)) at++;
+        if (at < left.size()) now.add(left.remove(at));
+        else if (notInPages.contains(c)) now.add(c);
+      }
+      now.addAll(left);
+      store.clear();
+      store.addAll(now);
+    }
+
+    private void remove(java.util.function.Predicate<Cookie> which) {
+      for (Cookie c : List.copyOf(store)) {
+        if (!which.test(c)) continue;
+        store.remove(c);
+        if (!notInPages.remove(c) && shared) pages.delete(c);
+      }
+    }
+
+    /** Chromium's: to the Looper of the thread that asks, after the call, never within it. */
+    private static java.util.function.Consumer<Boolean> later(ValueCallback<Boolean> callback) {
+      if (callback == null) return r -> {};
+      android.os.Looper looper = android.os.Looper.myLooper();
+      if (looper == null) throw new IllegalStateException("new CookieManager.Callback must be created on a thread with a running Looper");
+      return r -> new android.os.Handler(looper).post(() -> callback.onReceiveValue(r));
     }
 
     @Override
@@ -137,12 +243,12 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     @Override
     public void setCookie(String url, String value, ValueCallback<Boolean> callback) {
-      boolean stored = storeCookie(url, value);
-      if (callback != null) callback.onReceiveValue(stored);
+      java.util.function.Consumer<Boolean> done = later(callback);
+      done.accept(storeCookie(url, value));
     }
 
     private boolean storeCookie(String url, String header) {
-      if (!accept || url == null || header == null) return false;
+      if (url == null || header == null) return false;
       ParsedUrl u = parseUrl(url);
       if (u == null) return false;
       if ("file".equalsIgnoreCase(u.scheme) && !allowFileScheme) return false;
@@ -161,12 +267,14 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
         value = first.substring(eq + 1).trim();
       }
       if (name.isEmpty() && value.isEmpty()) return false;
+      if ((name + value).getBytes(StandardCharsets.UTF_8).length > 4096) return false;
 
       long now = System.currentTimeMillis();
       String domainAttr = null;
       String pathAttr = null;
       boolean secure = false;
       boolean httpOnly = false;
+      String sameSite = "";
       boolean hasMaxAge = false;
       long maxAgeExpires = SESSION;
       long expiresAttr = SESSION;
@@ -186,6 +294,11 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
           }
           case "secure" -> secure = true;
           case "httponly" -> httpOnly = true;
+          case "samesite" -> sameSite = switch (attrVal.toLowerCase(Locale.ROOT)) {
+            case "strict" -> "strict";
+            case "lax" -> "lax";
+            default -> "";  // "none" is what WebKit takes a cookie for that does not say
+          };
           case "max-age" -> {
             Long secs = parseMaxAge(attrVal);
             if (secs != null) {
@@ -206,6 +319,8 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
         }
       }
 
+      if (secure && u.scheme.equals("http") && !isThisMachine(u.host) && PermissionGuards.targetSdk() >= 30) return false;
+
       String domain;
       boolean hostOnly;
       if (domainAttr != null) {
@@ -221,13 +336,18 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
       String path = pathAttr != null ? pathAttr : defaultPath(u.path);
       long expiresAt = hasMaxAge ? maxAgeExpires : expiresAttr;
-      Cookie cookie = new Cookie(name, value, domain, hostOnly, path, secure, httpOnly, expiresAt);
+      Cookie cookie = new Cookie(name, value, domain, hostOnly, path, secure, httpOnly, sameSite, expiresAt);
 
       synchronized (store) {
         purgeExpiredLocked(now);
-        store.removeIf(c -> c.name.equals(cookie.name) && c.domain.equals(cookie.domain) && c.path.equals(cookie.path));
-        if (!cookie.isExpired(now)) {
+        if (cookie.isExpired(now)) {
+          look();  // a page may have set it since
+          remove(cookie::replaces);
+        } else {
+          store.removeIf(cookie::replaces);
+          notInPages.removeIf(cookie::replaces);
           store.add(cookie);
+          if (shared) give(pages, cookie);
         }
       }
       return true;
@@ -243,20 +363,21 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
       if (url == null) return null;
       ParsedUrl u = parseUrl(url);
       if (u == null) return null;
-      boolean isHttps = "https".equalsIgnoreCase(u.scheme);
+      boolean safe = u.scheme.equals("https") || isThisMachine(u.host);
       long now = System.currentTimeMillis();
       List<Cookie> matched = new ArrayList<>();
       synchronized (store) {
+        look();
         purgeExpiredLocked(now);
         for (Cookie c : store) {
-          if (c.secure && !isHttps) continue;
-          if (c.hostOnly ? !u.host.equals(c.domain) : !domainMatches(u.host, c.domain)) continue;
-          if (!pathMatches(u.path, c.path)) continue;
+          if (c.secure() && !safe) continue;
+          if (c.hostOnly() ? !u.host.equals(c.domain()) : !domainMatches(u.host, c.domain())) continue;
+          if (!pathMatches(u.path, c.path())) continue;
           matched.add(c);
         }
       }
       if (matched.isEmpty()) return null;
-      matched.sort((a, b) -> Integer.compare(b.path.length(), a.path.length()));
+      matched.sort((a, b) -> Integer.compare(b.path().length(), a.path().length()));
       StringBuilder sb = new StringBuilder();
       for (int i = 0; i < matched.size(); i++) {
         if (i > 0) sb.append("; ");
@@ -272,13 +393,18 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     @Override
     public void removeSessionCookies(ValueCallback<Boolean> callback) {
+      java.util.function.Consumer<Boolean> done = later(callback);
       boolean removed;
       long now = System.currentTimeMillis();
       synchronized (store) {
+        look();
         purgeExpiredLocked(now);
-        removed = store.removeIf(c -> c.expiresAt == SESSION);
+        int had = store.size();
+        remove(c -> c.expiresAt() == SESSION);
+        removed = store.size() < had;
+        if (removed) write();
       }
-      if (callback != null) callback.onReceiveValue(removed);
+      done.accept(removed);
     }
 
     @Override
@@ -288,15 +414,17 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     @Override
     public void removeAllCookies(ValueCallback<Boolean> callback) {
+      java.util.function.Consumer<Boolean> done = later(callback);
       boolean removed;
       long now = System.currentTimeMillis();
       synchronized (store) {
+        look();
         purgeExpiredLocked(now);
         removed = !store.isEmpty();
-        store.clear();
-        deleteStoreFile();
+        remove(c -> true);
+        write();
       }
-      if (callback != null) callback.onReceiveValue(removed);
+      done.accept(removed);
     }
 
     @Override
@@ -308,6 +436,7 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
     public boolean hasCookies(boolean privateBrowsing) {
       long now = System.currentTimeMillis();
       synchronized (store) {
+        look();
         purgeExpiredLocked(now);
         return !store.isEmpty();
       }
@@ -323,36 +452,43 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     @Override
     public void flush() {
+      synchronized (store) {
+        look();
+        purgeExpiredLocked(System.currentTimeMillis());
+        write();
+      }
+    }
+
+    /** Cookies without a date too: Android's WebView has them again after the app was closed. */
+    private void write() {
       Path file = storeFile();
       if (file == null) return;
-      long now = System.currentTimeMillis();
       List<String> lines = new ArrayList<>();
-      synchronized (store) {
-        purgeExpiredLocked(now);
-        Base64.Encoder enc = Base64.getEncoder();
-        for (Cookie c : store) {
-          if (!c.isPersistent(now)) continue;
-          lines.add(String.join("\t",
-              c.domain,
-              c.hostOnly ? "1" : "0",
-              enc.encodeToString(c.path.getBytes(StandardCharsets.UTF_8)),
-              c.secure ? "1" : "0",
-              c.httpOnly ? "1" : "0",
-              Long.toString(c.expiresAt),
-              enc.encodeToString(c.name.getBytes(StandardCharsets.UTF_8)),
-              enc.encodeToString(c.value.getBytes(StandardCharsets.UTF_8))));
-        }
+      Base64.Encoder enc = Base64.getEncoder();
+      for (Cookie c : store) {
+        lines.add(String.join("\t",
+            c.domain(),
+            c.hostOnly() ? "1" : "0",
+            enc.encodeToString(c.path().getBytes(StandardCharsets.UTF_8)),
+            c.secure() ? "1" : "0",
+            c.httpOnly() ? "1" : "0",
+            c.expiresAt() == SESSION ? "session" : Long.toString(c.expiresAt()),
+            enc.encodeToString(c.name().getBytes(StandardCharsets.UTF_8)),
+            enc.encodeToString(c.value().getBytes(StandardCharsets.UTF_8)),
+            c.sameSite()));
       }
+      if (lines.equals(saved)) return;
       try {
         if (lines.isEmpty()) {
           Files.deleteIfExists(file);
-          return;
+        } else {
+          Path parent = file.getParent();
+          if (parent != null) Files.createDirectories(parent);
+          Path tmp = file.resolveSibling(STORE_FILE + ".tmp");
+          Files.write(tmp, lines, StandardCharsets.UTF_8);
+          Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         }
-        Path parent = file.getParent();
-        if (parent != null) Files.createDirectories(parent);
-        Path tmp = file.resolveSibling(STORE_FILE + ".tmp");
-        Files.write(tmp, lines, StandardCharsets.UTF_8);
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        saved = lines;
       } catch (IOException ignored) {
       }
     }
@@ -369,6 +505,7 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
 
     private void purgeExpiredLocked(long now) {
       store.removeIf(c -> c.isExpired(now));
+      notInPages.removeIf(c -> c.isExpired(now));
     }
 
     private void load() {
@@ -379,21 +516,21 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
       try {
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         synchronized (store) {
+          saved = lines;
           for (String line : lines) {
             String[] cols = line.split("\t", -1);
-            if (cols.length != 8) continue;
+            if (cols.length < 8) continue;
             try {
               String domain = cols[0];
               boolean hostOnly = "1".equals(cols[1]);
               String path = new String(dec.decode(cols[2]), StandardCharsets.UTF_8);
               boolean secure = "1".equals(cols[3]);
               boolean httpOnly = "1".equals(cols[4]);
-              long expiresAt = Long.parseLong(cols[5]);
+              long expiresAt = cols[5].equals("session") ? SESSION : Long.parseLong(cols[5]);
               String name = new String(dec.decode(cols[6]), StandardCharsets.UTF_8);
               String value = new String(dec.decode(cols[7]), StandardCharsets.UTF_8);
-              if (expiresAt > now) {
-                store.add(new Cookie(name, value, domain, hostOnly, path, secure, httpOnly, expiresAt));
-              }
+              Cookie c = new Cookie(name, value, domain, hostOnly, path, secure, httpOnly, cols.length > 8 ? cols[8] : "", expiresAt);
+              if (!c.isExpired(now)) store.add(c);
             } catch (IllegalArgumentException ignored) {
             }
           }
@@ -408,44 +545,47 @@ public class ShadowSimCookieManager extends ShadowCookieManager {
       return app.getDataDir().toPath().resolve(STORE_FILE);
     }
 
-    private static void deleteStoreFile() {
-      Path file = storeFile();
-      if (file == null) return;
-      try {
-        Files.deleteIfExists(file);
-      } catch (IOException ignored) {
-      }
-    }
-
+    /** By hand, as pages have addresses java.net.URI does not take: {@code a_b.example.com}, {@code ?state=a|b}. */
     private static ParsedUrl parseUrl(String raw) {
       String s = raw.trim();
-      if (s.isEmpty()) return null;
-      if (!s.contains("://")) s = "http://" + s;
-      try {
-        URI uri = URI.create(s);
-        String scheme = uri.getScheme() == null ? "http" : uri.getScheme().toLowerCase(Locale.ROOT);
-        String host = uri.getHost();
-        if (host == null || host.isEmpty()) {
-          if ("file".equals(scheme)) {
-            host = "";
-          } else {
-            return null;
-          }
-        } else {
-          host = host.toLowerCase(Locale.ROOT);
-        }
-        String path = uri.getRawPath();
-        if (path == null || path.isEmpty()) path = "/";
-        return new ParsedUrl(scheme, host, path);
-      } catch (IllegalArgumentException e) {
-        return null;
+      int colon = s.indexOf("://");
+      String scheme = colon < 0 ? "http" : s.substring(0, colon).toLowerCase(Locale.ROOT);
+      if (!scheme.matches("[a-z][a-z0-9+.-]*")) return null;
+      String rest = colon < 0 ? s : s.substring(colon + 3);
+      int end = 0;
+      while (end < rest.length() && "/?#\\".indexOf(rest.charAt(end)) < 0) end++;
+      String host = rest.substring(0, end);
+      host = host.substring(host.lastIndexOf('@') + 1);
+      int port = host.startsWith("[") ? host.indexOf(']') + 1 : host.indexOf(':');
+      if (port > 0 || port == 0 && host.startsWith(":")) {
+        if (!host.substring(port).matches("(:[0-9]*)?")) return null;
+        host = host.substring(0, port);
       }
+      if (host.endsWith(".")) host = host.substring(0, host.length() - 1);  // as WebKit has it
+      if (!host.startsWith("[")) {
+        if (host.matches(".*[\u00df\u1e9e\u03c2\u200c\u200d].*")) return null;  // java.net.IDN would make another site's name of it (ss for \u00df)
+        try {
+          host = java.net.IDN.toASCII(host, java.net.IDN.ALLOW_UNASSIGNED);
+        } catch (IllegalArgumentException e) {
+          return null;
+        }
+      }
+      if (host.isEmpty() ? !scheme.equals("file") : host.matches(".*[\\s<>%^|\"`{}].*")) return null;
+      int to = end;
+      while (to < rest.length() && "?#".indexOf(rest.charAt(to)) < 0) to++;
+      String path = rest.substring(end, to).replace('\\', '/');
+      return new ParsedUrl(scheme, host.toLowerCase(Locale.ROOT), path.isEmpty() ? "/" : path);
     }
 
     private static boolean domainMatches(String requestHost, String cookieDomain) {
       if (requestHost.equals(cookieDomain)) return true;
       if (isIpAddress(requestHost)) return false;
       return requestHost.endsWith("." + cookieDomain);
+    }
+
+    /** Chromium trusts it without TLS. */
+    private static boolean isThisMachine(String host) {
+      return host.equals("localhost") || host.endsWith(".localhost") || host.equals("[::1]") || host.startsWith("127.") && isIpAddress(host);
     }
 
     private static boolean isIpAddress(String host) {

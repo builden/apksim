@@ -1,5 +1,5 @@
 // Linux's event plumbing for ELF code on macOS: pipe2, eventfd (on a pipe) and epoll (on kqueue), as Dart's event
-// handler (every Flutter app) and Rust's mio use them. Linux's own image has glibc's. Each check is in
+// handler (every Flutter app) and Rust's mio use them; inotify is bionic_inotify.c's. Linux's own image has glibc's. Each check is in
 // testapks/loader-fixture (`pipe2`, `eventfd`, `epoll`); docs/internals/native.md says what is not done.
 #include <errno.h>
 #include <fcntl.h>
@@ -157,19 +157,27 @@ static ssize_t efd_write(EventFd *e, const void *buf, size_t n) {
 }
 
 int timerfd_settled(int fd);  // bionic.c
+int inotify_reads(int fd, void *buf, size_t n, ssize_t *r);  // bionic_inotify.c
+void inotify_closing(int fd);
+void *inotify_lookup(const char *name);
 ssize_t events_read(int fd, void *buf, size_t n) {
   EventFd *e = efd_get(fd);
   if (e) return efd_read(e, buf, n);
-  ssize_t r = read(fd, buf, n);
+  ssize_t r;
+  if (inotify_reads(fd, buf, n, &r)) return r;
+  r = read(fd, buf, n);
   if (r < 0 && errno == EAGAIN) {
-    if (timerfd_settled(fd)) return read(fd, buf, n);
-    errno = EAGAIN;
+    if (timerfd_settled(fd)) r = read(fd, buf, n);
+    else errno = EAGAIN;
   }
+  if (r < 0) bionic_set_errno(errno);  // Android code may have cleared its errno before the call (bionic_net.c)
   return r;
 }
 ssize_t events_write(int fd, const void *buf, size_t n) {
   EventFd *e = efd_get(fd);
-  return e ? efd_write(e, buf, n) : write(fd, buf, n);
+  ssize_t r = e ? efd_write(e, buf, n) : write(fd, buf, n);
+  if (r < 0) bionic_set_errno(errno);
+  return r;
 }
 
 static void eventfd_closing(int fd) {
@@ -212,10 +220,16 @@ static int s_eventfd_write(int fd, uint64_t v) { return events_write(fd, &v, siz
 
 typedef struct { uint32_t events; uint32_t pad; uint64_t data; } AEpollEvent;  // arm64: not packed
 typedef struct { uint32_t events; unsigned char added, sock; } EpReg;
-typedef struct Epoll {
-  int kq;
+// One per kqueue. A duplicate of the descriptor (dup, fcntl F_DUPFD: a Rust async runtime keeps one as its registry)
+// is the same instance, as the same kqueue is behind it: each descriptor has an Epoll, and they share this.
+typedef struct EpShared {
   int cap;
   EpReg *regs;  // by fd
+  int refs;
+} EpShared;
+typedef struct Epoll {
+  int kq;
+  EpShared *s;
   struct Epoll *next;
 } Epoll;
 static Epoll *epolls;
@@ -227,8 +241,11 @@ static int ep_create(int flags) {
   if (kq < 0) { bionic_set_errno(errno); return -1; }
   if (flags & A_EPOLL_CLOEXEC) fcntl(kq, F_SETFD, FD_CLOEXEC);
   Epoll *ep = calloc(1, sizeof *ep);
-  if (!ep) { close(kq); bionic_set_errno(ENOMEM); return -1; }
+  EpShared *shared = calloc(1, sizeof *shared);
+  if (!ep || !shared) { free(ep); free(shared); close(kq); bionic_set_errno(ENOMEM); return -1; }
   ep->kq = kq;
+  ep->s = shared;
+  shared->refs = 1;
   pthread_mutex_lock(&ep_mu);
   ep->next = epolls;
   epolls = ep;
@@ -252,14 +269,39 @@ static void ep_closing(int fd) {
     Epoll *e = *p;
     if (e->kq == fd) {
       *p = e->next;
-      free(e->regs);
+      if (--e->s->refs == 0) {
+        free(e->s->regs);
+        free(e->s);
+      }
       free(e);
       continue;
     }
-    if (fd < e->cap) e->regs[fd].added = 0;  // the kernel drops a closed fd's knotes, as epoll forgets it
+    if (fd >= 0 && fd < e->s->cap) e->s->regs[fd].added = 0;  // the kernel drops a closed fd's knotes, as epoll forgets it
     p = &e->next;
   }
   pthread_mutex_unlock(&ep_mu);
+}
+
+// [copy] is a new descriptor for what [fd] is (dup, dup2, fcntl F_DUPFD), or -1 when that failed: of an epoll
+// descriptor, the same instance. Returns [copy]. An eventfd's duplicate is not one here (its counter is by descriptor).
+int events_duplicated(int fd, int copy) {
+  if (copy < 0 || copy == fd) return copy;
+  int saved = errno;
+  pthread_mutex_lock(&ep_mu);
+  Epoll *e = ep_find_locked(fd);
+  if (e) {
+    Epoll *d = calloc(1, sizeof *d);
+    if (d) {
+      d->kq = copy;
+      d->s = e->s;
+      d->s->refs++;
+      d->next = epolls;
+      epolls = d;
+    }
+  }
+  pthread_mutex_unlock(&ep_mu);
+  errno = saved;
+  return copy;
 }
 
 static int s_epoll_ctl(int epfd, int op, int fd, AEpollEvent *ev) {
@@ -269,17 +311,24 @@ static int s_epoll_ctl(int epfd, int op, int fd, AEpollEvent *ev) {
   if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) { bionic_set_errno(EPERM); return -1; }
   pthread_mutex_lock(&ep_mu);
   Epoll *e = ep_find_locked(epfd);
-  if (!e || fd == epfd) { pthread_mutex_unlock(&ep_mu); bionic_set_errno(EINVAL); return -1; }
-  if (fd >= e->cap) {
-    int cap = e->cap ? e->cap : 64;
-    while (cap <= fd) cap *= 2;
-    EpReg *r = realloc(e->regs, cap * sizeof *r);
-    if (!r) { pthread_mutex_unlock(&ep_mu); bionic_set_errno(ENOMEM); return -1; }
-    memset(r + e->cap, 0, (cap - e->cap) * sizeof *r);
-    e->regs = r;
-    e->cap = cap;
+  // A duplicate names the same epoll instance. Reject it before looking up a registration,
+  // even for DEL and MOD, where we would otherwise return ENOENT without reaching kqueue.
+  Epoll *target = ep_find_locked(fd);
+  if (!e || (target && target->s == e->s)) {
+    pthread_mutex_unlock(&ep_mu);
+    bionic_set_errno(EINVAL);
+    return -1;
   }
-  EpReg *reg = &e->regs[fd];
+  if (fd >= e->s->cap) {
+    int cap = e->s->cap ? e->s->cap : 64;
+    while (cap <= fd) cap *= 2;
+    EpReg *r = realloc(e->s->regs, cap * sizeof *r);
+    if (!r) { pthread_mutex_unlock(&ep_mu); bionic_set_errno(ENOMEM); return -1; }
+    memset(r + e->s->cap, 0, (cap - e->s->cap) * sizeof *r);
+    e->s->regs = r;
+    e->s->cap = cap;
+  }
+  EpReg *reg = &e->s->regs[fd];
   if (op == 1 && reg->added) { pthread_mutex_unlock(&ep_mu); bionic_set_errno(EEXIST); return -1; }
   if (op != 1 && !reg->added) { pthread_mutex_unlock(&ep_mu); bionic_set_errno(ENOENT); return -1; }
   struct kevent ch[2];
@@ -378,8 +427,8 @@ static int s_epoll_wait(int epfd, AEpollEvent *events, int maxevents, int timeou
     for (int i = 0; ep && i < n; i++) {
       int fd = (int)kev[i].ident;
       if (kev[i].flags & EV_ERROR) continue;
-      if (fd >= ep->cap || !ep->regs[fd].added) continue;  // deleted or closed since
-      EpReg *reg = &ep->regs[fd];
+      if (fd >= ep->s->cap || !ep->s->regs[fd].added) continue;  // deleted or closed since
+      EpReg *reg = &ep->s->regs[fd];
       uint32_t bits = 0;
       int eof = (kev[i].flags & EV_EOF) != 0;
       if (kev[i].filter == EVFILT_READ) {
@@ -427,13 +476,14 @@ static int s_epoll_pwait(int epfd, AEpollEvent *events, int maxevents, int timeo
 void events_closing(int fd) {
   eventfd_closing(fd);
   ep_closing(fd);
+  inotify_closing(fd);
 }
 
 // dup2 over an eventfd or an epoll fd (or a watched one) closes it, as close does.
 static int s_dup2(int oldfd, int newfd) {
   if (bionic_keeps_output(oldfd, newfd)) return newfd;
   if (oldfd != newfd && fcntl(oldfd, F_GETFD) >= 0) events_closing(newfd);
-  int r = dup2(oldfd, newfd);
+  int r = events_duplicated(oldfd, dup2(oldfd, newfd));
   if (r < 0) bionic_set_errno(errno);
   return r;
 }
@@ -444,11 +494,16 @@ static int s_dup3(int oldfd, int newfd, int flags) {
   if (r >= 0 && flags) fcntl(r, F_SETFD, FD_CLOEXEC);
   return r;
 }
+static int s_dup(int fd) {
+  int r = events_duplicated(fd, dup(fd));
+  if (r < 0) bionic_set_errno(errno);
+  return r;
+}
 
 typedef struct { const char *name; void *fn; } Entry;
 #define E(a, b) {a, (void *)b}
 static const Entry table[] = {
-    E("pipe2", s_pipe2), E("eventfd", s_eventfd), E("eventfd_read", s_eventfd_read), E("eventfd_write", s_eventfd_write), E("read", events_read), E("write", events_write), E("dup2", s_dup2), E("dup3", s_dup3),
+    E("pipe2", s_pipe2), E("eventfd", s_eventfd), E("eventfd_read", s_eventfd_read), E("eventfd_write", s_eventfd_write), E("read", events_read), E("write", events_write), E("dup", s_dup), E("dup2", s_dup2), E("dup3", s_dup3),
     E("epoll_create", s_epoll_create), E("epoll_create1", s_epoll_create1), E("epoll_ctl", s_epoll_ctl),
     E("epoll_wait", s_epoll_wait), E("epoll_pwait", s_epoll_pwait),
 };
@@ -456,5 +511,5 @@ static const Entry table[] = {
 void *events_lookup(const char *name) {
   for (size_t i = 0; i < sizeof table / sizeof table[0]; i++)
     if (!strcmp(table[i].name, name)) return table[i].fn;
-  return NULL;
+  return inotify_lookup(name);
 }

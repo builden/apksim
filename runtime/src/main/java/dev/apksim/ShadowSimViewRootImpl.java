@@ -18,7 +18,9 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter;
  * still until a screenshot drew the window, and a view not drawn since its last invalidate drops the next one as
  * already pending. The views draw into a display list that is then thrown away: recording only, nothing rasterized.
  *
- * <p>In a running instance a window's frame starts where Host shows the window ({@link #setFrame}).
+ * <p>In a running instance the window's display lists are recorded there too, for Host's frame ({@link
+ * Host#recordIfRunning}), and a window's frame starts where Host shows the window ({@link #setFrame}). A window's own
+ * touch-mode switch is the display's ({@link #ensureTouchMode}).
  */
 @Implements(value = ViewRootImpl.class, isInAndroidSdk = false)
 public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
@@ -34,6 +36,7 @@ public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
     try {
       drew = super.draw(fullRedrawNeeded, activeSyncGroup, syncBuffer);
       if (TestActivities.testRun()) record();
+      else Host.recordIfRunning(realObject.getView());
     } finally {
       drawing--;
     }
@@ -41,6 +44,17 @@ public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
     // the traversal, and any draw this one is nested in) has returned (issue 144).
     if (TestActivities.testRun()) TestRecorder.onDraw();
     return drew;
+  }
+
+  /**
+   * Called by View.cleanupDraw alone, once it has discarded the display list of a view that is detached or hidden: a
+   * recording of the window that no frame has shown yet refers to it ({@link Host#displayListLost}).
+   */
+  @Implementation
+  protected void cancelInvalidate(View view) {
+    org.robolectric.shadow.api.Shadow.directlyOn(realObject, ViewRootImpl.class, "cancelInvalidate",
+        ClassParameter.from(View.class, view));
+    if (!TestActivities.testRun()) Host.displayListLost(realObject.getView());
   }
 
   /**
@@ -88,6 +102,20 @@ public class ShadowSimViewRootImpl extends ShadowViewRootImpl {
     if (stopped && TestActivities.testRun()) TestRecorder.windowGoing();
     org.robolectric.shadow.api.Shadow.directlyOn(realObject, ViewRootImpl.class, "setWindowStopped",
         ClassParameter.from(boolean.class, stopped));
+  }
+
+  /**
+   * The window switching touch mode by itself (a touch or key through its input stages, View.requestFocusFromTouch,
+   * Compose's requestInputMode(Keyboard)). ViewRootImpl tells the window manager, whose mode is the display's; the
+   * stand-in Robolectric gives it drops that, so a dialog opened after the app left touch mode started in it again.
+   * The display follows here ({@link TouchMode#windowSwitched}).
+   */
+  @Implementation
+  protected boolean ensureTouchMode(boolean inTouchMode) {
+    boolean focusChanged = org.robolectric.shadow.api.Shadow.directlyOn(realObject, ViewRootImpl.class, "ensureTouchMode",
+        ClassParameter.from(boolean.class, inTouchMode));
+    TouchMode.windowSwitched(inTouchMode);  // nothing when the display and every window are already so
+    return focusChanged;
   }
 
   @Implementation

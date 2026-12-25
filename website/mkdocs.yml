@@ -110,6 +110,7 @@ nav:
       - 'apksim vs. Google''s droidsim': apksim-vs-droidsim.md
   - 'Guides':
       - 'Automation': automation.md
+      - 'From JVM Code': jvm-client.md
       - 'adb Device': adb-device.md
       - 'Debugging': debugging.md
       - 'App Restarts': restart.md
@@ -157,6 +158,7 @@ nav:
       - 'Replay': replay.md
       - 'Trace Viewer': trace-viewer.md
       - 'Crawler': crawl.md
+      - 'App Map': app-map.md
       - 'Bug to Pull Request': bug-to-pr.md
       - 'Verify a Fix in CI': ci-network-replay.md
   - 'Reference':
@@ -168,7 +170,8 @@ nav:
   - 'Project':
       - 'System Design': system-design.md
       - 'How It Was Built': how-it-was-built.md
-      - 'Roadmap': public-roadmap.md
+      - 'Roadmap ↗': https://apksim.dev/roadmap/
+      - 'Roadmap details': public-roadmap.md
       - 'Contribution board ↗': https://apksim.dev/contribute/
       - 'Building and Contributing': building-and-contributing.md
       - 'License': license.md

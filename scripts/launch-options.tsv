@@ -46,9 +46,13 @@ option	value	cli	serve	beam	mcp	note
 --health	value	yes	no: reads a host file	no: reads a host file	no: reads a host file	
 --instrument	value	yes	no: test runs only	no: test runs only	no: test runs only	
 --jvm	value	yes	no: the beam agent's own (its build cache)	server-only	no: changes the JVM	
+--launcher	flag	yes	no: a session is one app, with no system beside it	no: a session is one app, with no system beside it	no: a session is one app, with no system beside it	a watch's face and list of apps behind the app (docs/internals/wear-home.md)
 --locale	value	yes	yes	yes	yes	as a session option on serve and beam
 --location	value	yes	no: a device profile field; an app on serve or beam sets it with the `location` command	no: a device profile field; an app on serve or beam sets it with the `location` command	no: a device profile field; mcp has the `location` command	
+--plugin	value	yes	no: trusted local code	no: trusted local code	no: trusted local code	local service JAR
+--experimental-gms-location	flag	yes	no: opt-in local pilot (#1011)	no: opt-in local pilot (#1011)	no: opt-in local pilot (#1011)	
 --max-fps	value	yes	yes	yes	yes	
+--mic	value	yes	no: reads a host file	no: reads a host file	no: reads a host file	
 --mock-maker	value	yes	no: test runs only	no: test runs only	no: test runs only	
 --move-shared-data	flag	yes	yes	yes	no: undecided	
 --nav-bar	value	yes	yes	yes	yes	
@@ -123,3 +127,4 @@ option	value	cli	serve	beam	mcp	note
 --record-profile	value	yes	no: writes files	no: writes files	no: writes files	
 --record-startup-profile	value	yes	no: writes files	no: writes files	no: writes files	
 --profile-hot	value	yes	no: only with --record-profile (writes files)	no: only with --record-profile (writes files)	no: only with --record-profile (writes files)	
+--experimental-gms-wearable	flag	yes	no: experimental opt-in pilot	no: experimental opt-in pilot	no: experimental opt-in pilot	issue 1026 / 1054 GMS Wearable pilot

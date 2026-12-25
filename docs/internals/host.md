@@ -4,6 +4,23 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Code notes
+
+- On activity restart, Android's `WindowManagerGlobal.setStoppedState` can wait indefinitely in
+  `Handler.runWithScissors` on a secondary window. Its looper can itself need the host clock.
+  `ShadowSimWindowManagerGlobal` collects matching roots and their subwindows under the window lock,
+  updates local roots immediately and posts to other owners without blocking. A removed root is skipped.
+  Cross-thread updates are ordered on their handler but can finish after the activity resumes.
+  StackWindowsTest holds the secondary looper behind a latch until the returning activity is visible.
+
+- When an activity finishes, `Host.destroyActivity` also removes windows left attached by the activity.
+  Only a window on the current looper can be removed immediately. For another looper,
+  an asynchronous handler posts removal to the owner and rechecks the root before removing it. A normal
+  `MSG_DIE` left a zero-sized root registered after finish. Calling `doDie` directly from the main
+  thread threw `CalledFromWrongThreadException` when a link dispatcher finished with an auxiliary window.
+  Instrumented finishes and task clearing share this cleanup. Test teardown observes the same threading rule.
+  `StackWindowsTest.secondaryWindowFollowsActivityOnItsOwnLooper` leaves its secondary view attached through
+  finish and checks detachment on its owner.
+
 - `Host`: the Android main thread. Activity stack, input dispatch, the frame loop (on the display's vsync, else a 120 Hz grid), and the `--control`
   commands (`runCommand`). A frame is drawn when a shown window is dirty or the shown windows changed (`needsFrame`);
   hidden windows (an activity below the top one) never count, as nothing draws them clean: one left dirty made every
@@ -11,10 +28,29 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   none is pending (a TextureView's new picture): input dispatched at a turn's start dirtied the window, which was
   drawn then and again at the vsync (`frames` counts the frames `held for their vsync`). A vsync asked for since the
   last frame waits for the display's next one, and while a timed drag (`swipe ... MS`) runs the loop turns at each
-  vsync and sends the move there, as a device consumes batched touch input in the vsync's frame; other input goes
-  out 7 ms apart, and scripted input that queued up meanwhile is batched as a device's input dispatcher does
+  vsync and sends the move there, as a device consumes batched touch input in the vsync's frame (after a long turn with
+  the moves missed meanwhile as its history: Compose's velocity tracker takes 40 ms without a sample for a finger that
+  stopped, and one slow turn at the end of a swipe left the list where it was let go. With the image held to 0.6 of a
+  core, 500 px in 300 ms scrolled 484, 5336 and 8394 px before, and 740 to 804 in 12 swipes since); other input goes
+  out 7 ms apart, and input that queued up meanwhile is batched as a device's input dispatcher does
   (`mergeQueued`, issue 450): consecutive queued `touch move`s go out as the newest, consecutive `wheel`s at one point
   as their sum, nothing else is merged or reordered (`stats` inputMerged counts them; `scripts/input-merge-check.py`).
+  The window's own events are batched by the same rule, and its two-finger moves (Option-drag, trackpad pinch) as well.
+  Before, each went out alone, at most one every 7 ms, while a mouse can report 125 to 1000 times a second: the rest
+  queued up. Measured by hand in a React Native feed, on a 120 Hz and a 60 Hz display, the content went on for 1.0 s after
+  the mouse had stopped at 125 events a second, 2.3 to 2.7 s at 250 and 3.6 s at 500, and for 7 to 16 ms since.
+  `scripts/window-input-check.py` checks on the test app that it stops with the mouse. `pinch`'s moves are left alone: they
+  are queued together to go out one by one.
+  A merged window move, of one finger or two, brings the ones before it as its history, 8 ms apart (`WindowTimes.thin`: the
+  velocity trackers read 20 samples, which at 1000 a second were the last 20 ms), and a gesture's events keep the time that
+  passed between them as they came (`WindowTimes`): with the time they went out, a flick that ended during a 300 ms stall
+  did not fling. After a stall they run ahead of the app's clock, which drops the rest of a long turn; the next gesture
+  keeps its real distance from the last, up to 400 ms, so two taps stay a double tap and the difference wears off (until then GestureDetector's long press, due at the DOWN's
+  time, comes later by it). A DOWN is
+  set back by 50 ms at most, or a tap that waited for longer than the long press timeout was one. What the window keeps for
+  itself (a key of the software keyboard, a notification's banner) sends no MOVE and UP either (`pressKept`).
+  The same queue holds the place of an `open` behind the input sent before it (`AFTER_INPUT`), and Back, keys and text at
+  its head wait for a new activity's first layout (`windowTakes`; issue 1178, control-commands.md).
   A burst sent with no time between its moves is therefore a down, a few moves (1-10 of 200 measured, whichever were queued at each dispatch) and an up, and its fling follows from those few, backwards when they bunch at the end: pace moves for a real drag. When nothing is wanted (no frame, no input for 100 ms, no command or `settle`), it sleeps in
   Robolectric's `ShadowPausedLooper.poll` until the next main-queue message is due, at most 250 ms (cold `-Dapksim.idleSleepMaxMs`, previously 40 ms; capped to 40 ms while `controls.busy()` has a permission/biometric/picker/sign-in prompt; waking catches up the clock before input/`stats` so idle CPU drops ~54%, 2.46% -> 1.05-1.22%, with no clock drift): a post to the main
   queue ends it, as do `Control.submit` and window input (`apksim-input-wait` thread); `-Dapksim.idleSleep=false`
@@ -53,6 +89,23 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   moves the frame a relayout gives to that place, and `syncWindowPositions` each loop turn, so AttachInfo's window
   position (getLocationOnScreen, boundsInScreen, Compose's window position) is where the window is drawn. Before, a
   centred dialog's views thought they were at the top left, and `nodes`, `tap-text` and UiAutomator missed them.
+  The intent the task was started with, sent again with NEW_TASK, makes no activity and calls no onNewIntent when the
+  activity is `standard`, or `singleTop` and not on top (a `singleTop` one on top, and a `singleTask` one, get it; one with
+  `documentLaunchMode` `intoExisting` or `always` is started as before, since a device adds NEW_DOCUMENT): the task
+  comes to the front as it is, also when that first activity has finished (`AppTasks.bringsToFront`, kept as
+  `AppTasks.base`; AOSP 16's `ActivityStarter.complyActivityFlags` and `Task.isSameIntentFilter`, which compare action, data, type and
+  categories, not extras). A task keeps that intent for its life: AOSP's `Task.setIntent` leaves the one it has (unless
+  the activity has `relinquishTaskIdentity`, not simulated), so neither a link delivered to the first activity nor a sign-in screen's clear-task start of
+  the home screen changes what the launcher's intent does. The same goes for a link that started the task (`restart URL`): `open` or
+  `am start` with it again leaves the task as it is, and only `am start` with more than the link prints the warning. `getLaunchIntentForPackage`, `monkey` and Maestro's `launchApp` send it; it was stacked as one more
+  launcher activity. Another intent for the same activity still makes a new one (`adb-check.py`, `activity_flags`). It also comes back from `home`, where a device refuses
+  an app's own start from the background. Not done: in a test run (`--instrument --start-activities`) such a start still makes an activity; `FLAG_ACTIVITY_RESET_TASK_IF_NEEDED`
+  (a launcher's icon, a device's `monkey`), with which a device only brings the task to the front also when another activity started it.
+  A start is read from Robolectric's list with the request codes (`Host.nextStart`), which it writes after the plain list of
+  intents. An app may start from any thread (a share library does): one read from the plain list in between was taken for a
+  start without a result, and the app waited for good. A thread that shared 50 times
+  while three others shared without a result got 12 to 20 answers, now 50 (`apksim://documents`, `ci-smoke.sh`). Equal intents hide it, as
+  the entry of one counts for another.
   A start that a running activity takes itself is delivered to its onNewIntent, not stacked (`Host.deliverToRunning`,
   issue 336: singleTask/singleInstance, singleTop on top, CLEAR_TOP with SINGLE_TOP or a non-standard mode; those
   above it finish; not a start for a result, which stacks as before. Starts that finish activities, which stayed
@@ -61,6 +114,20 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   activity finishes it and those above it, then makes it again; a no-history activity (FLAG_ACTIVITY_NO_HISTORY or
   android:noHistory) finishes once an opaque start covers it (a see-through one leaves it paused). Not done: one
   stopped later (`home`, or an opaque start over the see-through one), which a device also finishes; `ci-smoke.sh` checks it on `apksim://signin`; an activity that finishes in onCreate, a redirect trampoline, is not arranged in `Host.start`, so the one below stays paused until the pending start's onNewIntent, issue 435: `apksim://signin?strict=1` cancels on a resume with no callback).
+  On a foreground return directly to the activity that requested a result, Host pauses the child, restarts the
+  caller if stopped, delivers onActivityResult and resumes the caller before stopping and destroying the child,
+  then calls `ShadowSimWindowManagerImpl.focusTop()` if the caller is not finishing so removing any leftover child
+  dialog window through `WindowManagerGlobal` restores focus to the caller.
+  A dialog leaves the caller paused. The old order delivered to a stopped caller after child teardown. A device
+  trace of two successive returns showed onStart, result, onResume, child onDestroy. ShadowSimActivity takes a
+  Parcel copy of result data at finish(), so a later change to nested extras cannot leak into the callback.
+  A caller finishing inside its callback leaves the next resume to the next return. Keep the queued request
+  code and capture the fragment target at start (ApksimResults): Robolectric's receiveResult looks up the
+  last filter-equal intent, so a nested start of the same page changed the outer request code from 105 to 106.
+  The ordering change is limited to a direct return in a running app. Task clearing, cross-app delivery and
+  instrumentation retain their separate paths. See scripts/check-activity-results.py.
+  A device may defer the stop until a window transition ends. Host stops the caller once covered, so a
+  child that finishes during that transition can still see a different sequence (test-app.md, result-fixture).
   The stack is kept as a device's activity manager keeps it (`Host.arrange`, where every
   path that changes it ends: start, finish (of the top or of one below it), `home`/`resume`, configuration changes,
   `recreate`, `process-death`, test runs' launches): the top resumed; below it, while everything above is translucent or floating (a
@@ -75,7 +142,33 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   and finishing the top of a recreated stack left nothing on screen. In test runs a finish only brings activities
   up (a test may have launched several side by side), and UiDevice rotation restores each activity's own state
   (Robolectric's instrumentation recreates ActivityScenario's activities itself on `setQualifiers`).
-- `Host.dispatchOnDraw`: each window about to be drawn gets `ViewTreeObserver.dispatchOnDraw`, as from
+- Both plain Back and gesture preview use `keyTarget` before querying a window's back dispatcher. The last root
+  can be a hidden, empty or non-focusable overlay with a callback of its own. Sending Back there could leave
+  the activity below resumed. A visible, sized, focusable dialog still takes priority over the activity.
+  `scripts/overlay-input-check.py` opens a detail under a full overlay and closes it by both routes.
+- `Host.recordIfRunning` (issue 1079): a window's display list is recorded at the end of its traversal, where
+  ViewRootImpl draws it (`ShadowSimViewRootImpl.draw`), so its views' draw code runs inside the Choreographer's frame. On a device
+  the whole frame (callbacks, measure, layout, draw) is one message of the main looper, before any the frame posted. The
+  loop renders only once the looper has nothing due, and the recording used to happen there, after those messages:
+  Compose lays out a node whose size cannot change its window's in the draw (`AndroidComposeView.dispatchDraw`; a text
+  field in a fixed-size `ComposeView`), so an effect the recomposition started read the `TextLayoutResult` of the text
+  before, and `getCursorRect` threw. A View's `onDraw` came after a message posted beside its `invalidate()` too.
+  `Host.render` still rasterizes in the loop, and shows a window as its traversal recorded it (`HwRenderer.recording`), even
+  when it is dirty again: a view that invalidates itself in `onDraw`, or from a message its `onDraw` posts, would
+  otherwise draw twice a frame. That change has the next vsync's traversal. A window dirtied outside a traversal is
+  recorded by `render` as before. Checked by `scripts/frame-order-check.sh` on `apksim://frame-order` (`ci-smoke.sh`) and, in
+  a test run, which always drew in the traversal, by `FrameOrderTest`. Not compared with a device here: the issue's log
+  from an emulator gives the order for the text. A message that removes, moves or hides a view before the loop renders
+  discards that view's display list, which the recording refers to: the frame had a hole where the view was, and the
+  rest of the window as before the message. `View.cleanupDraw` tells `ViewRootImpl.cancelInvalidate`, and through it
+  `HwRenderer.lost`, so `render` records that window again: the change shows one frame early, and the views it dirtied
+  draw a second time in that frame, as before 1079. A device shows the frame as it was before the message. A Compose layer
+  released in such a message (a composition disposed) is the same: `GpuRenderNode.discardDisplayList`, which app code's
+  `new RenderNode` gets, marks every window recorded and not yet shown, since a node does not know its window (`?move=layer`).
+  In a session over the test app's tabs, scrolls, a popup and a bottom sheet (~1,470 frames) no such message came, so no window was
+  recorded twice. Anything that hears of a frame from its view's `draw()` is now told before the messages posted earlier
+  in that frame: `ShadowSimSurfaceView` notified its callbacks there and does so before the draw instead (media.md).
+- `Host.dispatchOnDraw`: each window about to be drawn (in its traversal, or by `render`) gets `ViewTreeObserver.dispatchOnDraw`, as from
   ViewRootImpl.draw, which never reaches its own call here (its surface is not valid). Without it `OnDrawListener`s
   never ran, and androidx's ComponentActivity, whose `FullyDrawnReporter` (`ReportDrawnWhen`) waits for one, never
   called `reportFullyDrawn`. Running instances only: a test run does not draw frames through Host. Checked by
@@ -113,7 +206,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   thread is the app's (not judged by the exception's stack, which may be a JDK one or have none). The adb log's tee is
   put back in front of ShadowLog.stream before logging, and stderr gets the crash whenever Log.e failed. `--jvm -Dapksim.crashes=log` logs and runs on (the
   main loop too), to look at a broken screen. Logging and each cleanup step are best-effort (an OutOfMemoryError may
-  be the crash) and `Standby.haltNow` always halts with 10, the client told first; `-Dapksim.crashTest.failCleanup=true`
+  be the crash) and `Standby.haltNow` always halts with 10 (`ci-smoke.sh` crashes the app with its heap full), the client told first; `-Dapksim.crashTest.failCleanup=true`
   makes the cache save throw, to check it. Test runs install nothing: AndroidJUnitRunner's handler
   (MonitoringInstrumentation's, set in its onCreate) logs and the test goes on (`UncaughtExceptionTest`).
 - Fatal signals (a JVM crash in native code, issue 523): the launcher gives every launch that is not serve's or beam's
@@ -138,6 +231,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `elf-called` (mapped memory, so a call costs no file write) and `elf-missing` (`native/crashnotes.c`, beside `elf-modules`); and on any crash this run's known gaps
   (`known-gaps`, written by `KnownGaps`). A call before the crash is a lead, not proof: another thread may have made it.
   If the app had not drawn yet (no `first-frame` file), such a crash also suggests `--engine droidsim` (launch.md "Other engines").
+  Where native code had wanted OpenGL ES that this Mac has no library for, or one that does not load, the line names that instead (`apksim gles install`, or the folder and the reason), drawn or not:
+  `elf-gles`, written at the first call that failed for it (`crash_note_gles`). A native abort's line is followed by the same.
   SIGSYS, which HotSpot does not handle, ended the process with no line (issue 914: a library's own Linux system call;
   macOS takes the call's number from x16, where Linux code leaves anything). `crashnotes.c` handles it on
   macOS: `[apksim] exit 134: native crash: SIGSYS in lib/arm64-v8a/NAME.so+0xOFFSET: the library makes Linux system calls
@@ -154,7 +249,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   with `--debug` (`-Dapksim.debugInfo`) and a `jdwp` `--jvm` (the launcher adds `-Dapksim.anrTimeout=0`); at least 30 s
   through the whole turn that draws the first frame (#952, cold translation runs on the main thread). Ends with `Standby.haltNow` (no lock the stuck
   thread may hold). Both are read after the hand-off, so warm launches take them. Checked by
-  `scripts/check-exit-statuses.sh` on the test app's `apksim://anr?kind=sleep|spin&ms=N` and a first screenshot blocked on a pipe for 2 s with a 1 s limit.
+  `scripts/check-exit-statuses.sh` (which also holds the exit line of a crash over a library that did not load to that library's reason) on the test app's `apksim://anr?kind=sleep|spin&ms=N` and a first screenshot blocked on a pipe for 2 s with a 1 s limit.
   `scripts/check-startup-watchdog.sh` checks that a blocked native initializer during Application startup reports its APK
   library and main-thread stack for both exit statuses.
 - For a cold startup timeline that survives a fatal signal, run the collector from a checkout with a built runtime.
@@ -214,8 +309,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   SystemClock's at the launch (0 made a startup SDK report the uptime as a cold start). Set at the start of
   `setUpApplicationState`, so a warm launch's are its own and not the standby's, and before the first permission is granted: Robolectric keeps
   grants by pid. `/proc/PID/cmdline` of that pid (or `self`), opened by an app's `File`, `FileInputStream` or `FileReader` of a String, is a file with the
-  process's name (`SysFiles.map`): crash SDKs tell the main process by it, and in the Linux image it named the JVM. Not covered: native code reading
-  it, and `status`, `stat` and the rest, which on Linux are the JVM's. `getElapsedCpuTime` is read when asked (about 10 ms the first time, then 0.1 ms) and includes the JVM's start, a
+  process's name (`SysFiles.map`; on a Mac libdevicepaths): crash SDKs tell the main process by it, and in the Linux image it named the JVM. Native code there
+  still reads the JVM's. `stat`, `status` and the rest: storage-and-device.md "`/proc`". `getElapsedCpuTime` is read when asked (about 10 ms the first time, then 0.1 ms) and includes the JVM's start, a
   standby's too: what apps use is a difference.
 - Screenshot tests (docs/snapshots.md): `Snapshot` (`--snapshot`: CPU-only drawing, carets drawn and not
   blinking; headless running instances' carets are steady too, `-Dapksim.caretBlink=true|false` decides for any running instance, read when a caret is made, on the launcher's warm list), `SimClock` (`clock`, `--clock`), `ImageDiff` (`diff`), and in `Host` the
@@ -253,24 +348,62 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `java` with its own input arguments (RuntimeMXBean), class path and `Main.launchArgs`, plus `-Dapksim.restart=STATE`
   (`nativeExec` in standby.c sets FD_CLOEXEC on every descriptor from 3 up, clears the signal mask and sets APKSIM_T0,
   so Timing counts from the restart). No shutdown hooks run on either path: what they would save is flushed first
-  (`SlotDevice`, `ClassCache`, `Net`). STATE is `slot=NAME;control=PORT;at=X:Y;shown=1;float=on|off;times=T1:T2` (the launcher passes
+  (`SlotDevice`, `ClassCache`, `Net`). STATE is `slot=NAME;control=PORT;at=X:Y;shown=1;float=on|off;adb=PORT;times=T1:T2`, with `update=ID` ahead of it once `adb install` put another build in place (and `stopped=1` for no activity), `stop=ID;stopped=1` for `am force-stop`, and `fds=N:N` after it for the adb sockets handed over (adb.md) (the launcher passes
   `APKSIM_RESTART` on only if it is made of `[a-z0-9=;:.-]`): `Storage.dataDir` takes exactly that slot (waiting up to
   10 s for its lock, and refusing one outside the launch's `--data-slots` name), `Host` skips `--fresh`, `SlotDevice`
   the `--sdcard-file` and `--setting` seeds (not `--data-file`, written again), `LaunchBroadcasts` its broadcasts, `AppInfo` `--activity`, `Main` binds the
-  kept control port for `--control auto` (any port if it was taken meanwhile) and `SimWindow` opens at the old content
+  kept control port for `--control auto` and adb port for `--adb auto` and `emulator` (any port if it was taken meanwhile) and `SimWindow` opens at the old content
   origin (`nativeRestartPlacement` and `nativeSetOpenOrigin`, subject to screen limits. Only a visible canvas
   window sets `shown=1` and comes back in the background without activation). More than `Restarts.MAX` (3)
   restarts within 60 s, `apksim replay`, `--network record` and first-frame launches are not launched again. Checked:
   `scripts/restart-check.py` (cold and warm on the Mac: same port, PID kept cold and new warm, slot and a file kept
   under `--fresh`, the guard, the opt-out; a windowed launch by hand: `at=512:65` carried over two restarts) and
   ci-smoke's `restart-once`. Not done: the started intent is only named (the launcher intent is what starts); control
-  state set after the launch is not replayed; the flight recorder starts empty; an `--adb auto` port changes; crawl.py
+  state set after the launch is not replayed; the flight recorder starts empty; crawl.py
   and fleet.py treat the relaunched app as the same instance without knowing it restarted.
+
+- `NativeVsync`: Host's vsyncs for native code: AChoreographer's callbacks on the main thread (native.md `alooper.c`) and the pictures a native window has queued
+  (`NativeWindows`, native.md "Native EGL"). What is asked for here counts as a pending vsync wherever the loop looks at the Choreographer's (`vsyncWanted`). The turn that
+  reaches the line first makes each window's next picture the shown one (`latch`), then steps the clock, draws, and runs the callbacks last, with the line's exact time on
+  System.nanoTime(). A callback asked for during the step is for the line after (`servedMs`: without it one line was served twice, 1 ns apart).
+  Callbacks taken by a turn that threw before it ran them are asked for again (`turnThrew`; only with `-Dapksim.crashes=log` does the loop go on): an engine
+  that asks for its next frame only from the last one's callback, as Flutter's does, stopped drawing for good.
+- One clock reading (`turnNanos`) says whether a turn has reached the display's vsync, for the app's clock and for native code alike. Read twice, a turn that a wake
+  began microseconds before the vsync could serve native code and use the vsync up, and the Java Choreographer's frame waited for the next. A vsync that came during a
+  turn begun before it runs at once in the next turn (`paceInner`), where it was skipped before. From the code: neither was reproduced.
+- A ready descriptor on the main thread's ALooper wakes the loop (`NativeLoopers.post`). Before, its message waited for the next frame line while anything animated:
+  2.3 ms at the median and 7.9 at p90 on the Flutter fixture's list, now 0.03 and 0.08, and a Flutter frame needs three or four of them one after another. So the loop
+  turns between two lines, and a timed drag's move goes out only on a turn that reaches one (`moveDue`).
+- *Unbuffered touches*: a view that called `requestUnbufferedDispatch` for the touch (a FlutterView does) gets a timed drag's moves 3.5 ms after each vsync, as a device
+  hands them over when its screen reports them. An engine that asks for a frame when a move arrives otherwise drew every second one: LocalSend's list was on pace for 47%
+  of its frames with moves only at the vsync, for 98-99% with this. Read once after the DOWN; views that did not ask get their moves at the vsync as before.
+  The request is forgotten before each DOWN, as ViewRootImpl does before each event: one made on a MOVE (a FlutterView makes them) otherwise held for the next gesture,
+  whichever view of the window that was on (`native-pace-check.py --case touch`).
+
+- On a Mac, `--jvm -Dapksim.nativeUptime=true` keeps Android uptime close to Darwin
+  `CLOCK_MONOTONIC`, the clock that `clock_a2d` in `native/bionic.c` gives native Android code.
+  `NativeUptime.seed` sets the origin before the process start times. The clock catches up before
+  providers, before Application.onCreate, before `LaunchBroadcasts.send` and the first activity, and
+  on entry to the frame loop. Otherwise time spent preparing the process counts against timers posted
+  during startup or in the first activity's `onCreate`. Before input, Host advances past any lag
+  beyond the time it can replay (idle sleep plus the normal 50 ms catch-up limit). A stall during
+  dispatch stays visible to `idleWait` only while `NativeUptime.lagMs() > MAX_CATCH_UP_MS` (so when
+  uptime is ahead after a fast transition, the excess is still dropped normally instead of replaying
+  in 50 ms steps). The clock never moves backwards. Two side effects: a timer posted after blocking
+  work in the same callback can fire early on the next catch-up, and Darwin's `CLOCK_MONOTONIC`
+  counts host sleep so pending timers fire on wake (Android's `uptimeMillis` excludes deep sleep).
+  Default launches, Linux and instrumentation retain their usual time base.
+  This is an opt-in cold launch setting. `scripts/native-uptime-check.sh` checks process start,
+  a slow `Application.onCreate` followed by an activity `postDelayed`, an Application deadline and
+  time after a 750 ms main-thread stall (with an upper bound in default mode proving stalled time is
+  still dropped). After a stall, time beyond the normal catch-up window is advanced in one step.
+  Frames missed during that time are not replayed.
 
 ## Rules
 - Robolectric's looper clock has **1 ms resolution and drops fractions**. Always advance by whole ms (see
   `Host.run`).
-- **Nothing but Host's loop may move the clock in a running instance.** Robolectric's SystemClock.sleep moves it by
+- **Nothing but Host's loop may move the clock in a running instance** (except the opt-in `-Dapksim.nativeUptime=true`
+  startup catch-ups before providers, `Application.onCreate`, broadcasts/first activity, and loop entry). Robolectric's SystemClock.sleep moves it by
   the time asked and returns at once, from any thread; Host never gives that time back, so app timers fire early by
   as much, and a worker polling with SystemClock.sleep raced the clock minutes ahead (an app's 10-minute inactivity
   CountDownTimer fired after ~30 s, most likely this). `ShadowRealSleep` makes it a real sleep outside test runs; on the main thread it also moves the clock by the time
@@ -278,14 +411,22 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   shows drift; `scripts/timer-check.py` checks it.
 - Vsync uses `ShadowChoreographer.setPaused(true)` + frame delay 1 ms. The loop only advances the clock to 120 Hz
   grid lines while a frame is wanted (`lineAtOrBefore`). Unpaused Robolectric vsync spins forever on infinite
-  animations. Line k is at k * 1000 / hz ms rounded down, and `ms * hz / 1000` rounded down is not its inverse (8 ms
+  animations. So `Host.run` pauses it before anything there runs the main queue: `setQualifiers` does (Robolectric's
+  `changeDisplay` ends in `idle()`), and an Application whose onCreate had posted a frame callback that posts itself
+  again (a performance SDK's frame-rate monitor) kept the launch there for good, a black window and one busy core
+  (issue 1149; checked cold and warm with the test app's `frame_monitor` feature, test-app.md, and through `recreate`,
+  `process-death`, a rotation and a dark-mode switch, which find it paused). Nothing between onCreate and `Host.run`
+  runs the queue. A standby's warm-up does with it unpaused, but holds no app code. Test runs without
+  `--realtime-clock` still hang on such an app (instrumentation-tests.md). Line k is at k * 1000 / hz ms rounded down, and `ms * hz / 1000` rounded down is not its inverse (8 ms
   gives line 0): until 2026-11-05 the loop took the line it stood on for the one before, waited for a line already
   passed, and spun the main thread for the rest of every frame (a core, headless, whenever anything animated).
   `lineAtOrBefore(ms, hz)`/`lineAfter` are exact for every rate (checked for 1-120 Hz). On the 120 Hz grid, `paceInner`
   aligns real-time wakes to the exact nanosecond grid (`k * 1e9 / 120`, avoiding the 9 ms quantization step while the
   looper clock still advances whole ms) and uses `parkPrecisely` (kernel park for most of the interval, finishing the
   last ~0.25 ms without macOS's ~0.5-1.5 ms timer-coalescing overshoot) while animating.
-- Phone, foldable and tablet report a 24 dp (48 px) status bar and gesture-nav inset (Robolectric's `SystemUi`, set
+- Native code gets a vsync's time on CLOCK_MONOTONIC, converted from System.nanoTime() (`alooper.c` `from_java_time`), never the app's uptime: on a Mac the two host
+  clocks differ by the time it has slept, and the app's own is a third. Java's `Choreographer` still hands out the app's clock, which only moves with the loop.
+- Phone, foldable and tablet report a 24 dp status bar (taller for a top cutout) and 24 dp gesture-nav inset (Robolectric's `SystemUi`, set
   in `SystemBars.apply`; desktop and TV have none; `--status-bar`/`--nav-bar` and `bars` override it per bar, and a bar
   the app hides reports 0), and `useDeviceGestureThresholds` replaces Robolectric's 16 dp touch slop with the framework's 8 dp.
   Without them layouts sat 26 px higher and every drag scrolled 16 px short of the emulator.
@@ -300,4 +441,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   listener hears of an extra change and a standby has done it before the launch; flags are added once, and only
   missing values are filled, so what a test sets through `ShadowDisplay` stays. `Display.getShape` is made when asked
   (`SkinShape.shape`: the skin's rounded rectangle, a watch's circle, else the rectangle). Not simulated: product information and the
-  display topology (null, as their documentation allows), HDR output, a mode to switch to (the one mode says 60 Hz, whatever the frame rate is).
+  display topology (null, as their documentation allows), HDR output, a mode to switch to.
+  The one mode says 120 Hz, the rate frames are drawn at (`Features.displayHz`), and the presentation deadline follows from it; until 2026-12-21 it said Robolectric's 60, and an
+  engine or a list sized its work for frames twice as long as they were. A cap (`--max-fps`, `maxfps`) skips frames and does not change it, and neither does a
+  window on a slower monitor. A test run still says 60, as the emulators do.

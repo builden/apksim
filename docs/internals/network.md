@@ -14,8 +14,8 @@ of `UNSUPPORTED` while keeping `getAndSetThreadStatsTag` shared with Robolectric
 
 `ShadowSimCookieManager` (extending `android.webkit.RoboCookieManager`) implements RFC 6265 `Domain`, `Path`,
 `Expires`, `Max-Age`, and `Secure` rules, defaults `acceptCookie()` to `true`, reports accurate booleans to
-`removeAllCookies`/`removeSessionCookies` callbacks, and persists non-session cookies to `dataDir/apksim-cookies.tsv`
-on `flush()` (`CookieManagerTest`).
+`removeAllCookies`/`removeSessionCookies` callbacks, and keeps cookies in `dataDir/apksim-cookies.tsv`
+(`CookieManagerTest`). WebView's pages on a Mac have the same ones: webview.md, "Cookies".
 
 ## Network (record, replay, conditions)
 docs/network.md is the spec. `--network record FILE` captures every HTTP(S) exchange into a HAR (bodies, headers,
@@ -186,6 +186,91 @@ For a hosted recording only, `replayNetwork=handoff` calls `Net.leaveReplay` at 
 replay connections, replaces the HAR with an in-memory recording, returns to live routing and clears
 cached DNS placeholders. Capture stays off unless the recorder or inspector needs it. A session
 restarted later keeps recorded networking only for `replayNetwork=recorded`.
+
+**A debugging proxy (HTTPS).** `--jvm -Dhttps.proxyHost/-Dhttps.proxyPort` (and `http.`) send the JDK's connections
+through Charles or mitmproxy. Only the `--jvm` form is honoured (not `JAVA_TOOL_OPTIONS` or other environment settings).
+`--jvm -Djavax.net.ssl.trustStore=FILE` with `trustStorePassword` replaces the JDK's certificates, so FILE is a copy of
+the JDK's `lib/security/cacerts` with the proxy's CA imported, not the CA alone. The ordinary macOS profile denies
+`~/.config` and the other folders, and the JDK does not fail on an unreadable trust store: it logs "Inaccessible trust
+store" (visible with `-Djavax.net.debug=ssl`) and uses its own cacerts, so every TLS connection fails. The launcher
+therefore allows read of that one file (the last such option) and gives the JVM its real path. It walks the path one
+component at a time, following each link to the file it leads to. The read rule is added only when the real file lies
+under the home folder and outside the folders the profile lets the app write (STATE, a checkout's work/, the output
+options), and no link on the way lies in such a folder or outside the home folder (system links such as `/var` sit in
+`/` and are trusted), so a link an app planted there gets nothing. A file outside the home folder is readable already
+and gets no rule. A refused or missing trust store, or one with a `"` or `\`, prints one line on stderr; `NONE` prints
+nothing. Never a folder; not in a beamed app's profile. Not done: a folder that only an earlier run could write (another `--test-outputs`, another checkout's `work/`) is not known to this run, so a link planted there is not refused. `scripts/check-sandbox-writes.sh` checks it. A warm standby is
+not used for such a launch (the option is not one a standby takes), so its profile is never stale. Not done: the proxy
+for WebKit pages (webview.md).
+
+## The page proxy
+`net/PageProxy` is the way a WebView's pages reach the network (issue 916), started by the first one that needs it: webview.md "The network" has
+what WebKit is told, and what of it goes round the proxy. WebKit loads pages in processes of its own, outside this JVM and its
+sandbox, and can be told to use a proxy: it then sends `CONNECT host:port` for every connection, plain http and WebSockets
+too, and looks no name up itself.
+
+- **Upstream is the app's own way out:** `Net.connect`, `Net.createSocket`, `Net.inputStream`/`outputStream`, as the
+  translator makes an app call them. So `Net.route` decides per connection, and the tap, record, replay, rules, conditions,
+  offline and mapped hosts needed no code here. `DeviceProxy` was not used: it turns the inspector on for every host, and
+  carries a server nobody could verify to the client.
+- **A byte pipe.** The first byte after the 200 tells TLS from plain http. A page's TLS ends here: the server is reached
+  first, offered the page's ALPN list and verified (the JDK's roots and `--network-trust`, `NetEngine.upstreamTls`), then the
+  page is answered with a leaf and the protocol the server chose. h2 stays h2 while recording. If the server cannot be
+  verified the page gets no certificate at all. Where a recording or a rule answers in place of a server that is not there,
+  the page gets a leaf, as the app does.
+- **The CA** (`DeviceCa.inMemory`) lives in memory for the run. Every leaf has the same key, `leafKey()`: the caller trusts a
+  certificate for that key alone, so no trust setting of the Mac is touched. Leaves name no address to fetch anything from.
+- **Relayed untouched:** hosts for which the `untouched` function given to `start` says yes (WebKit accepts no certificate
+  but the real one for HSTS-preloaded hosts, and only native code can ask it which those are), and a host whose page refused
+  the leaf, from then on. A refusal is a TLS alert, or a page that hangs up in the handshake, comes back within 5 s and
+  hangs up again (one page closed with all its connections is not, nor are two loads the app dropped, as each calls
+  `forgetFailures()`). The second kind is a guess, which `closeConnections()` ends. A host with a name the JDK's TLS does not
+  take, such as `my_app.example.com`, is relayed too: the JDK refuses a page's hello that names it and sends no such name to a
+  server. The log says once that such a host is not recorded. Never with `noNetwork` or on a `MITM` route, where something
+  here must answer: the page's load then fails.
+- **Read, once somebody asks** (`ask(Asker)`, for `shouldInterceptRequest`): from then on `net/PageReader` has each new connection, in place of the pipe.
+  It offers the page HTTP/1.1 only, reads one request after the other, and asks the `Asker` about each before the server hears of it. An answer
+  goes to the page in chunks, without the headers that are the connection's business (`Content-Length`, `Transfer-Encoding`, `Content-Encoding`) and without `Set-Cookie`; null sends the request on, so the server is
+  connected to only then. A kept server connection that turns out to be closed is tried anew for a request without a body that is not a POST. An answer of the server's that is
+  cut short, in its headers too, is a reset for the page here too. 256 KB of headers at most.
+  - The header `X-Apksim-View` says which view asks, is handed to the `Asker` and taken out before anything goes on.
+  - Where a redirect of the server's leads is not asked about, as on a device, once per redirect; nor is the second try WebKit makes by itself of a request that failed, unless the page itself had given it up (`Memory`).
+    `anew(url)` says that the app itself wants that address again.
+  - A connection from before is read from the next request on it (`Conn.over`), with a server connection of its own. Each direction sets `pageLast` before writing, as a reply can arrive before the write returns.
+    On an HTTP/2 one the page is told to begin nothing more (`Frames`: a GOAWAY for the
+    highest number there is, between two frames of the server's), so it opens another, and what is on its way there ends in peace.
+  - Not read, so not asked about: relayed hosts, https to a name the JDK's TLS does not take, and what a WebSocket says (`asks(host, tls)` tells).
+  - `noServer` (an app without the INTERNET permission) lets the app answer and connects to nothing.
+- **Fetched here** (`PageFetch`): what WebKit hands over instead of connecting (webview.md "An app's own pages at localhost"). One request and one connection each, HTTP/1.1, gzip undone, by the same
+  routes, recordings, rules and conditions, with its failures in the same place; `close` from any thread ends both. It may go to loopback (`localhost` at 127.0.0.1, then ::1) and to this Mac's own addresses, which are never recorded or
+  shaped. An https server there needs a certificate the JDK trusts (`--network-trust`). The Mac's keychain is not asked.
+  A server may refuse an upload before it has all the bytes. After a failed write, a reply already on the way still counts.
+  A redirect keeps the fragment for WebKit. Only the address without it matters to the proxy's memory.
+- **Where a page may go:** loopback addresses and this Mac's own are refused (WebKit goes to them without any proxy). A
+  name that a lookup finds there is not: the app may use it too.
+  `*.localhost` is 127.0.0.1 without a lookup, always. With `noNetwork` only that, mapped hosts and a replayed recording are
+  let through, and everything else is refused before any lookup. A recording still being filled (`--network-unmatched
+  fetch:`) does not count, as the engine would look its hosts up.
+- **Failures:** WebKit reports every failed CONNECT alike, so `failure(host, port, since)` keeps the reason (unknown host,
+  refused, unreachable, timed out, reset, bad certificate, offline, blocked, leaf refused). WebKit tries again at once, two
+  to four times: a target that failed fails again for 300 ms without a connect, so `network failures` counts one. Going
+  online, `forgetFailures()` (for a new load) or another route for the host ends that. A reset or a failed TLS handshake is not
+  remembered so, as it says nothing about the next connection, and nothing is while the host has a connection open.
+- **The password** is random per run, asked for with a 407 and never logged: any local process can reach the port.
+- **Ends:** a page may open a connection and keep it for later, so the server is watched while the page says nothing (a look
+  every 200 ms), and its end reaches the page. An answer the server cut short is a reset for the page, not an end. A page's
+  end of TLS ends the connection at once, a half-closed plain one goes after 10 s in which the server says nothing. Limits:
+  10 s and 64 KB for the CONNECT, 15 s for each handshake, 60 s to reach the server (30 s an address, 10 s when there are more to try), 60 s for a write the server does not
+  take. The accept thread looks for those that are over every 5 s, and only while there are connections.
+- **Cost:** nothing until `start`; then a socket and a parked thread. The keys are made at the first `leafKey()` or https
+  connection. A connection has two virtual threads.
+
+Checked by `scripts/check-page-proxy.sh` with the JDK's client, and with WebKit by `webview-check.py` part `web` (a recording and its replay, offline, the reasons
+of failures, `--no-network`, and `shouldInterceptRequest`, with `WebViewInterceptTest` in parts `tests`, `offline` and `closed`). Not done:
+HTTP/2 while requests are read, reading a relayed host, https to a name with an underscore under `noNetwork`, replay or a rule, a server's chain for
+`onReceivedSslError`, client certificates. If an app has put Conscrypt first
+among the security providers, the JDK's TLS fails ("Could not generate XDH keypair"), here as in the engine; with Bouncy
+Castle first it works.
 
 ## Code notes
 - `net/`: the app's network observed (`Tap`, `TapHttp1`, `TapHttp2`, `Hpack`, `TapWebSocket`, `TapSslSocket`:

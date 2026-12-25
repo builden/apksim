@@ -148,6 +148,11 @@ public class ShadowSimMediaSync {
     }
   }
 
+  /** Whether a view shows what comes out: MediaSync hands each buffer on with its transform. */
+  synchronized boolean shown() {
+    return VideoSurfaces.viewOf(VideoSurfaces.textureOf(output)) != null;
+  }
+
   /** The decoder reuses its buffers straight away. Keep at most four independent pending pictures. */
   synchronized void enqueue(Bitmap bitmap, long timestampNs) {
     if (released) return;
@@ -177,9 +182,9 @@ public class ShadowSimMediaSync {
       return;
     }
     Bitmap b = pictures.removeFirst().bitmap;
-    SurfaceTexture t = VideoSurfaces.textureOf(output);
-    if (t == null) b.recycle();
-    else VideoSurfaces.publish(t, b);
+    SurfaceTarget t = SurfaceTarget.of(output);
+    if (t != null) t.post(b, InputSurface.NOW);
+    if (t == null || !t.keeps()) b.recycle();
     schedule();
   }
 

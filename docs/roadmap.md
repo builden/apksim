@@ -1,6 +1,6 @@
 # Roadmap: 14 features over three releases (started 2026-11-10)
 
-> This is the November 2026 release plan. See the [current roadmap and contributor tasks](public-roadmap.md).
+> This is the November 2026 release plan. See the [current roadmap](https://apksim.dev/roadmap/) and [contributor tasks](public-roadmap.md#pick-a-first-contribution).
 
 The building blocks of the last week (flight recorder, network replay, snapshots, per-method probes, fleets, kept
 sessions, the accessibility tree, `settle`) exist but are mostly used alone. These features combine them. All of them
@@ -87,7 +87,7 @@ current. Subagents for PR text, labels and thread replies use Haiku.
 
 ## Rules every lane follows
 
-- AGENTS.md first; a worktree gets a `work/` of its own ("Hard-won rules").
+- AGENTS.md first; a worktree gets a `work/` of its own ("Rules for every session").
 - Nine sessions share one Mac (12 cores, 24 GB): `APKSIM_STANDBY=0` unless warm launches are what is being tested,
   `--control auto`, at most `-j 3`, instances quit when done, Docker images tagged per lane. A one-off timing taken
   while other lanes run is noise; only interleaved A/B runs count.

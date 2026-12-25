@@ -8,6 +8,7 @@
 restart.md	Apps that restart their own process	How apksim handles an Android app that restarts its own process, as ProcessPhoenix does: what counts as a restart and what the new launch keeps.
 droidsim-engine.md	Run an App with Google's droidsim	Run an APK in the simulator of Google's Android CLI with apksim's options and control commands: setup, what is supported, and whose program it is.
 exit-statuses.md		The exit status apksim gives for each way a run ends (finished, crashed, hung, timed out, native crash), with --timeout and the ANR watchdog for scripts and CI.
+jvm-client.md		Start an Android APK from a JVM program, drive it over its control channel, take screenshots and learn how it ended: a small client jar with no dependencies.
 multi-app.md	Run several Android apps at once on a Mac	apksim os runs several Android APKs together in one Mac window, each in its own process, with a home screen and intents, services and broadcasts across apps.
 skins.md	Device skin format and commands	The skin format (skin.json, frame and mask images), the apksim skin commands, built-in skins for folding devices and Samsung phones, and how a skin is drawn.
 ble.md	Simulate Bluetooth LE peripherals for Android apps	Test an Android app's Bluetooth LE code without hardware: apksim plays scripted peripherals the app can scan, connect to, read, write and subscribe to.
@@ -31,3 +32,4 @@ shared-surfaces.md	Shared surfaces: a screen in another Mac process	Show a runni
 ui-inspection.md	UI inspection: view and Compose hierarchy as JSON	The ui control commands return every window, view and Compose layout node as one JSON tree, with composable names, recomposition counts and hit tests.
 public-roadmap.md	apksim roadmap and contributor tasks	Choose an apksim contribution, from testing an Android app to improving WebView, Flutter and framework support. Find issues and ways to verify each change.
 changelog.md		The apksim changelog: the release notes of every version, newest first, as published with each release on GitHub.
+app-map.md	App map: every screen of an Android app in the browser	See every screen of an Android app on one page, with what leads to each and what a pull request changed, and host or embed it anywhere.

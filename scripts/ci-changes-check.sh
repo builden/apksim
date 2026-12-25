@@ -1,0 +1,84 @@
+#!/bin/bash
+# Checks scripts/ci-changes.sh, which decides what CI skips: for a file of each kind, exactly the outputs that must not be
+# `false`. A kind of file CI treats in its own way gets a line here.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+failed=0
+want() {  # want "FILE..." "OUTPUT[=VALUE]...": those outputs and no others, for a pull request that changes the files
+  local got
+  # shellcheck disable=SC2086  # words
+  got="$(printf '%s\n' $1 | GITHUB_OUTPUT=/dev/null scripts/ci-changes.sh --files | sed -n '/=false$/d; s/=true$//; p' | tr '\n' ' ')"
+  [[ "${got% }" == "$2" ]] || { echo "FAIL $1: ${got% }, expected $2" >&2; failed=1; }
+}
+exists() { local f; for f in "$@"; do [[ -e "$f" ]] || { echo "FAIL no file $f: this check is out of date" >&2; failed=1; }; done; }
+
+want "docs/linux-docker.md README.md website/mkdocs.yml" ""
+want "runtime/src/main/java/dev/apksim/serve/Serve.java" "code startup"
+want "docs/linux-docker.md runtime/src/main/java/dev/apksim/serve/Serve.java" "code startup"
+want "runtime/src/main/java/dev/apksim/dex/ClassTranslator.java" "code startup affected cpu"
+want "native/elfloader.c" "code startup arm64 loader flutter"
+want "scripts/native-tmpfile-check.c" "code loader"
+want "native/linux/bionic_linux.c" "code arm64 flutter"
+want "runtime/src/main/java/dev/apksim/Libc.java" "code startup arm64 loader flutter"
+want "runtime/src/main/java/dev/apksim/OsMemory.java" "code startup loader flutter"
+want "testapks/composeapp/app/src/main/kotlin/dev/apksim/composeapp/Settings.kt" "code app"
+# `affected` runs every device test, and instrument.py with all it imports.
+want "testapks/composeapp/app/src/androidTest/kotlin/dev/apksim/composeapp/CameraLeftOpenTest.kt" "code affected"
+want "testapks/composeapp/app/src/androidTest/kotlin/dev/apksim/composeapp/GlesTest.kt" "code loader affected"  # native-loader-check.sh runs one of it
+# The test app's fixtures that load a library of their own: native-loader-check.sh runs their tests.
+for f in $(grep -lE 'System\.load(Library)?\(' testapks/composeapp/app/src/main/kotlin/dev/apksim/composeapp/*Fixture*.kt); do
+  want "$f" "code loader app"
+done
+for m in instrument subsystem-audit $(sed -n 's/^import \([a-z]*\)$/\1/p' scripts/instrument.py); do
+  [[ -e "scripts/$m.py" ]] || continue  # Python's own
+  got="$(GITHUB_OUTPUT=/dev/null scripts/ci-changes.sh --files <<<"scripts/$m.py")"
+  [[ "$got" == *affected=true* ]] || { echo "FAIL scripts/$m.py, which instrument.py or suitetimes.py loads, does not run affected" >&2; failed=1; }
+done
+want "scripts/share-check.py" "code"
+want "wear-tile-host/build.gradle.kts scripts/build-tile-host.sh" "code"
+want "build.gradle.kts" "code startup arm64 cpu flutter"
+# The Flutter fixture, the script that builds its APKs, and what its check reaches: input and frames, surfaces, not a Mac's GPU code.
+want "testapks/flutter-fixture/lib/main.dart" "code arm64 flutter"
+want "testapks/flutter-fixture/build.sh" "code arm64 flutter"
+want "scripts/ci-flutter-apk.sh scripts/flutter-check.py" "code arm64 flutter"
+want "runtime/src/main/java/dev/apksim/Host.java" "code startup flutter"
+want "runtime/src/main/java/dev/apksim/video/ShadowSimSurface.java" "code startup loader flutter"
+# (The commands its cases use: `open`, `rotate`, `fontscale`, `clipboard`, `keyboard`; `ui tree`.)
+want "runtime/src/main/java/dev/apksim/DeviceControls.java" "code startup flutter"
+want "runtime/src/main/java/dev/apksim/Control.java" "code startup flutter"
+# (`ui find`, `viewtree` and the windows beside the app's.)
+want "runtime/src/main/java/dev/apksim/Selector.java" "code startup flutter"
+want "runtime/src/main/java/dev/apksim/ViewTree.java" "code startup flutter"
+want "native/gpushader.m" "code startup arm64 loader"
+# The release images: how they are made, not a script more in them (docker/scripts.list), which is no document either.
+want "docker/Dockerfile" "code arm64 cpu flutter image"
+want "docker/scripts.list" "code"
+want "docker/playground/check.py" "code"
+want "scripts/ci-load-image.sh" "code arm64 flutter image"
+want ".github/actions/linux-build/action.yml" "code arm64 flutter image"
+want ".github/workflows/release.yml" "code image package"
+want "scripts/crawl.py" "code package"
+want "scripts/appmap.py scripts/appmap.html" "code package"
+want "packaging/homebrew/apksim.rb" "code package"
+want "scripts/shipped-scripts-check.sh" "code package"
+# `apksim compat` reads the libraries of the machine's own architecture, and is all an arm64 image is needed for.
+want "scripts/compat-stubs.tsv" "code startup image=compat package"
+want "scripts/compat-stubs.tsv docker/Dockerfile" "code startup arm64 cpu flutter image package"
+want "scripts/compat.py runtime/src/main/java/dev/apksim/serve/Serve.java" "code startup image=compat package"
+# The workflows: the Mac's gate for its own, not for ci.yml.
+want ".github/workflows/ci.yml" "code loader affected flutter"
+want ".github/workflows/startup-gate.yml" "code startup"
+want ".github/workflows/main-commits.yml" "code"
+want "scripts/startup-gate.json" "code startup"
+exists testapks/flutter-fixture/lib/main.dart testapks/flutter-fixture/build.sh scripts/ci-flutter-apk.sh scripts/flutter-check.py native/gpushader.m \
+  runtime/src/main/java/dev/apksim/{Host,DeviceControls,Control,video/ShadowSimSurface}.java
+exists docker/Dockerfile docker/scripts.list docker/playground/check.py scripts/ci-load-image.sh scripts/compat-stubs.tsv native/elfloader.c \
+  .github/workflows/startup-gate.yml .github/workflows/main-commits.yml scripts/shipped-scripts-check.sh .github/actions/linux-build/action.yml scripts/share-check.py scripts/startup-gate.json \
+  testapks/composeapp/app/src/androidTest/kotlin/dev/apksim/composeapp/CameraLeftOpenTest.kt testapks/composeapp/app/src/androidTest/kotlin/dev/apksim/composeapp/GlesTest.kt
+# A diff that cannot be read, and a run by hand: everything.
+all="$(GITHUB_OUTPUT=/dev/null scripts/ci-changes.sh workflow_dispatch refs/heads/x "" "" | grep -vc '=true$' || true)"
+[[ "$all" == 0 ]] || { echo "FAIL a manual run leaves something out" >&2; failed=1; }
+# Every file the image is said to ship is there.
+while read -r f; do exists "scripts/$f"; done < <(grep -v '^#' docker/scripts.list)
+[[ "$failed" == 0 ]] && echo "ci-changes.sh: ok"
+exit "$failed"

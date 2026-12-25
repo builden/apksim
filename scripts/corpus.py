@@ -313,11 +313,11 @@ def selftest_baseline(stale_ok=False):
     for mac in (True, False):
         # One name of each lookup bionic_lookup asks, one the census takes from the host, and GL: only what a table serves.
         got = so.answered(mac)
-        want = {"__errno", "eglCreateWindowSurface", "glGetString", "glDrawArrays", "AndroidBitmap_lockPixels",
-                "AAssetManager_open", "ALooper_pollOnce"}
+        want = {"__errno", "glGetString", "glDrawArrays", "eglCreateWindowSurface", "AndroidBitmap_lockPixels", "AAssetManager_open", "ALooper_pollOnce", "ANativeWindow_fromSurface"}
         want |= {"epoll_wait", "__system_property_get", "getaddrinfo"} if mac else set()
-        miss = so.missing({"x.so": ([], ["glGetString", "glDrawArrays", "glUnknownExtension", "malloc"], [], set())}, got)
-        good = want <= got and miss == {"x.so": ["glUnknownExtension"]}
+        # Native EGL has the GL names its library has (native/nativegl.c): ANGLE knows OpenGL ES 1, Mesa's libGLESv2 does not.
+        miss = so.missing({"x.so": ([], ["glGetString", "glDrawArrays", "glMatrixMode", "glStartTilingQCOM", "malloc"], [], set())}, got)
+        good = want <= got and miss == {"x.so": ["glStartTilingQCOM"] if mac else ["glMatrixMode", "glStartTilingQCOM"]}
         print("selftest loader names %-5s %d names: %s" % ("mac" if mac else "linux", len(got), "ok" if good else "WRONG %s %s" % (want - got, miss)))
         ok &= good
     return not ok
@@ -326,7 +326,8 @@ def selftest_baseline(stale_ok=False):
 def selftest(cp, platform):
     """The fixtures pass as built; with the hierarchy taken away (issues 275, 299, 522 again) the check must fail."""
     fx = os.path.join(ROOT, "testapks/translator-fixture")
-    cases = [("fixture.dex", None, 0), ("fixture-d8-debug.dex", None, 0), ("multidex", None, 0),
+    cases = [("elided-init.dex", None, 0), ("enum-name.dex", None, 0), ("enum-name-r8.dex", None, 0),
+             ("fixture.dex", None, 0), ("fixture-d8-debug.dex", None, 0), ("multidex", None, 0),
              ("fixture.dex", "none", 1), ("fixture-d8-debug.dex", "none", 1), ("multidex", "single", 1), ("multidex", "none", 1)]
     bad = 0
     with tempfile.TemporaryDirectory() as tmp:

@@ -13,12 +13,19 @@ Checked:
 - the test app's startActivityForResult with the peer's implicit ANSWER action goes to the peer, which shows the
   question, and its answer comes back to the test app ("answer: ok, 42 from dev.apksim.peer");
 - Decline comes back as cancelled;
+- a no-switch control: a unique token is answered once, and a Decline is cancelled once (the caller counts callbacks);
+- a request left pending while the peer is left, an unrelated app is visited and the peer is opened again: no result
+  arrives early; the peer then answers with the unique token, the caller gets exactly one callback, and another switch
+  does not deliver it again. The same pending switch is repeated for cancellation. This is the headless protocol path
+  (this script stands in for the shell); the macOS shell path is scripts/multiapp-check.sh;
 - an explicit intent for the peer's activity that is not exported is refused in the test app (cancelled), and never
   reaches the system;
+- ACTION_PICK of a type the test app's own picker has opens that picker, from the test app and from the peer, which does
+  not see the test app: not the Mac's file panel, for which a stand-in documents app resolves such requests;
 - services across apps (phase 4), each app's binder endpoint closing a connection that does not open with its key; the test app binds the peer's exported PeerService (`bind` to the system, `system
   bind` to the peer, `bound` back, `system bound` to the test app) and calls it through AIDL: a return value, strings,
   a one-way call whose callback (the test app's own binder) the peer calls back on a binder thread, the callback
-  handed back as the same object, ParcelFileDescriptors each way (a returned one and an argument, its offset kept), and 10,000 calls (the mean is printed, and must stay under 1 ms); a service that is
+  handed back as the same object, ParcelFileDescriptors each way (a returned one and an argument, its offset kept, and copies of both), and 10,000 calls (the mean is printed, and must stay under 1 ms); a service that is
   not exported is refused with SecurityException without reaching the system; unbinding reaches the peer; and when
   the peer's app ends, the test app's connection is told (onServiceDisconnected, onBindingDied) and so is its
   linkToDeath;
@@ -32,7 +39,7 @@ Checked:
   exported through the grant (and is refused another URI of it, which was not granted) and answers with a broadcast the test app's RECEIVER_EXPORTED receiver gets;
 - an app started with no activity (`--no-activity`, as a device starts a process for a bind, and what an app of
   services alone runs as): the peer started so has no activity, stays past the moment an app whose last activity
-  finished is given, and the test app binds its service.
+  finished is given, answers Home and Back over adb as done, and the test app binds its service.
 
 Usage: crossapp-check.py LAUNCHER APP_APK PEER_APK   (in the Linux image: apksim app.apk peer.apk)
 Exit 0 when it passes, 1 otherwise.
@@ -41,6 +48,7 @@ import os
 import queue
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -101,6 +109,10 @@ class Instance:
             time.sleep(0.25)
         return False
 
+    def device(self):
+        """The port of its adb device (--adb auto)."""
+        return next(int(m[1]) for m in (re.search(r"adb device on localhost:(\d+)", line) for line in list(self.log)) if m)
+
     def quit(self):
         try:
             if self.port:
@@ -113,10 +125,40 @@ class Instance:
             self.proc.kill()
 
 
+def adb_shell(port, line):
+    """(output, exit status) of a shell line on an instance's adb device: `adb shell` says no status here."""
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as s, s.makefile("rb") as f:
+        def send(tag, a, b, data):
+            s.sendall(struct.pack("<4s5I", tag, a, b, len(data), sum(data), int.from_bytes(tag, "little") ^ 0xffffffff) + data)
+        send(b"CNXN", 0x01000001, 1 << 18, b"host::\0")
+        send(b"OPEN", 1, 0, f"shell,v2,raw:{line}\0".encode())
+        got, tag = b"", b""
+        while tag != b"CLSE":
+            tag, theirs, _, size, _, _ = struct.unpack("<4s5I", f.read(24))
+            data = f.read(size)
+            if tag == b"WRTE":
+                got += data
+                send(b"OKAY", 1, theirs, b"")
+    out, status = b"", None
+    while got:  # shell v2: a kind (3 is the exit status), a length, the bytes
+        kind, size = struct.unpack("<BI", got[:5])
+        if kind == 3:
+            status = got[5]
+        else:
+            out += got[5:5 + size]
+        got = got[5 + size:]
+    return out.decode(errors="replace").strip(), status
+
+
+def resolves(instance, url):
+    """What the app's PackageManager answers for a VIEW of URL, asked over its adb device."""
+    return adb_shell(instance.device(), f"cmd package resolve-activity -a android.intent.action.VIEW -d '{url}'")[0]
+
+
 def main():
     launcher, app_apk, peer_apk = sys.argv[1:4]
-    app = Instance(launcher, os.path.abspath(app_apk), "app", ("--peer", os.path.abspath(peer_apk)))
-    peer = Instance(launcher, os.path.abspath(peer_apk), "peer")
+    app = Instance(launcher, os.path.abspath(app_apk), "app", ("--adb", "auto", "--peer", os.path.abspath(peer_apk)))
+    peer = Instance(launcher, os.path.abspath(peer_apk), "peer", ("--adb", "auto"))
     failures = []
 
     def fail(what):
@@ -159,6 +201,12 @@ def main():
         if not peer.shows("sees the test app: no"):
             fail("the peer's PackageManager shows the test app, which is not in its <queries>")
         ok("package visibility by <queries>")
+        # The stand-in browser too: the test app asks for a web page's in its <queries>, the peer for nothing.
+        for i, wanted in ((app, "com.android.chrome/"), (peer, "No activity found")):
+            said = resolves(i, "https://some.host/path?query=1")
+            if wanted not in said:
+                fail(f"a web page in {i.name} resolves to {said!r}, wanted {wanted!r}")
+        ok("a browser is seen by <queries>")
 
         def ask(button, peer_button):
             """Taps BUTTON in the test app; carries the intent and the result across; returns the answer line."""
@@ -199,6 +247,137 @@ def main():
         else:
             fail("the declined request did not come back cancelled")
 
+        # 3b. Unique answers, callback counts, and a task switch while a request is pending. A third instance of the
+        # test app is the unrelated app the switch visits. This script is the system: it homes and resumes instances
+        # as the shell does, and it does not deliver a result until the peer actually answers.
+        other = Instance(launcher, os.path.abspath(app_apk), "other")
+        switch_tokens = iter(range(21, 80))
+
+        def field(inst, label):
+            text = inst.ctl("nodes")
+            m = re.search(rf"{re.escape(label)}: ([^|\n\"]*)", text)
+            return None if not m else m.group(1).strip()
+
+        def show(inst):
+            r = inst.ctl("resume")
+            if r not in ("ok", "not hidden"):
+                raise RuntimeError(f"{inst.name} resume: {r}")
+            inst.ctl("settle")
+
+        def hide(inst):
+            r = inst.ctl("home")
+            if r not in ("ok", "already home"):
+                raise RuntimeError(f"{inst.name} home: {r}")
+
+        def caller_view():
+            show(app)
+            return field(app, "callbacks"), field(app, "answer"), field(app, "asked"), app.ctl("nodes")
+
+        def start_unique():
+            show(app)
+            app.ctl("open apksim://crossapp")
+            app.ctl("settle")
+            app.ctl("tap-text Ask uniquely")
+            ev = app.next_event(20)
+            if not ev or ev[0] != "start" or len(ev) < 4:
+                raise RuntimeError(f"no start from the test app after Ask uniquely: {ev}")
+            req, intent, target = ev[1], ev[2], " ".join(ev[3:])
+            if target != peer.apk:
+                raise RuntimeError(f"the intent went to {target}, not the peer's APK")
+            token = str(next(switch_tokens))
+            r = peer.ctl(f"system deliver {token} {intent}")
+            if r != "ok":
+                raise RuntimeError(f"system deliver: {r}")
+            app.ctl("settle")  # the frame with the token, which the system line does not wait for
+            asked = field(app, "asked")
+            hide(app)  # the shell backgrounds the caller while the peer is in front
+            show(peer)
+            if not peer.shows("question: six times seven?"):
+                raise RuntimeError("the peer does not show the question it was asked")
+            peer_token = field(peer, "token")
+            if not asked or asked == "none" or peer_token != asked:
+                raise RuntimeError(f"unique token mismatch: caller asked {asked!r}, peer token {peer_token!r}")
+            return req, token, asked
+
+        def answer_pending(req, token, button):
+            show(peer)
+            peer.ctl(f"tap-text {button}")
+            ev = peer.next_event(20)
+            if not ev or ev[0] != "result" or ev[1] != token:
+                raise RuntimeError(f"no result from the peer after {button}: {ev}")
+            r = app.ctl(f"system result {req} {ev[2]} {ev[3]}")
+            if r != "ok":
+                raise RuntimeError(f"system result: {r}")
+            show(app)
+
+        def switch_through_other(leave):
+            """Leave LEAVE before it answers, visit the unrelated app, and open LEAVE again."""
+            hide(leave)
+            show(other)
+            hide(other)
+            show(leave)
+
+        def expect_pending(asked, when):
+            callbacks, answer, seen, nodes = caller_view()
+            hide(app)
+            if callbacks != "0" or answer != "asking":
+                fail(f"{when}: a result arrived early (callbacks: {callbacks}, answer: {answer})")
+                return False
+            if seen != asked:
+                fail(f"{when}: the pending request's token changed ({seen!r}, wanted {asked!r})")
+                return False
+            stray = peer.next_event(0.4)
+            if stray:
+                fail(f"{when}: the peer produced a result while the request was still pending: {stray[:3]}")
+                return False
+            return True
+
+        def expect_once(asked, want_answer, when):
+            callbacks, answer, seen, nodes = caller_view()
+            if callbacks != "1" or answer != want_answer:
+                fail(f"{when}: wanted callbacks: 1 and {want_answer!r}, got callbacks: {callbacks}, answer: {answer}")
+                return False
+            return True
+
+        try:
+            if not other.ready.wait(300) or other.port is None:
+                raise RuntimeError("the unrelated app did not start:\n" + "\n".join(other.log[-30:]))
+            other.ctl("settle")
+            hide(other)
+
+            # No-switch control: unique answer, then cancellation.
+            req, token, asked = start_unique()
+            answer_pending(req, token, "Answer")
+            if expect_once(asked, f"ok, {asked} from dev.apksim.peer", "no-switch unique answer"):
+                ok("no-switch control: a unique answer arrives once")
+            req, token, asked = start_unique()
+            answer_pending(req, token, "Decline")
+            if expect_once(asked, "cancelled", "no-switch cancellation"):
+                ok("no-switch control: a declined request is cancelled once")
+
+            # Pending request, leave the peer, visit an unrelated app, come back: no early result.
+            req, token, asked = start_unique()
+            switch_through_other(peer)
+            if expect_pending(asked, "after leaving the peer and visiting another app"):
+                ok("a pending request is not answered by leaving the peer and switching apps")
+            answer_pending(req, token, "Answer")
+            if expect_once(asked, f"ok, {asked} from dev.apksim.peer", "unique answer after a pending switch"):
+                switch_through_other(app)
+                if expect_once(asked, f"ok, {asked} from dev.apksim.peer", "unique answer after another switch"):
+                    ok("after a pending switch, the unique answer arrives once and stays once")
+
+            req, token, asked = start_unique()
+            switch_through_other(peer)
+            if expect_pending(asked, "after leaving the peer, before cancellation"):
+                ok("a pending request is not cancelled by leaving the peer and switching apps")
+            answer_pending(req, token, "Decline")
+            if expect_once(asked, "cancelled", "cancellation after a pending switch"):
+                switch_through_other(app)
+                if expect_once(asked, "cancelled", "cancellation after another switch"):
+                    ok("after a pending switch, cancellation arrives once and stays once")
+        finally:
+            other.quit()
+
         # 4. Not exported: refused in the test app, nothing for the system.
         app.ctl("open apksim://crossapp")
         app.ctl("settle")
@@ -211,6 +390,50 @@ def main():
             fail("the intent for an activity that is not exported was not answered cancelled")
         else:
             ok("an activity that is not exported is refused")
+
+        # 4b. A request to pick a file or a picture (ACTION_PICK of a type the test app's own picker has): that picker,
+        # not the Mac's file panel, which is for a request nothing else answers. In the app itself, and from the peer,
+        # whose PackageManager does not show the test app.
+        def picker_line(i):
+            return next((l for l in reversed(i.log) if "file picker" in l), "no file picker either")
+
+        def choose():
+            app.ctl("settle")
+            if not app.shows("The app's own picker", 5):
+                raise RuntimeError(f"the test app's picker did not open: {picker_line(app)}")
+            app.ctl("tap-text Choose the sample")
+            app.ctl("settle")
+
+        for _ in range(3):  # below the fold on a phone
+            app.ctl("drag 411 1500 411 300")
+            app.ctl("settle")
+        app.ctl("tap-text Pick a sample")
+        choose()
+        if app.shows("sample: content://dev.apksim.composeapp.sample/1"):
+            ok("the app's own picker answers its request")
+        else:
+            fail("the app's own picker did not answer")
+        ev = app.next_event(1)
+        if ev:
+            fail(f"a request the app answers itself reached the system: {ev[:2]}")
+        peer.ctl("restart")
+        peer.ctl("settle")
+        peer.ctl("tap-text Pick a sample")
+        ev = peer.next_event(20)
+        if not ev or ev[0] != "start" or " ".join(ev[3:]) != app.apk:
+            raise RuntimeError(f"the peer's request did not go to the test app's picker: {ev or picker_line(peer)}")
+        r = app.ctl(f"system deliver 9 {ev[2]}")
+        if r != "ok":
+            raise RuntimeError(f"system deliver: {r}")
+        choose()
+        back = app.next_event(20)
+        if not back or back[:2] != ["result", "9"]:
+            raise RuntimeError(f"no result from the test app's picker: {back}")
+        peer.ctl(f"system result {ev[1]} {back[2]} {back[3]}")
+        if peer.shows("sample: content://dev.apksim.composeapp.sample/1"):
+            ok("another app's picker answers, which this app's PackageManager does not show")
+        else:
+            fail("the other app's pick did not come back")
 
         # 5. Services across apps.
         tokens = iter(range(11, 100))
@@ -261,8 +484,8 @@ def main():
             ok("AIDL calls across apps: a return value, strings, the caller's own binder handed back as itself")
         else:
             fail("the calls to the peer's service did not all answer: " + re.sub(r".*(calls: [^|\n]*).*", r"\1", app.ctl("nodes"), flags=re.S))
-        if app.shows("files: note from dev.apksim.peer, peer read: Hello from the test app", 30):
-            ok("ParcelFileDescriptors across apps, each way, the offset with them")
+        if app.shows("files: note from dev.apksim.peer, peer read: Hello from the test app, copies too", 30):
+            ok("ParcelFileDescriptors across apps, each way, the offset with them, and copies of them")
         else:
             fail("a file did not cross between the apps: " + re.sub(r".*(files: [^|\n]*).*", r"\1", app.ctl("nodes"), flags=re.S))
         if app.shows("callback: 2 from dev.apksim.peer on a binder thread"):
@@ -400,7 +623,7 @@ def main():
                 l for l in re.findall(r"(?:service|peer died): [^|\n\"]*", app.ctl("nodes"))))
 
         # 7. An app started with no activity: the process alone, kept, and its service bound.
-        peer = Instance(launcher, peer.apk, "peer", ("--no-activity",))
+        peer = Instance(launcher, peer.apk, "peer", ("--no-activity", "--adb", "auto"))
         end = time.time() + 300
         while peer.port is None and peer.proc.poll() is None and time.time() < end:
             time.sleep(0.1)
@@ -414,6 +637,20 @@ def main():
         # Commands the loop answers once the screen is quiet are answered with no screen too, and `restart` says why not.
         if peer.ctl("settle", 15) != "none" or not peer.ctl("restart").startswith("error: the app was started with no activity"):
             raise RuntimeError(f"settle and restart with no activity: {peer.ctl('settle', 15)!r}, {peer.ctl('restart')!r}")
+        # Text no window will ever take is dropped at once, and the log says so without the text (issue 1178).
+        peer.ctl("type secret")
+        end = time.time() + 5
+        while not any("no window takes keys: dropped text (6 events)" in line for line in list(peer.log)):
+            if time.time() > end:
+                raise RuntimeError("text typed with no activity: no line in the log:\n" + "\n".join(peer.log[-10:]))
+            time.sleep(0.05)
+        if any("secret" in line for line in list(peer.log)):
+            raise RuntimeError("text typed with no activity is in the log")
+        # Home and Back on what is the home screen already: nothing to do, and no failure.
+        device = peer.device()
+        for key in ("3", "HOME", "4"):
+            if (said := adb_shell(device, f"input keyevent {key}")) != ("", 0):
+                raise RuntimeError(f"input keyevent {key} with no activity: {said}")
         app.ctl("open apksim://crossapp")
         app.ctl("settle")
         bind()

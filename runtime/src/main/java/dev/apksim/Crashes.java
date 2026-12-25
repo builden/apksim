@@ -77,6 +77,11 @@ final class Crashes {
         }
         return;
       }
+      try {
+        if (LiveInstrumentation.killed(t.getContextClassLoader())) return;  // the end of its own process, not of the app's
+      } catch (Throwable unknown) {
+        // The class may not initialize (out of memory): the app's.
+      }
       log(t, e);
       if (keepRunning) {
         say("[apksim] -Dapksim.crashes=log: the app keeps running (on a device the process ends here)");
@@ -147,8 +152,9 @@ final class Crashes {
       // Swept at the next launch.
     }
     try {
-      Exits.log(10, "the app crashed (FATAL EXCEPTION above)");
-      String hint = EngineHint.of(lastCrash);
+      String refusal = lastCrash == null ? null : ElfLoader.refusal(lastCrash);
+      Exits.log(10, "the app crashed (FATAL EXCEPTION above)" + (refusal == null ? "" : "; earlier, " + refusal));
+      String hint = lastCrash != null && ElfLoader.lacksGles(lastCrash) ? null : EngineHint.of(lastCrash);
       if (hint != null) say(hint);
     } catch (Throwable ignored) {
       // Exits may not initialize (out of memory): the halt below must still run.

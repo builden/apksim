@@ -11,8 +11,9 @@ import java.nio.file.Path;
 
 /**
  * Checks who the control channel lets in (scripts/check-control-auth.sh, on a plain JVM): an HTTP request is never
- * read as commands, and with `--control-token-file` a connection must present the token first. Only the gate is
- * exercised: commands themselves need Host's loop.
+ * read as commands, and with `--control-token-file` a connection must present the token first. Also what the log
+ * shows of a command: typed text by its length, whichever command types it, and the text of `clipboard set` and an `auth`
+ * token too. Only the gate and the log line are exercised: commands themselves need Host's loop.
  */
 final class ControlCheck {
   private static int failed;
@@ -35,7 +36,52 @@ final class ControlCheck {
     }
   }
 
+  private static String logged(String command) {
+    return CommandLog.shown(command.split(" "));
+  }
+
+  private static void log() {
+    for (String k : new String[] {"H", "h", "H shift", "7", "7 shift", "SPACE", "MINUS shift", "AT", "NUMPAD_ADD", "SHIFT_LEFT", "H alt", "H 1 shift", "NUMPAD_7 numlock", "H capslock", "!", "\u00df"}) {
+      expect("log: `key " + k + "` is a length", logged("key " + k).equals("key (1 characters)"));
+    }
+    expect("log: a repeated one its count", logged("key SPACE 3").equals("key (3 characters)"));
+    for (String k : new String[] {"ENTER", "NUMPAD_ENTER", "DEL 2", "TAB", "DPAD_LEFT shift", "H ctrl", "H 1 ctrl shift", "7 meta", "NO_SUCH_KEY"}) {
+      expect("log: `key " + k + "` types nothing and is shown", logged("key " + k).equals("key " + k));
+    }
+    expect("log: typed text is a length", logged("type a b").equals("type (3 characters)") && logged("type64 YWI=").equals("type64 (4 Base64 characters)")
+        && logged("autofill fill a=b").equals("autofill fill (3 characters)") && logged("devpush p.k abc").equals("devpush p.k (3 characters)")
+        && logged("system deliver p.k a=b").equals("system deliver p.k (3 characters)"));
+    expect("log: clipboard text is a length, all its words", logged("clipboard set hunter2").equals("clipboard set (7 characters)")
+        && logged("clipboard set a b c").equals("clipboard set (5 characters)") && logged("checked clipboard set hunter2").equals("checked clipboard set (7 characters)"));
+    expect("log: an auth token is a length", logged("auth 0123456789abcdef").equals("auth (16 characters)")
+        && logged("checked auth 0123456789abcdef").equals("checked auth (16 characters)"));
+    expect("log: reading the clipboard, and a command with nothing after the word, are as sent", logged("clipboard").equals("clipboard")
+        && logged("clipboard get").equals("clipboard get") && logged("clipboard set").equals("clipboard set") && logged("auth").equals("auth"));
+    expect("log: the reply to an unknown key repeats a name, not a character", CommandLog.unknownKey("NO_SUCH_KEY").equals("unknown key: NO_SUCH_KEY")
+        && CommandLog.unknownKey("!").startsWith("unknown key: ") && !CommandLog.unknownKey("!").contains("!")
+        && !CommandLog.unknownKey("\u00df").contains("\u00df"));
+    expect("log: what a checked command types is hidden too", logged("checked type hunter2").equals("checked type (7 characters)"));
+    expect("log: other commands are as sent", logged("tap 1 2").equals("tap 1 2") && logged("autofill off").equals("autofill off")
+        && logged("system peers").equals("system peers") && logged("key").equals("key"));
+  }
+
+  private static void answers() {
+    String no = Answers.failed("no window");
+    expect("answers: a marked answer failed, with its text as it was", Answers.isFailed(no) && no.equals("no window"));
+    expect("answers: the same text from an app has not failed", !Answers.isFailed("no window") && !Answers.isFailed(null));
+    String inner = Answers.failed("not recording");
+    expect("answers: a command that answers something else than one it ran has not failed", !Answers.isFailed("rotated: " + inner));
+    expect("answers: a later failure takes the mark", Answers.isFailed(Answers.failed("no activity")) && !Answers.isFailed(inner));
+    WriteLease lease = new WriteLease();
+    WriteLease.Client reader = new WriteLease.Client();
+    lease.admit(new WriteLease.Client(), new String[] {"claim"}, 0);
+    expect("answers: a write lease's refusal has failed", Answers.isFailed(lease.admit(reader, new String[] {"tap"}, 1)));
+    expect("answers: its state has not", !Answers.isFailed(lease.admit(reader, new String[] {"claim", "status"}, 1)));
+  }
+
   public static void main(String[] args) throws Exception {
+    log();
+    answers();
     expect("an HTTP request line is recognised", Control.looksLikeHttp("POST / HTTP/1.1") && Control.looksLikeHttp("GET /x?y HTTP/1.0"));
     expect("any method, any case, leading space", Control.looksLikeHttp("PROPFIND / HTTP/1.1") && Control.looksLikeHttp(" post /x HTTP/1.1")
         && Control.looksLikeHttp("PRI * HTTP/2.0"));

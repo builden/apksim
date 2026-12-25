@@ -3,7 +3,7 @@
 Help someone finish a task with an unmodified APK. A short, repeatable example of where an app first
 differs from Android is useful even if you never touch the runtime.
 
-[Pick a first contribution](docs/public-roadmap.md#pick-a-first-contribution) or see the [full roadmap](docs/public-roadmap.md) for larger projects.
+[Pick a first contribution](docs/public-roadmap.md#pick-a-first-contribution) or browse the [visual roadmap](https://apksim.dev/roadmap/) for larger projects.
 
 ## Claim an issue
 
@@ -63,8 +63,9 @@ location update or Health Connect record behaves differently from Android, bring
 a runtime fix. Share optional device data through existing formats and build external tools against the
 control channel. A useful contribution can also be a public test APK source or a journey with no runtime edits.
 
-For a specific vendor SDK, propose a separately maintained, explicitly selected simulation. **There is no
-public plugin loader yet.** Before porting a library, bring one unmodified client, one method, a success
+For a specific vendor SDK, propose a separately maintained, explicitly selected simulation. The
+[experimental service plugin API](examples/service-plugin/) lets a local JAR register packages and
+bound services with `--plugin FILE.jar`. Before porting a library, bring one unmodified client, one method, a success
 case, an error case and a trace of where the call goes. Identify which shared capability is missing.
 If a second integration needs it too, we can design that narrow interface together.
 
@@ -186,7 +187,7 @@ new worktree, follow the separate runtime and cache instructions in AGENTS.md.
 | Startup, memory or frame pacing | Follow the [measurement rules](docs/internals/launch.md) and [startup gate](docs/startup-gate.md). Include interleaved comparisons, machine load and what you measured. |
 
 These checks combine when a change spans areas. Run `git diff --check` and `git diff --cached --check`.
-Add a new image check to the appropriate `scripts/ci-smoke.sh` leg. Document behavior and limits in
+Add a new image check to the part of `scripts/ci-smoke.sh` or `scripts/ci-tests.sh` whose leg has room (`scripts/ci-leg.sh`). Document behavior and limits in
 the user guide and matching internal notes. Keep AGENTS.md short.
 
 ### Adding a corpus app from a fork

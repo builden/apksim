@@ -25,10 +25,14 @@ import android.content.Intent;
  *       the session, which read the restart line, starts the next one for the same tab.</li>
  *   <li>{@code off} ({@code --no-relaunch-on-exit}): the exit ends the instance, as before.</li>
  * </ul>
- * What the next instance keeps travels in {@code -Dapksim.restart} ({@code slot=NAME;control=PORT;at=X:Y;shown=1;float=on|off;times=...}):
+ * What the next instance keeps travels in {@code -Dapksim.restart} ({@code slot=NAME;control=PORT;at=X:Y;shown=1;float=on|off;adb=PORT;times=...}):
  * the data slot (never emptied again, whatever {@code --fresh} said), the control port's number, the window's place and whether it floats on top,
- * and when the last restarts were (more than {@link #MAX} within {@link #PER_MS} is a loop: the exit then stands).
+ * the adb device's port, and when the last restarts were (more than {@link #MAX} within {@link #PER_MS} is a loop: the exit then stands).
  * The new launch starts the launcher activity; the intent the app started is only named in the line.
+ *
+ * <p>{@code adb install} of another build of the app restarts the instance the same way (Updates): {@code update=ID} names
+ * the build the next instance runs, and {@code fds=N:N} the adb connections it is handed. A later restart keeps the build.
+ * {@code am force-stop} of the app does too, with the build it runs: {@code stop=ID} names what is handed over.
  */
 final class Restarts {
   private Restarts() {}
@@ -115,12 +119,7 @@ final class Restarts {
     String line = line(call);
     if (line == null) return;
     int mode = mode();
-    String why = mode == OFF ? "--no-relaunch-on-exit"
-        : mode == SESSION ? null
-        : System.getProperty("apksim.replay") != null ? "a replay runs once"
-        : System.getProperty("apksim.network", "").startsWith("record:") ? "a network recording is one launch"
-        : System.getProperty("apksim.screenshot") != null || Boolean.getBoolean("apksim.exitAfterFirstFrame") ? "the launch ends at its first frame"
-        : null;
+    String why = mode == SESSION ? null : launchedOnce();
     java.util.List<Long> times = recent();
     if (why == null && mode == SELF && times.size() >= MAX) {
       why = "it restarted " + (times.size() + 1) + " times within " + PER_MS / 1000 + " s";
@@ -135,8 +134,17 @@ final class Restarts {
     }
     System.err.println(line + "; launching it again");
     times.add(System.currentTimeMillis());
-    String failed = relaunch(times, "");
+    String failed = relaunch(times, "", new int[0]);
     System.err.println("[apksim] restart: could not launch it again: " + failed);
+  }
+
+  /** Why this launch is not launched again, or null. */
+  static String launchedOnce() {
+    return mode() == OFF ? "--no-relaunch-on-exit"
+        : System.getProperty("apksim.replay") != null ? "a replay runs once"
+        : System.getProperty("apksim.network", "").startsWith("record:") ? "a network recording is one launch"
+        : System.getProperty("apksim.screenshot") != null || Boolean.getBoolean("apksim.exitAfterFirstFrame") ? "the launch ends at its first frame"
+        : null;
   }
 
   static String restoreId() {
@@ -146,11 +154,30 @@ final class Restarts {
 
   static String restoreTask(String id) {
     // Explicit tests do not count towards the app's restart loop limit.
-    return relaunch(recent(), "restore=" + id + ";");
+    return relaunch(recent(), "restore=" + id + ";", new int[0]);
   }
 
-  private static String relaunch(java.util.List<Long> times, String prefix) {
+  /**
+   * Restarts into the build {@code adb install} put in place (Updates), which is no restart of the app's own either.
+   * With [stopped] it starts no activity.
+   */
+  static String update(String id, boolean stopped, int[] sockets) {
+    return relaunch(recent(), "update=" + id + ";" + (stopped ? "stopped=1;" : ""), sockets);
+  }
+
+  /** Restarts without an activity, for {@code am force-stop} (Updates.stop). */
+  static String stop(String id, int[] sockets) {
+    return relaunch(recent(), "stop=" + id + ";stopped=1;", sockets);
+  }
+
+  /** Whether {@code am force-stop} came before this launch: no activity until something starts one. */
+  static boolean stopped() {
+    return handed("stopped") != null;
+  }
+
+  private static String relaunch(java.util.List<Long> times, String prefix, int[] sockets) {
     StringBuilder state = new StringBuilder(prefix);
+    if (Updates.id() != null && !prefix.startsWith("update=")) state.append("update=").append(Updates.id()).append(';');
     String slot = Storage.heldSlot();
     if (slot != null) state.append("slot=").append(slot).append(';');
     int port = Control.port();
@@ -159,6 +186,7 @@ final class Restarts {
     if (placement != null) state.append(placement);
     Boolean floating = SimWindow.floating();
     if (floating != null) state.append("float=").append(floating ? "on" : "off").append(';');
+    if (AdbServer.port > 0) state.append("adb=").append(AdbServer.port).append(';');
     state.append("times=");
     for (int i = 0; i < times.size(); i++) state.append(i == 0 ? "" : ":").append(times.get(i));
     try {
@@ -167,7 +195,8 @@ final class Restarts {
     } catch (Throwable ignored) {
       // Restarting anyway.
     }
-    return Standby.relaunch(state.toString());
+    Updates.keep();
+    return Standby.relaunch(state.toString(), sockets);
   }
 
   // ---------------------------------------------------------------- what a restarted launch was handed
@@ -177,7 +206,7 @@ final class Restarts {
     return System.getProperty("apksim.restart") != null;
   }
 
-  private static String handed(String key) {
+  static String handed(String key) {
     String s = System.getProperty("apksim.restart");
     if (s == null) return null;
     for (String kv : s.split(";")) {
@@ -194,7 +223,31 @@ final class Restarts {
 
   /** The control port the restarting instance listened on, for a launch that takes any ({@code --control auto}), or 0. */
   static int controlPort() {
-    String s = handed("control");
+    return port("control");
+  }
+
+  /** The restarting instance's adb port, for {@code --adb auto} and {@code --adb emulator}, or 0. */
+  static int adbPort() {
+    return port("adb");
+  }
+
+  /** The build this launch is to run in place of its command line's ({@link Updates#take}), or null. */
+  static String updateId() {
+    return id("update");
+  }
+
+  /** What the instance {@code am force-stop} ended left for this one ({@link Updates#take}), or null. */
+  static String stopId() {
+    return id("stop");
+  }
+
+  private static String id(String key) {
+    String id = handed(key);
+    return id != null && id.matches("[a-f0-9]{32}") ? id : null;
+  }
+
+  private static int port(String key) {
+    String s = handed(key);
     return s != null && s.matches("[0-9]{1,5}") && Integer.parseInt(s) <= 65535 ? Integer.parseInt(s) : 0;
   }
 

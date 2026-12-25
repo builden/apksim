@@ -32,7 +32,8 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter;
  *
  * <p>State is one physical pose: the gravity vector in the device's frame, which at rest follows the display rotation
  * (portrait upright: 0, 9.81, 0; `rotate right` turns it onto x, as turning a phone does), a rotation rate (gyroscope),
- * a shake in progress, and the ambient light, proximity, pressure, humidity, temperature, step count and heart rate.
+ * a shake in progress, and the ambient light, proximity, pressure, humidity, temperature, step count and heart rate,
+ * and whether a watch is worn.
  * Every sensor's values are computed from that, so the accelerometer, gravity, magnetometer, orientation and rotation
  * vectors agree with each other.
  *
@@ -40,7 +41,7 @@ import org.robolectric.util.ReflectionHelpers.ClassParameter;
  * without a Handler, as SystemSensorManager does), re-posted after each event at the rate the app asked for
  * (SENSOR_DELAY_* or microseconds, clamped to the sensor's minimum and maximum delay). A continuous sensor delivers
  * once at registration and then every period; an on-change one (light, proximity, humidity, temperature,
- * step counter, heart rate) delivers its value at registration if it has one and again on each change. Timestamps are
+ * step counter, heart rate, off-body) delivers its value at registration if it has one and again on each change. Timestamps are
  * SystemClock.elapsedRealtimeNanos at delivery. Nothing is posted while nothing is registered, so there is no thread and
  * no idle cost, and nothing here moves the clock. In a running instance the looper's clock follows real time, so
  * events come at real rates; in a test run it is the simulated clock, which the test (idleFor, Espresso's idle waits,
@@ -105,10 +106,13 @@ public final class Sensors {
   private static final Spec STEP_DET = new Spec("step-detector", "Step Detector", "apksim", 1, Sensor.TYPE_STEP_DETECTOR, Sensor.STRING_TYPE_STEP_DETECTOR, 1f, 1f, 0.001f, 0, 0, 3 /* special */, false, "android.permission.ACTIVITY_RECOGNITION", "android.hardware.sensor.stepdetector", 0);
   private static final Spec HEART = new Spec("heart-rate", "Heart Rate", "apksim", 1, Sensor.TYPE_HEART_RATE, Sensor.STRING_TYPE_HEART_RATE, 300f, 1f, 0.001f, 0, 0, ON_CHANGE, false, "android.permission.BODY_SENSORS", "android.hardware.sensor.heartrate", 0);
 
+  // Whether the watch is on a wrist: 1 on, 0 off, on change. The framework's default sensor of this type is the wake-up one.
+  private static final Spec OFF_BODY = new Spec("off-body", "Low Latency Off-Body Detect", "apksim", 1, Sensor.TYPE_LOW_LATENCY_OFFBODY_DETECT, Sensor.STRING_TYPE_LOW_LATENCY_OFFBODY_DETECT, 1f, 1f, 0.001f, 0, 0, ON_CHANGE, true, null, null, 0);
+
   // A folding device's hinge (Fold): degrees between the two halves, 0 closed and 180 flat, on change, as a Pixel fold's.
   private static final Spec HINGE = new Spec("hinge-angle", "Hinge Angle", "apksim", 1, Sensor.TYPE_HINGE_ANGLE, Sensor.STRING_TYPE_HINGE_ANGLE, 360f, 1f, 0.001f, 0, 0, ON_CHANGE, true, null, "android.hardware.sensor.hinge_angle", 0);
   private static final Spec[] ALL_SPECS = {ACCEL, GYRO, MAG, ORIENT_HW, TEMP, PROX, LIGHT, PRESSURE, HUMIDITY, MAG_U, GYRO_U, ACCEL_U,
-      GAME_ROT, GEO_ROT, GRAVITY, LINEAR, ROT, ORIENT, STEPS, STEP_DET, HEART, HINGE};
+      GAME_ROT, GEO_ROT, GRAVITY, LINEAR, ROT, ORIENT, STEPS, STEP_DET, HEART, HINGE, OFF_BODY};
 
   /** Every sensor feature a device might list: a switch of device kind turns the ones it lacks off. */
   static final List<String> ALL_FEATURES = List.of("android.hardware.sensor.accelerometer", "android.hardware.sensor.gyroscope",
@@ -147,7 +151,10 @@ public final class Sensors {
       l.add(STEPS);
       l.add(STEP_DET);
     }
-    if (watch) l.add(HEART);
+    if (watch) {
+      l.add(HEART);
+      l.add(OFF_BODY);
+    }
     if (Fold.spec(d) != null) l.add(HINGE);
     return l;
   }
@@ -169,6 +176,7 @@ public final class Sensors {
   private static volatile long shakeStartNs = -1, shakeNs;
   private static volatile float light, proximity, pressure, humidity, temperature, steps;
   private static volatile float heartRate = Float.NaN;  // NaN: no reading (`heart-rate off`)
+  private static volatile boolean worn = true;  // a watch on a wrist
 
   private static void defaults() {
     gravity = null;
@@ -182,6 +190,7 @@ public final class Sensors {
     temperature = 20f;
     steps = 0f;
     heartRate = Float.NaN;
+    worn = true;
   }
 
   static {
@@ -422,6 +431,9 @@ public final class Sensors {
     return new float[] {(float) x, (float) y, (float) z, (float) w};
   }
 
+  /** What the heart rate reads while nobody wears the watch: the event says so in its accuracy. */
+  private static final float[] NO_CONTACT = {0};
+
   /** The values a sensor reports at time ns, or null when it has none (a heart rate with no reading). */
   private static float[] read(Spec s, long ns) {
     float[] g = gravityNow();
@@ -478,7 +490,10 @@ public final class Sensors {
       case 36: /* HINGE_ANGLE */
         return new float[] {Fold.angle()};
       case 21: /* HEART_RATE */
+        if (!worn) return NO_CONTACT;
         return Float.isNaN(heartRate) ? null : new float[] {heartRate};
+      case 34: /* LOW_LATENCY_OFFBODY_DETECT */
+        return new float[] {worn ? 1 : 0};
       default:
         return null;
     }
@@ -497,8 +512,11 @@ public final class Sensors {
     return TestActivities.testRun() && !RealTimeClock.requested();
   }
 
+  /** A periodic sensor event on the main looper: the next reading, not work that changes the screen, so `settle` ignores it. */
+  public interface Tick extends Runnable {}
+
   /** One (listener, sensor) registration: a delayed message on a Handler of its own on the app's looper. */
-  static final class Reg implements Runnable {
+  static final class Reg implements Tick {
     final SensorEventListener listener;
     final Sensor sensor;
     final Spec spec;
@@ -578,10 +596,12 @@ public final class Sensors {
     SensorEvent e = ReflectionHelpers.callConstructor(SensorEvent.class, ClassParameter.from(int.class, v.length));
     System.arraycopy(v, 0, e.values, 0, v.length);
     e.sensor = r.sensor;
-    e.accuracy = SensorManager.SENSOR_STATUS_ACCURACY_HIGH;
+    boolean contact = v != NO_CONTACT;
+    e.accuracy = contact ? SensorManager.SENSOR_STATUS_ACCURACY_HIGH : SensorManager.SENSOR_STATUS_NO_CONTACT;
     e.timestamp = ns;
     SENT.computeIfAbsent(r.spec.key(), k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
-    if (!r.told) {  // SensorEventQueue.dispatchSensorEvent: the accuracy differs from its stored 0
+    // SensorEventQueue.dispatchSensorEvent: the accuracy differs from its stored 0. A negative one is only in the event.
+    if (contact && !r.told) {
       r.told = true;
       r.listener.onAccuracyChanged(r.sensor, SensorManager.SENSOR_STATUS_ACCURACY_HIGH);
     }
@@ -591,6 +611,56 @@ public final class Sensors {
   /** The sensors with this value changed (on-change ones tell their listeners now). */
   private static void changed(Spec spec) {
     for (Reg r : REGS) if (r.spec == spec && r.active && spec.mode() != CONTINUOUS) r.post();
+  }
+
+  /** Health Services on a watch. */
+  public interface BodyListener {
+    /** The heart rate (a reading that stops and a watch taken off included) or the step count changed; by a reset, nobody walked the steps. */
+    void changed(boolean reset);
+  }
+
+  private static volatile BodyListener onBody;
+  private static volatile boolean resetting;
+
+  public static void onBody(BodyListener listener) {
+    onBody = listener;
+  }
+
+  private static void bodyChanged() {
+    BodyListener listener = onBody;
+    if (listener != null && !resetting) listener.changed(false);
+  }
+
+  /** The step counter's value. */
+  public static float steps() {
+    return steps;
+  }
+
+  /** Beats per minute, NaN while there is no reading, as on a watch nobody wears. */
+  public static float heartRate() {
+    return worn ? heartRate : Float.NaN;
+  }
+
+  /** Told after each `sensor` command that may have changed something: a watch's state, else null. */
+  private static volatile Runnable onCommand;
+
+  public static void onCommand(Runnable listener) {
+    onCommand = listener;
+  }
+
+  /** Whether the watch is on a wrist (`sensor worn yes|no`). */
+  public static boolean worn() {
+    return worn;
+  }
+
+  /** Whether the app may read the heart rate, by either permission. */
+  public static boolean heartRatePermitted() {
+    return permitted(HEART);
+  }
+
+  /** The heart rate permission the app is to ask for: an app targeting 36 or later has one of its own. */
+  public static String heartRatePermission() {
+    return app().getApplicationInfo().targetSdkVersion >= 36 ? "android.permission.health.READ_HEART_RATE" : HEART.permission();
   }
 
   /** The hinge moved (`fold`): its listeners hear the new angle. */
@@ -764,13 +834,13 @@ public final class Sensors {
         {"step-detector", "step-detector"}, {"heart-rate", "heart-rate"}, {"heartrate", "heart-rate"}, {"gravity", "gravity"},
         {"linear-accel", "linear-acceleration"}, {"linear-acceleration", "linear-acceleration"}, {"rotation", "rotation"},
         {"rotation-vector", "rotation"}, {"game-rotation", "game-rotation"}, {"orientation", "orientation"},
-        {"hinge", "hinge-angle"}, {"hinge-angle", "hinge-angle"},
+        {"hinge", "hinge-angle"}, {"hinge-angle", "hinge-angle"}, {"off-body", "off-body"},
     };
     for (String[] p : al) ALIASES.put(p[0], p[1]);
   }
 
   private static final String USAGE = "error: usage: sensor [list | accel X Y Z | gyro X Y Z | tilt PITCH ROLL | shake [MS] | light LUX | proximity near|far|CM"
-      + " | pressure HPA | humidity PCT | temperature C | steps N|+N | heart-rate BPM|off | reset | NAME on|off]";
+      + " | pressure HPA | humidity PCT | temperature C | steps N|+N | heart-rate BPM|off | worn yes|no | reset | NAME on|off]";
 
   /** `--sensor NAME=VALUE`: -Dapksim.sensors=name=v,name=v (accel and gyro take x:y:z, tilt pitch:roll). */
   private static void launchOptions() {
@@ -797,13 +867,24 @@ public final class Sensors {
   /**
    * sensor [list]: the sensors, their values and listeners. Setters: accel X Y Z (m/s2, gravity included), gyro X Y Z
    * (rad/s), tilt PITCH ROLL (degrees; the device flat is 0 0, upright portrait -90 0), shake [MS], light LUX, proximity
-   * near|far|CM, pressure HPA, humidity PCT, temperature C, steps N|+N, heart-rate BPM|off, reset (at rest, from the
+   * near|far|CM, pressure HPA, humidity PCT, temperature C, steps N|+N, heart-rate BPM|off, worn yes|no (a watch), reset (at rest, from the
    * display rotation, the launch's values), NAME off|on (removes the sensor from the device).
    */
   public static String command(String[] a) {
     if (a.length < 2 || a[1].equals("list")) return describe();
+    String answer = set(a);
+    Runnable listener = onCommand;
+    if (listener != null && !Answers.isFailed(answer)) listener.run();
+    return answer;
+  }
+
+  private static String set(String[] a) {
     String cmd = a[1].toLowerCase(Locale.ROOT);
     String key = ALIASES.get(cmd);
+    // A value for a sensor this kind of device never has reaches no app: say so. One taken away with `off` keeps the
+    // value set meanwhile, for when it is back.
+    String wanted = cmd.equals("tilt") || cmd.equals("shake") ? "accelerometer" : key;
+    if ((a.length > 2 || cmd.equals("shake")) && wanted != null && !kindHas(wanted)) return Answers.failed("error: this device has no " + wanted + " sensor");
     if (key != null && a.length == 3 && (a[2].equals("on") || a[2].equals("off")) && !key.equals("heart-rate") || key != null && a.length == 3 && key.equals("heart-rate") && a[2].equals("on")) {
       synchronized (LOCK) {
         if (a[2].equals("off")) REMOVED.add(key); else REMOVED.remove(key);
@@ -871,6 +952,7 @@ public final class Sensors {
             if (now != old) changed(STEPS);
             Spec det = byType(Sensor.TYPE_STEP_DETECTOR);
             if (det != null && now > old) stepEvents(det, (int) Math.min(100, now - old));
+            if (now != old) bodyChanged();
             return "steps " + (long) now;
           }
         }
@@ -878,19 +960,41 @@ public final class Sensors {
           if (a.length == 3) {
             float before = heartRate;
             heartRate = a[2].equals("off") ? Float.NaN : num(a[2]);
-            if (!Float.isNaN(heartRate) && heartRate != before) changed(HEART);
-            return "heart-rate " + (Float.isNaN(heartRate) ? "off" : fmt(new float[] {heartRate}));
+            if (worn && !Float.isNaN(heartRate) && heartRate != before) changed(HEART);
+            if (worn && Float.compare(heartRate, before) != 0) bodyChanged();
+            if (Float.isNaN(heartRate)) return "heart-rate off";
+            return "heart-rate " + fmt(new float[] {heartRate}) + (worn ? "" : " (read once the watch is worn)");
+          }
+        }
+        case "worn" -> {
+          if (a.length == 3 && (a[2].equals("yes") || a[2].equals("no"))) {
+            if (!Device.peek().watch()) return Answers.failed("error: only a watch is worn (--device watch)");
+            boolean before = worn;
+            worn = a[2].equals("yes");
+            if (worn != before) {
+              changed(OFF_BODY);
+              changed(HEART);  // its reading goes, and is back once the watch is
+              bodyChanged();
+            }
+            return "worn " + a[2];
           }
         }
         case "reset" -> {
-          defaults();
-          synchronized (LOCK) {
-            REMOVED.clear();
+          resetting = true;  // the body changes once, below, not with each of the launch's values
+          try {
+            defaults();
+            synchronized (LOCK) {
+              REMOVED.clear();
+            }
+            rebuild();
+            syncRegs();
+            launchOptions();  // the launch's --sensor values again
+          } finally {
+            resetting = false;
           }
-          rebuild();
-          syncRegs();
-          launchOptions();  // the launch's --sensor values again
           for (Spec sp : specs()) if (sp.mode() == ON_CHANGE) changed(sp);  // on-change listeners hear their values back
+          BodyListener listener = onBody;
+          if (listener != null) listener.changed(true);
           refreshFeatures();
           return "sensors reset";
         }
@@ -898,13 +1002,23 @@ public final class Sensors {
         }
       }
     } catch (NumberFormatException e) {
-      return USAGE;
+      return Answers.failed(USAGE);
     }
-    return USAGE;
+    return Answers.failed(USAGE);
   }
 
   private interface FloatSetter {
     void set(float v);
+  }
+
+  private static boolean kindHas(String key) {
+    Device d;
+    synchronized (LOCK) {
+      if (device == null) device = Device.peek();
+      d = device;
+    }
+    for (Spec s : kindSpecs(d)) if (s.key().equals(key)) return true;
+    return false;
   }
 
   private static String set(Spec spec, FloatSetter setter, float v) {
@@ -913,7 +1027,7 @@ public final class Sensors {
     float[] before = present == null ? null : read(present, 0);
     setter.set(v);
     if (present != null && (before == null || before[0] != v)) changed(present);
-    return spec.key() + " " + fmt(new float[] {v}) + (present == null ? " (this device has no such sensor)" : "");
+    return spec.key() + " " + fmt(new float[] {v}) + (present == null ? " (the sensor is off)" : "");
   }
 
   /** The step detector fires once per step: n events to its listeners. */
@@ -957,7 +1071,7 @@ public final class Sensors {
         }
       }
       var sent = SENT.get(s.key());
-      b.append('\n').append(s.key()).append(": ").append(v == null ? "no reading" : fmt(v)).append("  [").append(s.name()).append(", type ")
+      b.append('\n').append(s.key()).append(": ").append(v == null ? "no reading" : s == HEART && !worn ? "no contact" : fmt(v)).append("  [").append(s.name()).append(", type ")
           .append(s.type()).append(", ").append(s.continuous() ? "continuous" : s.mode() == ON_CHANGE ? "on-change" : "special")
           .append(", ").append(n).append(" listener").append(n == 1 ? "" : "s");
       if (n > 0 && s.continuous()) b.append(" at ").append(String.format(Locale.ROOT, "%.1f", periodNs / 1e6)).append(" ms");
