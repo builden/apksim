@@ -845,6 +845,30 @@ public final class TestActivities {
       post(() -> permissionsResult(a, requestCode, permissions, results, deviceId));
     }
 
+    /**
+     * With the sender's fill-in intent, which Robolectric keeps for a test to read and does not send: a widget's or a
+     * notification's list row says with it which row was tapped. As there, the flags to set and clear are not applied.
+     */
+    @Implementation
+    @Override
+    public void startIntentSenderForResult(android.content.IntentSender sender, int requestCode, Intent fillIn, int flagsMask, int flagsValues,
+        int extraFlags, Bundle options) throws android.content.IntentSender.SendIntentException {
+      if (fillIn == null || !(sender instanceof org.robolectric.fakes.RoboIntentSender robo)) {
+        super.startIntentSenderForResult(sender, requestCode, fillIn, flagsMask, flagsValues, extraFlags, options);
+        return;
+      }
+      try {
+        ReflectionHelpers.callInstanceMethod(org.robolectric.shadows.ShadowPendingIntent.class, Shadow.extract(robo.getPendingIntent()), "send",
+            ReflectionHelpers.ClassParameter.from(Context.class, realActivity), ReflectionHelpers.ClassParameter.from(int.class, 0),
+            ReflectionHelpers.ClassParameter.from(Intent.class, fillIn), ReflectionHelpers.ClassParameter.from(android.app.PendingIntent.OnFinished.class, null),
+            ReflectionHelpers.ClassParameter.from(android.os.Handler.class, null), ReflectionHelpers.ClassParameter.from(String.class, null),
+            ReflectionHelpers.ClassParameter.from(Bundle.class, options), ReflectionHelpers.ClassParameter.from(int.class, requestCode));
+      } catch (RuntimeException e) {
+        if (e.getCause() instanceof android.app.PendingIntent.CanceledException c) throw new android.content.IntentSender.SendIntentException(c);
+        throw e;
+      }
+    }
+
     @org.robolectric.util.reflector.ForType(Activity.class)
     interface ActivityReflector {
       @org.robolectric.util.reflector.Direct
@@ -1220,6 +1244,25 @@ public final class TestActivities {
       return testRun() ? recorded : BackgroundWork.stopService(service);
     }
 
+    // Android 14's forms, with the flags in a BindServiceFlags. Robolectric has only those with an int, so these ran
+    // the framework's code, which asks the activity manager: false, and the service was never made.
+    @Implementation(minSdk = 34)  // UPSIDE_DOWN_CAKE
+    protected boolean bindService(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags) {
+      return bindService(intent, connection, (int) flags.getValue());
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindService(Intent intent, Context.BindServiceFlags flags, java.util.concurrent.Executor executor,
+        android.content.ServiceConnection connection) {
+      return bindService(intent, (int) flags.getValue(), executor, connection);
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindServiceAsUser(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags,
+        android.os.UserHandle user) {
+      return bindServiceAsUser(intent, connection, (int) flags.getValue(), user);
+    }
+
     @org.robolectric.annotation.RealObject private Context self;
 
     /** The package's loader, including the one returned by its AppComponentFactory. */
@@ -1529,7 +1572,13 @@ public final class TestActivities {
         // The device's configuration, about to be given to the new process: a device says 0 (no bold text), Robolectric's
         // qualifiers leave FONT_WEIGHT_ADJUSTMENT_UNDEFINED (Integer.MAX_VALUE). Later ones leave it, so it stays 0.
         org.robolectric.android.Bootstrap.getConfiguration().fontWeightAdjustment = 0;
-        if (testRun()) oneLifecycleMonitor(self);
+        if (testRun()) {
+          oneLifecycleMonitor(self);
+          // Robolectric initialized this test's instrumentation without the watcher that am instrument supplies.
+          if (TestRunnerSetup.reporter != null) {
+            ReflectionHelpers.setField(Instrumentation.class, self, "mWatcher", TestRunnerSetup.watcher());
+          }
+        }
       }
       org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).onCreate(arguments);
     }
