@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashSet;
 import java.util.Set;
 import java.util.concurrent.ForkJoinPool;
+import java.util.regex.Pattern;
 
 /**
  * {@code apksim --prepare [OPTIONS] APP.apk} (with {@code --instrument TEST.apk}: the pair): fills what the first run of
@@ -80,7 +81,8 @@ final class Prepare {
       Timing.detail("prepare-native");
       String result = Boolean.getBoolean("apksim.prepareStartup") ? startup(app) : all(app, tests, beside);
       Timing.detail("prepare-translated");
-      if (!AppClasses.flushDexCache() && !beside) throw new IOException("could not save the DEX cache");
+      String dexError = AppClasses.flushDexCache();
+      if (!beside && dexError != null) throw new IOException(dexError);
       Timing.detail("prepare-dex-flushed");
       if (!beside) {
         if (!ClassCache.flush()) throw new IOException("could not save the class cache");
@@ -110,7 +112,7 @@ final class Prepare {
   private static String startup(AppClasses app) throws IOException {
     Set<String> hints = new LinkedHashSet<>(app.startupHints());
     String profile = System.getProperty("apksim.prepareProfile");
-    String profileMatch = profile == null ? "" : addProfileClasses(app, hints, Path.of(profile));
+    String profileMatch = profile == null ? "" : addProfileClasses(app, hints, Storage.absolute(profile));
     if (hints.isEmpty()) return "APK cache ready; no compatible startup class hints";
     return prepareClasses(app, hints) + " of " + hints.size() + " startup classes ready" + profileMatch;
   }
@@ -140,12 +142,14 @@ final class Prepare {
   private static String addProfileClasses(AppClasses app, Set<String> hints, Path profile) throws IOException {
     if (!Files.isRegularFile(profile)) throw new IOException("not a profile file: " + profile);
     int rules = 0, matched = 0;
+    // A merged profile can retain flags on class rules. Method and array rules define no class to prepare.
+    var classRule = Pattern.compile("[HSP]*L([^;]+);");
     try (var reader = Files.newBufferedReader(profile)) {
       for (String line; (line = reader.readLine()) != null; ) {
-        String rule = line.strip();
-        if (rule.length() < 3 || !rule.startsWith("L") || rule.indexOf(';') != rule.length() - 1) continue;
+        var rule = classRule.matcher(line.strip());
+        if (!rule.matches()) continue;
         rules++;
-        String name = rule.substring(1, rule.length() - 1);
+        String name = rule.group(1);
         if (app.hasClass(name)) {
           hints.add(name);
           matched++;

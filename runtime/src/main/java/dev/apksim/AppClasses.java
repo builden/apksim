@@ -341,18 +341,20 @@ final class AppClasses {
     ClassCache.trimRunTime();
   }
 
-  /** Waits briefly for any in-flight background DEX cache writes before the process halts. */
-  static boolean flushDexCache() {
+  /** Waits briefly before halt. Only an explicit prepare needs the error, or null if all writes finished. */
+  static String flushDexCache() {
     long deadline = System.nanoTime() + 1_500_000_000L;
     while (DEX_PENDING.get() > 0 && System.nanoTime() < deadline) {
       try {
         Thread.sleep(5);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        return false;
+        return "interrupted while waiting for DEX cache writes";
       }
     }
-    return DEX_PENDING.get() == 0 && !dexWriteFailed;
+    boolean pending = DEX_PENDING.get() > 0;
+    if (dexWriteFailed) return "could not save the DEX cache";
+    return pending ? "timed out waiting for DEX cache writes" : null;
   }
 
   private static void enqueueDexWrite(Path file, ByteBuffer buf) {

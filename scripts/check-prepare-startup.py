@@ -80,11 +80,12 @@ def write_update(path):
 
 def check(out):
     profile = out / "recorded startup-prof.txt"
-    profile.write_text(f"# recorded classes\nL{PKG.replace('.', '/')}/Main;\n"
-                       f"L{PKG.replace('.', '/')}/Main;\nSL{PKG.replace('.', '/')}/OtherActivity;->onCreate()V\n"
+    main = f"L{PKG.replace('.', '/')}/Main;"
+    profile.write_text(f"# recorded classes\nHSP{main}\nP{main}\n"
+                       f"S{main}->onCreate()V\nH{main}->getTitle()Ljava/lang/String;\nX{main}\n[{main}\n"
                        "Lother/package/Unrelated;\n")
     profiled = out / "profiled"
-    output = ready(profiled, APP, "--prepare-profile", profile)
+    output = ready(profiled, APP, "--prepare-profile", os.path.relpath(profile))
     assert "1 of 1 startup classes ready" in output, output
     assert "profile matched 2 of 3 class rules" in output, output
     assert "prepare-enter" not in output and "prepare-classes-flushed" not in output, output

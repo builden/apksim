@@ -275,7 +275,8 @@ A4, 2026-12-13, ~147 MB on `v0.88.0`, ~350 MB before 2026-11-14).
   launcher's `+` and a length test for `APKSIM_RESTART`.
 - An instance from a standby has the standby's environment and PID, not the launcher's: `scripts/ctl.py` reads the
   APK from `work/tmp/<pid>/launch.info`. Resolve paths from commands with `Storage.absolute`, not
-  `Path.toAbsolutePath` (the JDK fixes that at JVM start).
+  `Path.toAbsolutePath` (the JDK fixes that at JVM start). The cold-only `--prepare-profile` also resolves its file
+  against the launch directory this way. The file must be readable within the sandbox.
 - `-Dapksim.timing=verbose` prints finer startup marks (app info, classes, sandbox, application state, host setup),
   each with the process's CPU time so far (all threads) and the marking thread's own account: its CPU time, and the
   time it was blocked on monitors and waiting (parked, `Object.wait`, sleeping) since the first verbose mark. Wall

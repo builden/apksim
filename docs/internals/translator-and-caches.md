@@ -102,9 +102,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `apksim --prepare-startup APP.apk` builds the APK cache and partial class packs without running app code.
   It uses compatible load hints for that package and any class rules in
   [`--prepare-profile FILE`](../baseline-profile.md#preparing-the-recorded-classes), resolved against the current
-  DEX files. It leaves the load hints alone. With neither, it fills only the APK cache. An explicit profile with
+  DEX files. It accepts class lines with flags retained by profile merging and ignores method and array rules.
+  It leaves the load hints alone. With neither, it fills only the APK cache. An explicit profile with
   no matching classes fails. The default is one worker below 1,024 names, up to two above that threshold
   (`-Dapksim.prepareThreads`). A standalone preparation reports failure if it cannot save the DEX or class cache.
+  It reports an interrupted wait or a DEX write still pending after 1.5 s separately from a failed write.
   The runtime hash (the folder's name) covers what a translation depends on, not the whole of apksim
   (`ClassCache.keyPart`): the entries of `dev/apksim/dex/`, `AppClasses` and `ClassCache` (and their nested classes),
   the stand-ins outside `dev/apksim/` an app's code may call (window extensions, GLES, wearable: what a translation

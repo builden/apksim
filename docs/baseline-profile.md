@@ -83,7 +83,8 @@ profile. Use the profile with the same APK to populate its class cache before a 
 ./apksim --prepare-startup --prepare-profile startup-prof.txt APP.apk
 ```
 
-Preparation uses the class rules in the profile together with compatible startup hints. The saved hints still determine
+Preparation uses the class rules in the profile together with compatible startup hints. It also accepts class rules
+with leading `H`, `S` or `P` flags retained by a profile merge. The saved hints still determine
 what is loaded ahead on launch. The method rules remain available for compiling the Android Baseline Profile.
 The preparation log reports how many class rules match the current APK. On an update, preparation uses the current DEX
 and skips rules for classes that no longer exist. If no class rule in the specified file matches, preparation fails.
