@@ -381,7 +381,7 @@ int nativegl_binds(const char *name) {
 // ---------------------------------------------------------------- windows
 typedef struct Window {
   struct Window *next;
-  int refs;      // under `lock`: a window whose last one is gone is no longer in the list
+  int refs;      // under `lock`: app and EGL references. With none, only an outstanding unlock may use it.
   jobject java;  // global reference to the NativeWindows.Window
   jlong id;      // its number (NativeWindows.id): two references to one Window have the same
   // Under `lock` too, as several threads may each have a reference:
@@ -420,15 +420,15 @@ static WinSurface *surfaces;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int bitmap_bgra = -1;  // whether a Bitmap's bytes run B, G, R, A here (NativeWindows.bgra)
 
-static Window *window_locked(void *p) {
+static Window *window_locked(void *p, int unlocking) {
   Window *w = windows;
   while (w && w != p) w = w->next;
-  return w;
+  return w && (w->refs || unlocking) ? w : NULL;
 }
 
 static Window *window_find(void *p) {
   pthread_mutex_lock(&lock);
-  Window *w = window_locked(p);
+  Window *w = window_locked(p, 0);
   pthread_mutex_unlock(&lock);
   return w;
 }
@@ -524,19 +524,23 @@ static void window_size(Window *w, int *width, int *height) {
   pthread_mutex_unlock(&lock);
 }
 
-// The format of the window's next buffer.
-static int window_format(Window *w) {
-  pthread_mutex_lock(&lock);
-  int set = w->format;
-  pthread_mutex_unlock(&lock);
-  JNIEnv *env = set ? NULL : env_for_call();
-  if (!env) return set ? set : WINDOW_FORMAT_RGBA_8888;
+static int default_format(Window *w) {
+  JNIEnv *env = env_for_call();
+  if (!env) return WINDOW_FORMAT_RGBA_8888;
   jthrowable app = hold(env);
   jvalue a[1] = {{.l = w->java}};
   int format = (*env)->CallStaticIntMethodA(env, helper, m_format, a);
   if (threw(env, "ANativeWindow")) format = WINDOW_FORMAT_RGBA_8888;
   let_go(env, app);
   return format;
+}
+
+// The format of the window's next buffer.
+static int window_format(Window *w) {
+  pthread_mutex_lock(&lock);
+  int set = w->format;
+  pthread_mutex_unlock(&lock);
+  return set ? set : default_format(w);
 }
 
 // Whether the view that shows the window ignores its pixels' alpha.
@@ -572,7 +576,7 @@ static Window *w_from_surface(JNIEnv *env, jobject surface) {
     w->refs = 1;
     threw(env, "ANativeWindow_fromSurface");
     pthread_mutex_lock(&lock);
-    for (same = windows; same && same->id != w->id;) same = same->next;
+    for (same = windows; same && (!same->refs || same->id != w->id);) same = same->next;
     if (same) {
       same->refs++;
     } else {
@@ -598,7 +602,7 @@ static Window *w_from_surface(JNIEnv *env, jobject surface) {
 // Another reference to the window [p] is, or NULL when it is none.
 static Window *window_use(void *p) {
   pthread_mutex_lock(&lock);
-  Window *w = window_locked(p);
+  Window *w = window_locked(p, 0);
   if (w) w->refs++;
   pthread_mutex_unlock(&lock);
   return w;
@@ -606,11 +610,16 @@ static Window *window_use(void *p) {
 
 static void w_acquire(Window *w) { window_use(w); }
 
-static void w_release(Window *w) {
+// The last reference and the software buffer can go away in either order.
+static void w_done(Window *w, int unlock) {
   pthread_mutex_lock(&lock);
   Window **l = &windows;
   while (*l && *l != w) l = &(*l)->next;
-  int last = *l && !--w->refs;
+  if (*l) {
+    if (unlock) w->state = W_FREE;
+    else if (w->refs) w->refs--;
+  }
+  int last = *l && !w->refs && w->state == W_FREE;
   if (last) *l = w->next;
   pthread_mutex_unlock(&lock);
   if (!last) return;
@@ -628,6 +637,8 @@ static void w_release(Window *w) {
   free(w->posted);
   free(w);
 }
+
+static void w_release(Window *w) { w_done(w, 0); }
 
 static int32_t w_width(Window *w) {
   int width, height;
@@ -651,10 +662,17 @@ static int fits_buffer(int width, int height, int format) {
 }
 
 static int32_t w_set_geometry(Window *w, int32_t width, int32_t height, int32_t format) {
-  if (width < 0 || height < 0 || (width == 0) != (height == 0) || !fits_buffer(width, height, format)) return -EINVAL;
+  if (width < 0 || height < 0 || (width == 0) != (height == 0)) return -EINVAL;
   if (format && format != WINDOW_FORMAT_RGBA_8888 && format != WINDOW_FORMAT_RGBX_8888 && format != WINDOW_FORMAT_RGB_565) return -EINVAL;
+  if (!fits_buffer(width, height, format)) {
+    // Format 0 restores the Surface's own format. Only a large 565 buffer can fit when a 32-bit one cannot.
+    if (format || !fits_buffer(width, height, WINDOW_FORMAT_RGB_565) || !window_use(w)) return -EINVAL;
+    int actual = default_format(w);
+    w_release(w);
+    if (actual != WINDOW_FORMAT_RGB_565) return -EINVAL;
+  }
   pthread_mutex_lock(&lock);
-  if (!window_locked(w)) {
+  if (!window_locked(w, 0)) {
     pthread_mutex_unlock(&lock);
     return -EINVAL;
   }
@@ -671,24 +689,16 @@ static int32_t w_set_geometry(Window *w, int32_t width, int32_t height, int32_t 
   return 0;
 }
 
-// The lock owns a reference until unlockAndPost, even when the app releases its last one in between.
+// A released window can still drop its locked buffer but cannot be opened again.
 static int w_begin(Window *w, int from) {
   pthread_mutex_lock(&lock);
   int result = -EINVAL;
-  if (window_locked(w) && w->state == from) {
+  if (window_locked(w, from == W_LOCKED) && w->state == from) {
     w->state = W_BUSY;
-    if (from == W_FREE) w->refs++;
-    result = w->refs == 1 ? -ENODEV : 0;
+    result = w->refs ? 0 : -ENODEV;
   }
   pthread_mutex_unlock(&lock);
   return result;
-}
-
-static void w_end(Window *w, int state) {
-  pthread_mutex_lock(&lock);
-  w->state = state;
-  pthread_mutex_unlock(&lock);
-  if (state == W_FREE) w_release(w);
 }
 
 static int32_t w_take(Window *w, WindowBuffer *out, void *dirty) {
@@ -734,7 +744,12 @@ static int32_t w_take(Window *w, WindowBuffer *out, void *dirty) {
 static int32_t w_lock(Window *w, WindowBuffer *out, void *dirty) {
   if (!out || w_begin(w, W_FREE)) return -EINVAL;
   int32_t r = w_take(w, out, dirty);
-  w_end(w, r ? W_FREE : W_LOCKED);
+  if (r) w_done(w, 1);
+  else {
+    pthread_mutex_lock(&lock);
+    w->state = W_LOCKED;
+    pthread_mutex_unlock(&lock);
+  }
   return r;
 }
 
@@ -782,7 +797,7 @@ static int32_t w_unlock_and_post(Window *w) {
     r = env ? w_post(env, w) : -EINVAL;
     let_go(env, app);
   }
-  w_end(w, W_FREE);
+  w_done(w, 1);
   return r;
 }
 

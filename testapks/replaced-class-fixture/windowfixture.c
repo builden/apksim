@@ -85,7 +85,14 @@ JNIEXPORT jlong JNICALL Java_dev_apksim_replacedfixture_NativeWindowActivity_ren
   if (replacement) {
     if (ANativeWindow_lock(window, &buffer, NULL)) return fail(env, "could not lock the last frame");
     ANativeWindow_release(window);
+    ANativeWindow *again = ANativeWindow_fromSurface(env, surface);
+    if (!again || again == window) return fail(env, "reopening the surface revived an abandoned buffer");
     if (ANativeWindow_unlockAndPost(window) != -ENODEV) return fail(env, "lost the lock after the last release");
+    int default_width = ANativeWindow_getFormat(again) == WINDOW_FORMAT_RGB_565 ? 8192 : 4096;
+    if (ANativeWindow_setBuffersGeometry(again, default_width, 4096, 0) ||
+        ANativeWindow_setBuffersGeometry(again, default_width, 4097, 0) != -EINVAL)
+      return fail(env, "buffer size ignored the surface format");
+    ANativeWindow_release(again);
     return 0;
   }
   if (ANativeWindow_lock(window, &buffer, NULL) != 0) return fail(env, "second frame could not be locked");

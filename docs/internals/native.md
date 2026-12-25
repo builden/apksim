@@ -913,9 +913,11 @@ native code (issues 899 and 1010), which makes its context and draws into a view
 - *Windows*: an `ANativeWindow` is a counted handle on a Java `Surface`, with the size of its view, its fixed size or `setBuffersGeometry`'s, and the format of the SurfaceView's holder (RGB_565 unless it was given one) or of its ImageReader until `setBuffersGeometry` or an EGL surface on it (its config's) sets another.
   One Surface is one window while a reference is held (`NativeWindows.open`, `Window.id`): the same pointer, and a size or format set through one reference is the other's, until the last EGL surface on it has ended (AOSP's `Surface::disconnect`; a device has one EGL surface on a window at most,
   here a second may be made while the first one's frame is still being shown). One thread at a time has its software buffer, from `ANativeWindow_lock` to the end of `unlockAndPost`.
-  That lock keeps the memory alive. If the app releases its last reference first, the post discards the frame and returns
-  `-ENODEV`. Geometry changes reject unsupported formats, a single zero dimension, sides over 16,384 and buffers over
-  64 MiB. The size limit also applies at lock time when the view supplies the size.
+  That lock keeps the memory alive. Once both the app and EGL have released their references, the post discards
+  the frame and returns `-ENODEV`, even if the same Surface has since been opened again. Geometry changes reject
+  unsupported formats, a single zero dimension, sides over 16,384 and application pixel buffers over 64 MiB.
+  The size limit also applies at lock time when the view supplies the size. The separate RGBA copy for posting can
+  cost another 128 MiB for a full 64 MiB RGB_565 buffer.
   `ANativeWindow_lock` gives memory of ours (RGBA, RGBX, 565) and `unlockAndPost` a picture to the view (`VideoSurfaces`, as a decoded video frame), so `shot`, recordings
   and streams have it. No GLES library is needed for these. The picture is one that nobody reads (rendering.md "Window surfaces").
 - *Opaque means opaque*: an RGBX buffer, and any frame for an opaque SurfaceView or TextureView (the default for both), is handed over with its alpha
