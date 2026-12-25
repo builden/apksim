@@ -37,6 +37,16 @@ HTTP/1.1, so it offers no ALPN (a client that offers `h2` alone keeps it: "HTTP/
 closes the direct connections to its host so the app's next request meets it, and removing it closes the engine's so
 the app is back on its own connections.
 
+### Pages in a WebView
+
+On a Mac a WebView's web pages go the same way as the app's own requests: recorded, replayed, shaped, taken offline, sent to
+a fixture server and shown in the inspector, for the page, what is in it, `fetch` and WebSockets. With `--no-network` a page
+reaches what the options map or replay (an address in digits too, unless it is this Mac's own), and `http://localhost`. Four things differ. What the app answers itself (`shouldInterceptRequest`) never becomes an exchange. This Mac's own addresses
+(`http://127.0.0.1:PORT`, its LAN address) are reached directly, so a page from there is not recorded or shaped; give a
+local server a name with `--network-host` for that. Hosts that browsers know as https-only from a built-in list (`github.com`,
+every `.dev` name and many more) take only their own certificate, so their exchanges are not recorded. And a page's certificate is
+checked by apksim, not by the app's `network_security_config` ([what a WebView does](https://apksim.dev/latest/limitations/#webview-pages)).
+
 ### HTTP/2 clients
 
 A client that speaks HTTP/2 alone (gRPC, OkHttp with prior knowledge; over TLS or in the clear) to a host a rule concerns
@@ -73,7 +83,8 @@ a patch of a gRPC message. Clients that offer HTTP/1.1 too are still read as HTT
                              compiled into the app (repeatable, comma-separated; IPv6 as [::1] or [::1]:8443)
 --network-trust FILE         also trust this PEM/DER certificate on the way out (recording against a local HTTPS
                              server with a self-signed certificate): a server the app's own TLS refuses is let
-                             through only if its chain holds, or was issued by, one of these, and that is logged
+                             through only if its chain holds, or was issued by, one of these, and that is logged;
+                             the app's native TLS code (Dart's, curl's) finds it among the system's roots
                              On `apksim serve` and `apksim beam` both are per-app launch options (issue 429): `--network-host`
                              only to an address the operator listed (`serve --network-host-allow ADDR[:PORT]`) or the
                              Mac's owner did (`apksim beam config allow-host ADDR[:PORT]`), and `--network-trust

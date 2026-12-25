@@ -54,10 +54,36 @@ same names, with each phone's punch-hole camera reported to the app as its displ
 **Watches** (`watch`, `watch-small`, `watch-large`):
 
 - **What the app sees:** `isScreenRound`, watch UI mode and `android.hardware.type.watch`.
+    `WearableButtons` (Wear Input) reports two buttons on every watch: `STEM_PRIMARY`, the crown, at three o'clock, and
+    `STEM_1` at four.
 - **Input:** the wheel is the crown (rotary input; `rotary N`), and `key STEM_1`, `STEM_2` and `STEM_PRIMARY` are
-    the buttons.
-- **Ambient mode:** `ambient on|off` enters it through a stand-in `com.google.android.wearable` library.
-- **Shape:** `serve` streams the frame with the corners cleared; the Mac window shows a square.
+    the buttons. Positive `rotary N` scrolls down, negative scrolls up. Apps can query the crown through
+    `InputDevice` and read its `AXIS_SCROLL` range. Use `rotary 1 4 30` for four turns at least 30 ms apart
+    (default interval 20 ms; two minutes at most in all).
+- **Ambient mode:** `ambient on|off` (`ambient on burnin lowbit` for a display that asks for burn-in protection or low-bit drawing) enters it through a stand-in `com.google.android.wearable` library and Wear Compose's `rememberAmbientModeManager()`.
+- **Health Services:** `MeasureClient` works, and measures the heart rate that `sensor heart-rate 72` sets
+    (`off`: no reading). `sensor worn no` takes the watch off the wrist: the off-body sensor
+    (`TYPE_LOW_LATENCY_OFFBODY_DETECT`) reports it, and the heart rate stops until `sensor worn yes`.
+    `ExerciseClient` tracks a workout with steps from `sensor steps +N`, distance from `location run` or
+    `whs distance METRES`, and calories from `whs calories KCAL`; `whs` prints it.
+    `whs speed 2.5`, `whs cadence 160`, `whs elevation 47` and `whs vo2max 48` set what it reads. `whs auto-pause` and
+    `whs auto-resume` stop and continue it as the watch does, and `whs other-app running` is a workout in another app. `whs lacks heart-rate gps` is
+    a watch without those sensors (`nothing` gives them back). `whs heart-rate off-body` is one that Health Services
+    alone takes for not worn, and `whs gps no-gnss` one without a satellite fix (`auto` ends either).
+    `PassiveMonitoringClient` tells a callback or a listener service the same values, floors (`whs floors N`), the day's
+    totals and daily goals, and whether the wearer exercises, sleeps (`whs asleep`) or fell (`whs fall`).
+- **Steps and goal:** `watch` says whether the watch is worn, the heart rate, the steps and the step goal, and `watch step-goal 8000` sets the goal (10000 at launch).
+- **Weather:** a client of Wear OS's weather provider gets a fixed fair day. `watch weather rain temp 8` changes it, `watch weather hour 3 snow` and
+    `watch weather day 1 cloudy high 12 low 5` set the forecast, and `watch weather off` answers that there is none. Nothing is fetched.
+- **Tiles** (from a source checkout, after `scripts/build-tile-host.sh`): `tile list` names the app's tiles and `tile show COMPONENT` draws one as a watch does. Taps, screenshots and `nodes` work on it, and an activity it opens goes above it. `tile` says whether it is shown or why not, `tile refresh` asks for it again, `tile remove` takes it away as the user can. Start with `--no-activity` to run the tile alone.
+- **Watch face and apps:** with `--launcher`, `home`, Back on the last screen and the crown's button lead to a watch face and a list of
+    the app's launcher activities, which can be tapped, scrolled and read as any screen. `key STEM_PRIMARY` then goes to the
+    system rather than the app. `launcher` says what is in front (`app`, `face`, `apps`) and `launcher face|apps` goes there.
+    The face shows the time only: there are no notifications or tiles on it yet.
+- **Shape:** On round watches, `shot watch.png` and first-frame `--shot watch.png` save a PNG with transparent
+    corners, using the same circle as `serve`. Use `shot --raw watch.png` to keep the full rectangular frame
+    for existing screenshot baselines (`snapshot.py --raw`, or `"raw": true` in its spec, does so for
+    [screenshot tests](screenshot-tests.md)). The Mac window stays square.
 
 Density is 2 (xhdpi) unless given (the named phones and folds have their own). You can also switch devices while the app runs, from the Device menu or with the
 `device` command.
@@ -75,13 +101,21 @@ apksim compat --json app.apk
 The report lists the package, SDK levels, available native ABIs and the host ABI inferred from Python.
 Read each finding as a prediction for the path that uses that feature.
 
-- **Supported** means that particular check passed. For example, the APK has libraries for this CPU.
+- **Supported** means that particular check passed. For example, the APK has libraries for this CPU. For Flutter and
+  other native code that draws with OpenGL ES, the report on a Mac says which library this Mac has for it (`glesLibrary` in the JSON).
 - **Partial** covers simulated hardware and limits such as network traffic the recorder cannot see. Camera,
   BLE and biometrics findings include the relevant controls. Cronet and Ktor CIO bypass the network tap.
   Bundled SQLite bypasses framework SQL recording. A Play Services or WebView reference may come from
-  unused library code. An unresolved function import can let the library load but fail when called.
-- **Likely blocker** covers a missing ABI, a required native library absent for this ABI, or an incomplete
-  split set. On Mac, if writable data shares a 16 KB page with code, rebuild for 16 KB pages. The experimental
+  unused library code. An unresolved function import can let the library load but fail when called. An
+  enabled activity that is, or extends, `android.app.NativeActivity` gets lifecycle callbacks, window buffers
+  and touch events. Key events through the input queue, soft input requests and Vulkan are unsupported.
+  The report lists library and import failures separately.
+  Components explicitly disabled with `android:enabled="false"` (or a disabled application) are ignored
+  (resource-valued flags are not resolved).
+  A library that uses Vulkan, which apksim does not have, is named: apps that fall back to OpenGL ES or the CPU run.
+- **Likely blocker** covers a Flutter app on a Mac without that library ([`apksim gles install`](installation.md#flutter-apps-on-a-mac)
+  gets it), a missing ABI, a required native library absent for this ABI, or an incomplete split set. On Mac, if
+  writable data shares a 16 KB page with code, rebuild for 16 KB pages. The experimental
   `--move-shared-data` option may help. Linux does not enforce this Mac restriction.
 
 JSON includes `findings` with `status`, `check` and `message`, the exact framework method signatures in
@@ -89,8 +123,7 @@ JSON includes `findings` with `status`, `check` and `message`, the exact framewo
 `sharedCodeData16k` separately. The loader can accept a 4 KB library when only read-only data will share
 a code page. These checks concern ELF segments. They do not check the APK's ZIP alignment.
 `missingDependencies` lists required libraries (`DT_NEEDED`) absent from both the host ABI's APK directory
-and the loader's system library list. `missingImports` lists unresolved strong imports, including native EGL,
-GLES and OpenSL ES calls. An unreadable library has an `error` instead.
+and the loader's system library list. `missingImports` lists unresolved strong imports, including OpenSL ES calls. An unreadable library has an `error` instead.
 
 The scanner reads manifest declarations and DEX references, including unused dependencies. It can miss
 renamed classes, reflection, dynamically loaded code and imports resolved at run time. It assumes the APK's
@@ -103,8 +136,8 @@ or usage exits 2. The separate `compat` control command reports compatibility ga
 APKMirror `.apkm` (not an encrypted one) or a folder of APKs (a base and its splits). The base and its language,
 density, ABI and feature splits run as one app: each split's resources, the ABI split's native libraries and the
 feature splits' code. Splits for another ABI are left out, and every language and density split is kept, so changing
-the locale or the device finds their resources. `adb install-multiple` of the same set is accepted ([adb
-device](adb-device.md)).
+the locale or the device finds their resources. `adb install-multiple` of the same set succeeds without restarting the
+app, and another build of the app or another set of its splits restarts it with those ([adb device](adb-device.md)).
 
 ```bash
 apksim app.apks                # bundletool build-apks --bundle=app.aab --output=app.apks
@@ -129,6 +162,7 @@ Finder (opt-in). Details: [saved options](https://github.com/aglose/apksim/blob/
 |---|---|
 | `--activity PKG/.Act\|.Act\|CLASS` | Start this activity instead of the manifest's first launcher one, as `am start -n` would |
 | `--no-activity` | Start the app's process with no activity: what an app of services alone runs as |
+| `--launcher` | On a watch, leaving the app shows a watch face and the list of its apps (no effect on other devices) |
 | `--peer OTHER.apk` | Another app on this app's device, in its PackageManager from its first line (repeatable) |
 | `--engine apksim\|droidsim` | `droidsim` runs the app in the simulator of Google's Android CLI, which you install yourself, with the options and control commands it has an equivalent for ([Google's droidsim as the engine](droidsim-engine.md)) |
 | `--no-relaunch-on-exit` | An app that restarts its own process ends the instance instead of being launched again ([App restarts](restart.md)) |
@@ -213,7 +247,7 @@ at all. The app runs and renders the same in each; click the Dock icon to bring 
 | Option | Effect |
 |---|---|
 | `--permissions ask\|grant\|deny` | Runtime permission prompts; `grant` is like `adb install -g`, in test runs too (`instrument.py --grant-permissions`) |
-| `--biometrics enrolled\|auto` | Start with a fingerprint enrolled (`auto` also answers every `BiometricPrompt` with a match, for headless walks and tests) |
+| `--biometrics enrolled\|auto` | Start with a fingerprint enrolled, and so with a secure screen lock (`auto` also answers every `BiometricPrompt` with a match, for headless walks and tests) |
 | `--soft-keyboard` | Draw a soft keyboard for text fields, with real IME insets |
 | `--status-bar on\|off`, `--nav-bar gesture\|buttons\|off` | Whether the device has a status bar and a navigation bar, gestures (a 24 dp bar with a handle) or three buttons (a 48 dp bar with Back, Home and Recents, which take the touches on it) (default: phone, foldable and tablet have both, with gestures; desktop and TV neither). A bar that is off is not drawn and gives the app no inset |
 | `--fresh` | Erase the app's data first, with the data slot's `/sdcard` and Settings values: a new device with the app just installed |
@@ -264,6 +298,7 @@ is allowed in `serve` catalog lines and URL adds, and in beam.
 | `--serial VALUE` | `Build.getSerial()` and `Build.SERIAL`. By default 16 letters and digits, the same every launch of one data slot (and in test runs), not Robolectric's `unknown` |
 | `--feature NAME[=false]` | A system feature that `PackageManager.hasSystemFeature` reports; `=false` takes one away. Repeatable |
 | `--camera off\|fake\|fake=IMAGE` | Simulated cameras, a back and a front one (default off) |
+| `--mic off\|synthetic\|FILE.wav` | A simulated microphone for `AudioRecord` (default off) |
 | `--bluetooth on\|off` | The Bluetooth adapter at launch (default on, as an emulator boots) |
 | `--wifi on\|off`, `--cellular on\|off` | Wi-Fi (default on) and mobile data (default off) at launch; `network wifi\|cellular on\|off` while it runs |
 | `--wifi-signal DBM\|level:N` | Wi-Fi's signal at launch (-50 dBm by default); `network wifi signal -70` while it runs |
@@ -272,7 +307,7 @@ is allowed in `serve` catalog lines and URL adds, and in beam.
 **`--feature`** names a feature such as `android.hardware.camera.any`, which `pm list features` then lists too.
 `=false` also removes a default. By default the device has what an emulator of its kind lists for what apksim
 simulates: Bluetooth and BLE, Wi-Fi, location, multitouch, a fingerprint sensor and audio output (a TV has leanback
-and no touchscreen), and no camera.
+and no touchscreen), and no camera or microphone.
 
 **`--camera fake`** declares `android.hardware.camera`, `.any` and `.front`, and lists a back camera (id `0`) and
 a front one (`1`) in `CameraManager`.
@@ -281,8 +316,25 @@ a front one (`1`) in `CameraManager`.
     and 640x480. `--camera-sizes WxH[,WxH...]` lists exactly the sizes named instead.
 - **Frames:** opening a camera needs the `CAMERA` permission. Camera2 sessions and CameraX (`Preview`,
     `ImageAnalysis`, `ImageCapture`) get 30 fps frames of a moving test pattern, or of the still `IMAGE`.
+- **Taking a photo with another app:** `ACTION_IMAGE_CAPTURE` (`ActivityResultContracts.TakePicture`) shows a
+    "Take photo / Cancel" dialog over the app and also accepts the `pick` command: `pick` uses the still image at its
+    own size (or the camera's largest size turned to the display), `pick FILE` uses an image and `pick cancel` cancels.
+    Apps that declare `CAMERA` in their manifest without holding it get a `SecurityException`. EXIF orientation is not
+    applied to `pick FILE`, a capture wrapped in `Intent.createChooser` is still cancelled, and recording a video this
+    way is not supported.
 - **While the app runs:** the `camera pattern|image PATH|off` command and Features > Camera switch the source.
     `off` gives black frames, as Android's camera privacy toggle does.
+
+**`--mic`** declares `android.hardware.microphone`, lists a built-in microphone in `AudioManager`, and gives `AudioRecord`
+its input. Your Mac's microphone is never used.
+
+- **Input:** a 16-bit PCM WAV file, heard once from each `startRecording()` and followed by silence, or `synthetic`, a
+    fixed pattern for tests. Reads take as long as the sound they return. On a Mac, keep the file out of `~/Desktop` and
+    `~/Documents`: the sandbox apksim runs in cannot read them.
+- **Recording** needs the `RECORD_AUDIO` permission. 16-bit and float PCM work, at any rate. `MediaRecorder` still
+    writes silence.
+- **While the app runs:** the `mic synthetic|file PATH|off` command switches the input. `off` is silence, as with Android's
+    microphone privacy toggle.
 
 **`--build`** takes fields such as `VERSION.SECURITY_PATCH=2026-10-05`, but not `VERSION.SDK_INT`: the framework
 is API 37. In test runs leave `FINGERPRINT` alone: with a device's, Compose's test rule waits for draw passes that
@@ -294,11 +346,11 @@ never come.
 |---|---|
 | `--timeout SEC`, `--anr-timeout N` | End the run with status 124 after SEC seconds; end it with status 11 and every thread's stack when the main thread does not answer for N seconds (default 5, 0 off). See [Exit Statuses](exit-statuses.md) |
 | `--max-fps N` | At most N frames a second (1-120), not the display's rate |
-| `--video on\|blank\|off` | `blank`: players play at their pace but nothing is decoded or drawn (TextureViews stay empty). `off`: no video decoders are listed, as on a device without them. Launch only for `off` |
-| `--audio on\|mute\|off` | `mute` keeps the timing and plays silence; `off` lists no AAC or MP3 decoders |
+| `--video on\|blank\|off` | `blank`: players play at their pace but nothing is decoded or drawn (TextureViews stay empty). `off`: no video decoders or encoders are listed, as on a device without them. Launch only for `off` |
+| `--audio on\|mute\|off` | `mute` keeps the timing and plays silence; `off` lists no AAC, MP3 or Opus codecs |
 | `--anim-scale N` | The animator duration scale from the start: 0 jumps animations to their end, 10 slows them. In test runs it is set again at each test's setup |
 | `--ui-inspect names,recompositions,attributes` | Turn on parts of the [UI inspection](ui-inspection.md) before the first screen: composables' names and call sites, recomposition counts, views' XML attributes. Without it each is a control command followed by `recreate` |
-| `--gles on\|off` | Offscreen GLES (on in test runs by default; off falls back to Robolectric's stand-ins) |
+| `--gles on\|off` | Java and Kotlin use real OpenGL ES in tests and when a native GL import precedes their first GL call. Use `on` for apps that call Java GL first. Native code can draw and swap on windows made with EGL14. `off` disables native EGL and leaves Java with stand-ins that draw nothing. Real GL draws offscreen and in a `TextureView`, and in running instances also in a `SurfaceView` or `GLSurfaceView` (blank with `--instrument`). The H.264 encoder offers `COLOR_FormatSurface` only with real GL. |
 
 **`--max-fps`** keeps animations at their speed in fewer frames, and the app still sees the display's refresh
 rate. It is the biggest saving for many headless instances: the test app's Shader tab costs about 0.7 of a core at
@@ -370,9 +422,10 @@ and backs the app's current data up first. Look at the plan with `--dry-run` bef
 
 | Option | Effect |
 |---|---|
+| `--plugin FILE.jar` | Load a [trusted local service plugin](https://github.com/aglose/apksim/tree/main/examples/service-plugin) in this process (experimental, repeatable, cold launch). Works with `--instrument`. Only on the local command line, outside saved configs, serve, Beam and MCP |
 | `--instrument TEST.apk` | Run a test APK against the app ([below](instrumented-tests.md)) |
 | `-e KEY VALUE` | An instrumentation argument (`class`, `package`, or any your tests read) |
-| `--realtime-clock` | In test runs, the clock follows real time instead of skipping idle time |
+| `--realtime-clock` | In test runs, the clock follows real time instead of skipping idle time. Needed for an app that asks for frames without end from its start, such as one with a frame-rate monitor |
 | `--precise-waits on\|off\|auto` | With `--realtime-clock`, spin the last part of short waits where the OS wakes sleeps late (VM CI runners); `auto` probes and does nothing on a desktop Mac |
 | `--uia engine\|classic` | In test runs, UiAutomator's idle waits, gesture time and accessibility events decided in-process (`engine`, experimental: docs/uiautomator-engine.md); `classic` is the default |
 | `--start-activities` | In test runs, an activity the app starts comes up, as on a device, instead of only being recorded |
@@ -382,7 +435,9 @@ and backs the app's current data up first. Look at the plan with `--dry-run` bef
 
 **`--mock-maker`** values: `auto` swaps the ART makers a test APK names (mockito-android, dexmaker) for Mockito's
 subclass maker. `keep` leaves the APK's. `subclass` and `inline` force `mock-maker-subclass` and
-`mock-maker-inline`; `inline` needs Byte Buddy's agent and mocks JDK types only, not the APK's translated classes.
+`mock-maker-inline`; `inline` mocks the APK's final classes too, through Byte Buddy's agent, which apksim loads in the
+test process at the first such mock (a Byte Buddy older than the JVM also needs
+`--jvm -Dnet.bytebuddy.experimental=true`). `auto` maps dexmaker's inline maker to the subclass maker as well.
 Any other value is used as given.
 
 ### Screenshot test options
@@ -402,5 +457,7 @@ Any other value is used as given.
 Other commands: `apksim --version`, `apksim --train` (build the startup cache now), and `apksim --stop-standbys`
 (stop this install's warm-launch standbys), and `apksim --prepare [--instrument TEST.apk] APP.apk` (fill the APKs'
 caches, such as translated classes, as their first run would, running none of their code; `instrument.py` does it by itself
-before tests run in several processes). Environment variables and the switches `--jvm` takes are in the
+before tests run in several processes). `apksim --prepare-startup [--prepare-profile FILE] APP.apk` prepares the
+APK cache and just the classes from compatible startup hints and an optional
+[recorded profile](baseline-profile.md#preparing-the-recorded-classes). Environment variables and the switches `--jvm` takes are in the
 [configuration reference](configuration-reference.md).

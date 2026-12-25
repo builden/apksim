@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -15,6 +16,8 @@ import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
+import java.security.NoSuchProviderException;
+import java.security.Principal;
 import java.security.PrivateKey;
 import java.security.PublicKey;
 import java.security.SecureRandom;
@@ -29,6 +32,9 @@ import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 /**
  * The certificate authority of a device session's network inspector (issue 707, docs/beam.md "The inspector on a
@@ -72,6 +78,25 @@ public final class DeviceCa {
     }
   }
 
+  /** A CA for one run, never on disk nor in a keychain: {@link PageProxy}'s, whose one client is told its leaves' key. */
+  public static DeviceCa inMemory() throws IOException {
+    try {
+      KeyPair kp = keys();
+      X509Certificate c = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(selfSigned("apksim page CA ", kp)));
+      return new DeviceCa(c, kp.getPrivate());
+    } catch (GeneralSecurityException e) {
+      throw new IOException("no certificates can be made for pages: " + e.getMessage(), e);
+    }
+  }
+
+  private static byte[] selfSigned(String called, KeyPair kp) throws GeneralSecurityException {
+    byte[] id = new byte[4];
+    new SecureRandom().nextBytes(id);
+    byte[] name = name(called + java.util.HexFormat.of().formatHex(id));
+    Instant now = Instant.now();
+    return certificate(name, name, kp.getPublic(), kp.getPublic(), kp.getPrivate(), now.minusSeconds(86_400), now.plusSeconds(10L * 365 * 86_400), true, null);
+  }
+
   private static synchronized void create(Path dir, Path crt, Path p8) throws IOException, GeneralSecurityException {
     Files.createDirectories(dir);
     try {
@@ -80,12 +105,8 @@ public final class DeviceCa {
       // a file system without them
     }
     KeyPair kp = keys();
-    byte[] id = new byte[4];
-    new SecureRandom().nextBytes(id);
     // The name a person sees in the device's list of user certificates; the random part tells two Macs' CAs apart.
-    byte[] name = name("apksim inspector CA " + java.util.HexFormat.of().formatHex(id));
-    Instant now = Instant.now();
-    byte[] der = certificate(name, name, kp.getPublic(), kp.getPublic(), kp.getPrivate(), now.minusSeconds(86_400), now.plusSeconds(10L * 365 * 86_400), true, null);
+    byte[] der = selfSigned("apksim inspector CA ", kp);
     Path tk = Files.createTempFile(dir, "ca", ".p8.tmp"), tc = Files.createTempFile(dir, "ca", ".crt.tmp");
     try {
       try {
@@ -123,7 +144,7 @@ public final class DeviceCa {
     }
   }
 
-  static String pem(byte[] der) {
+  public static String pem(byte[] der) {
     return "-----BEGIN CERTIFICATE-----\n" + Base64.getMimeEncoder(64, new byte[] {'\n'}).encodeToString(der) + "\n-----END CERTIFICATE-----\n";
   }
 
@@ -132,6 +153,11 @@ public final class DeviceCa {
    * hash, the first four bytes of the MD5 of the subject's DER, read little-endian.
    */
   public String subjectHashOld() {
+    return subjectHashOld(cert);
+  }
+
+  /** The same for any certificate: what the system's own are named by too (DevicePaths.cacerts). */
+  public static String subjectHashOld(X509Certificate cert) {
     try {
       byte[] d = MessageDigest.getInstance("MD5").digest(cert.getSubjectX500Principal().getEncoded());
       return String.format("%02x%02x%02x%02x", d[3] & 0xff, d[2] & 0xff, d[1] & 0xff, d[0] & 0xff);
@@ -153,6 +179,23 @@ public final class DeviceCa {
     return leafKeys.getPrivate();
   }
 
+  /** The key in every leaf of this CA (one pair for all of them): what tells its leaves from a server's certificate. */
+  public PublicKey leafPublicKey() {
+    return leafKeys.getPublic();
+  }
+
+  /** TLS for the server's side of a connection, with a leaf for the name `names` has for its socket. */
+  SSLContext serving(Map<Socket, String> names) throws GeneralSecurityException {
+    SSLContext ctx;
+    try {
+      ctx = SSLContext.getInstance("TLS", "SunJSSE");  // the JDK's own: an app may put a provider of its own first
+    } catch (NoSuchProviderException e) {
+      ctx = SSLContext.getInstance("TLS");
+    }
+    ctx.init(new KeyManager[] {new Keys(names)}, null, null);
+    return ctx;
+  }
+
   /** A certificate for `host` (a DNS name or an address literal), issued by this CA; one per host, kept. */
   X509Certificate leaf(String host) throws GeneralSecurityException {
     X509Certificate have = leaves.get(host);
@@ -165,6 +208,49 @@ public final class DeviceCa {
     X509Certificate c = (X509Certificate) CertificateFactory.getInstance("X.509").generateCertificate(new ByteArrayInputStream(der));
     leaves.put(host, c);
     return c;
+  }
+
+  /** The server side's key: one EC key, and a certificate for whatever name the connection asked for. */
+  private final class Keys extends X509ExtendedKeyManager {
+    private final Map<Socket, String> names;
+
+    Keys(Map<Socket, String> names) {
+      this.names = names;
+    }
+
+    @Override
+    public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket) {
+      return "EC".equals(keyType) ? names.get(socket) : null;
+    }
+
+    @Override
+    public X509Certificate[] getCertificateChain(String alias) {
+      try {
+        return new X509Certificate[] {leaf(alias), cert};
+      } catch (GeneralSecurityException e) {
+        return null;
+      }
+    }
+
+    @Override
+    public PrivateKey getPrivateKey(String alias) {
+      return leafKey();
+    }
+
+    @Override
+    public String[] getServerAliases(String keyType, Principal[] issuers) {
+      return null;
+    }
+
+    @Override
+    public String[] getClientAliases(String keyType, Principal[] issuers) {
+      return null;
+    }
+
+    @Override
+    public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket) {
+      return null;
+    }
   }
 
   // ------------------------------------------------------------------ DER

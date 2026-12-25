@@ -32,18 +32,22 @@ public final class NativeWindowActivity extends Activity {
         drawn = true;
         int color = replacement ? Color.BLUE : Color.RED;
         long window = render(holder.getSurface(), width, height, color, replacement);
-        assertColor(view, color);
-        if (replacement) {
-          checkDetached(detached);
-          assertColor(view, Color.BLUE);
-          Say.line("native window posted RGB 565 after replacement and discarded the old buffer");
-          // Give the compositor an animation frame before the activity closes.
-          view.postOnAnimation(() -> view.postOnAnimation(NativeWindowActivity.this::finishAndRemoveTask));
-        } else {
-          detached = window;
-          Say.line("native window posted RGBX and restored the view geometry");
-          view.post(() -> show(true));
-        }
+        // A posted buffer reaches its view at the next vsync.
+        view.postOnAnimation(() -> {
+          assertColor(view, color);
+          if (replacement) {
+            checkDetached(detached);
+            view.postOnAnimation(() -> {
+              assertColor(view, Color.BLUE);
+              Say.line("native window posted RGB 565 after replacement and discarded the old buffer");
+              finishAndRemoveTask();
+            });
+          } else {
+            detached = window;
+            Say.line("native window posted RGBX and restored the view geometry");
+            view.post(() -> show(true));
+          }
+        });
       }
     });
     setContentView(view);

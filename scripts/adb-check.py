@@ -5,22 +5,38 @@ result data, `adb forward` to the server's local socket, requests that read the 
 then finish and uninstall. The server is the test app project's `uiserver` module.
 
   scripts/adb-check.py SERIAL UISERVER_APK [APP_APK]      (SERIAL: localhost:PORT, an instance started with --adb PORT)
+  scripts/adb-check.py --log FILE                         (then, that instance's log: what the injected events left there)
+  scripts/adb-check.py --update APP_APK UISERVER_APK [SERIAL]      (installs of another build, on SERIAL or instances of its own)
 
 Runs against the test app (phone device): it opens the Home tab, reads it with `uiautomator dump` (to /sdcard and to
-/dev/tty, full and --compressed), taps the FAB, then presses and holds it with `input swipe`; then `pm list features`
+/dev/tty, full and --compressed), taps the FAB, then presses and holds it with `input swipe`; then types into
+`apksim://edittext` with injected keys; then `pm list features`
 and `svc bluetooth disable|enable` on the app's apksim://bluetooth screen; then opens dialogs from `apksim://dialogs` and
-checks which windows UiAutomation, `uiautomator dump --windows` and `nodes` report. With APP_APK (the APK the instance
-runs), `adb install -g` of it grants its runtime permissions, pushed or in an install session, and a plain install does not. Exits non-zero with the reason on the
+checks which windows UiAutomation, `uiautomator dump --windows` and `nodes` report; and opens its `apksim-qa://` links with
+`open`, `restart` and `am start` (deep_links); and sets and reads its App Links with `pm` (app_links). With APP_APK (the
+APK the instance runs), `adb install -g` of it grants its runtime permissions, pushed or in an install session, and a plain install does not. Exits non-zero with the reason on the
 first failure. adb comes from PATH, or $ADB.
+
+--update: `adb install -r` of another build of the running app (the same content and key, another file) puts that build in
+place (issue 1143): Success once it is loaded, on the same connection, with the app's data and permissions, the
+instrumentation installed beside it, MY_PACKAGE_REPLACED, a following logcat and an open shell that go on, and `am start` as
+Expo and Android Studio send it. Also `am force-stop` of the app and a start after it, before and after an update. Without SERIAL: that on a cold launch, one from a standby (on a Mac) and one with `--adb
+emulator`, then on an unsigned build what a device refuses (a downgrade without -d, another signature, -R), the app's own
+restart after an update, the launched file left as it was, `--no-relaunch-on-exit`, where `am force-stop` cannot stop the app, a build that crashes as it starts
+(installed, and the instance ends) and, on a Mac, a restart that fails (the client hears why, and all goes on).
 """
+import atexit
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
+import zlib
 import time
 import xml.etree.ElementTree as ET
 
@@ -41,8 +57,13 @@ def adb(serial, *args, check=True):
     return out
 
 
+LOG = None  # an instance's own (--update)
+
+
 def fail(why):
     print(f"adb check FAILED: {why}", file=sys.stderr)
+    if LOG:
+        print("the instance's log ends:\n" + "".join(open(LOG).readlines()[-25:]), file=sys.stderr)
     sys.exit(1)
 
 
@@ -60,6 +81,206 @@ def request(port, line):
         return f.readline().strip()
 
 
+def over_descriptor(port):
+    """The server goes on over the client's file descriptor: Os.recvfrom says EAGAIN and Os.poll times out while nothing
+    has come, then a line is read and answered with Os.recvfrom and Os.sendto, and closing it ends the connection."""
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(b"descriptor\n")
+        f = s.makefile("r", encoding="utf-8")
+        if f.readline() != "ok\n":
+            fail("descriptor was not answered")
+        first = f.readline()
+        if first != "EAGAIN 0\n":
+            fail(f"an empty local socket's descriptor said {first!r}, not EAGAIN from recvfrom and 0 from poll")
+        text = "abc " * 5000  # more than one read
+        s.sendall((text + "\n").encode())
+        back = f.readline()
+        if back != text.upper() + "\n":
+            fail(f"over the descriptor {len(back)} characters came back of {len(text) + 1}: {back[:40]!r}")
+        if f.readline() != "":
+            fail("the connection stayed open after the server closed it")
+
+
+def socket_pair(port):
+    """What else a server may do with a socket whose descriptor it asked for: close a stream of it, send much or be cut
+    off in it, wait with a timeout, close it in another thread, and use it in an interrupted one; and close a server
+    that waits in accept or poll."""
+    wrong = []
+    # A Mac's send(2) does not say what went before the peer's reset when that comes during the call. That is by chance, a
+    # few times in 100 at first and more often once the server's code is compiled. Linux's does say it: one try is enough.
+    for i in range(500 if sys.platform == "darwin" else 1):
+        said = request(port, "sockets send-part")
+        if said != "ok":
+            wrong.append(f"send-part, try {i + 1}: {said}")
+            break
+    for name in ("stream-close", "send-all", "send-dontwait", "close-while-sending", "read-timeout",
+                 "close-while-reading", "interrupt", "close-while-accepting", "close-while-polling"):
+        said = request(port, f"sockets {name}")
+        if said != "ok":
+            wrong.append(f"{name}: {said}")
+    if wrong:
+        fail("a local socket with a descriptor: " + "; ".join(wrong))
+
+
+def start_server(serial, how="", status=200):
+    """Started as the Android CLI starts its server: in the background, read until it reports it is listening."""
+    proc = subprocess.Popen([ADB, "-s", serial, "shell", f"am instrument -w {how and f'-e how {how} '}{PKG}/.UiServer &"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # readline() blocks, so a server that never reports (or never prints a whole line) is ended by a timer.
+    timer = threading.Timer(60, proc.kill)
+    timer.start()
+    seen = ""
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        seen += line
+        if f"INSTRUMENTATION_STATUS_CODE: {status}" in line:
+            break
+    timer.cancel()
+    # The client goes away, as the CLI's does (the server keeps running); reaped either way.
+    proc.kill()
+    proc.wait(timeout=10)
+    proc.stdout.close()
+    if f"INSTRUMENTATION_STATUS_CODE: {status}" not in seen:
+        fail(f"am instrument never reported status {status}: {seen.strip()}")
+
+
+def stopped_server(serial):
+    """A tool whose server hangs starts over: `am force-stop` of its package, or another `am instrument`, ends the old
+    one with its socket, connections and receivers, as the end of its process does, and leaves the app alone."""
+    info = ("shell", "am", "broadcast", "-a", f"{PKG}.GET_INFO")
+    port = int(adb(serial, "forward", "tcp:0", f"localabstract:{SOCKET}").strip())
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+        s.sendall(b"descriptor\n")
+        f = s.makefile("r", encoding="utf-8")
+        if (f.readline(), f.readline()) != ("ok\n", "EAGAIN 0\n"):
+            fail("descriptor was not answered")
+        out = adb(serial, "shell", "am", "force-stop", PKG)
+        if out.strip():
+            fail(f"am force-stop of an installed instrumentation said: {out.strip()}")
+        s.settimeout(2)  # the server itself would wait 5 s for the line
+        try:
+            left = f.readline()
+        except TimeoutError:
+            fail("a connection to the server stayed open after am force-stop")
+        if left:
+            fail(f"a server that am force-stop ended said {left!r}")
+    adb(serial, "forward", "--remove", f"tcp:{port}")
+    if "socket=" in adb(serial, *info):
+        fail("the server still answers broadcasts after am force-stop")
+    start_server(serial)  # its socket's name is free again
+    start_server(serial)  # and the running one gives way
+    if f'data="version=uiserver-1 socket={SOCKET}"' not in adb(serial, *info):
+        fail("the server started again does not answer")
+
+
+def server_answers(serial):
+    return "socket=" in adb(serial, "shell", "am", "broadcast", "-a", f"{PKG}.GET_INFO")
+
+
+def apps_handler_after(serial, what):
+    """The server logs whose the default uncaught-exception handler is before another one starts, which repairs it."""
+    deadline = time.time() + 5
+    while not (said := re.search(f"default handler after {what}: (.*)", adb(serial, "logcat", "-d"))):
+        if time.time() > deadline:
+            fail(f"the server did not log the default uncaught-exception handler after {what}")
+        time.sleep(0.3)
+    if said.group(1).strip() != "the app's":
+        fail(f"right after {what} the default uncaught-exception handler is not the app's: {said.group(1)}")
+
+
+def crash_handling(serial):
+    """The app's threads still end the app when they crash: AndroidX's Instrumentation.finish sets the default handler
+    back to one it never saved, null, and a server that force-stop ends may get there too. One with a handler of its own
+    may not: it logs whose the default is once it is stopped, before another server starts."""
+    def ask(line):
+        port = adb(serial, "forward", "tcp:0", f"localabstract:{SOCKET}").strip()
+        said = request(int(port), line)
+        adb(serial, "forward", "--remove", f"tcp:{port}")
+        return said
+
+    before = ask("crash-handler")
+    adb(serial, "shell", "am", "force-stop", PKG)
+    time.sleep(1)  # its thread gets to finish()
+    start_server(serial)
+    after = ask("crash-handler")
+    if before == "null" or after != before:
+        fail(f"the default uncaught-exception handler is {after} after am force-stop, was {before}")
+    ask("finish")
+    apps_handler_after(serial, "finish")
+    time.sleep(1)  # its socket closes
+    start_server(serial)
+    after = ask("crash-handler")
+    if after != before:
+        fail(f"the default uncaught-exception handler is {after} after finish, was {before}")
+    start_server(serial, "handler")
+    adb(serial, "shell", "am", "force-stop", PKG)
+    apps_handler_after(serial, "the stop")
+    start_server(serial)
+
+
+def stopped_while_starting(serial):
+    """am force-stop during onCreate: what onCreate still starts does not listen, and the app's main thread, which runs
+    it, is not interrupted. Nor does a crash handler stay that onCreate sets."""
+    start_server(serial, "slow-start", 100)
+    adb(serial, "shell", "am", "force-stop", PKG)
+    time.sleep(3)
+    if server_answers(serial):
+        fail("a server that am force-stop ended while it started listens all the same")
+    if "the main thread was interrupted" in adb(serial, "logcat", "-d"):
+        fail("am force-stop interrupted the app's main thread")
+    apps_handler_after(serial, "a stop during onCreate")
+    start_server(serial)
+
+
+def stopped_in_accept(serial):
+    """A server that expects no exception from its closed socket ends alone, not the app with it: nor does the thread
+    that takes the dead one's place in a pool, which starts after the stop."""
+    for how in "accept", "pool":
+        start_server(serial, how)
+        adb(serial, "shell", "am", "force-stop", PKG)
+        time.sleep(1)
+        if "instrumentation:" not in adb(serial, "shell", "pm", "list", "instrumentation", check=False):
+            fail(f"am force-stop of a server that waits in accept ended the app ({how})")
+
+
+def stopped_in_status(serial):
+    """One that is stopped while it waits for the client to take a status still ends as crashed."""
+    proc = subprocess.Popen([ADB, "-s", serial, "shell", f"am instrument -w -e how status {PKG}/.UiServer"],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    time.sleep(3)  # nobody reads: it waits by now
+    adb(serial, "shell", "am", "force-stop", PKG)
+    time.sleep(1)
+    try:
+        out = proc.communicate(timeout=60)[0]
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        fail("am instrument went on after am force-stop")
+    if out.count("STATUS_CODE: 300") > 400:
+        fail("the client took every status: none was waiting")
+    if not out.endswith("INSTRUMENTATION_RESULT: shortMsg=Process crashed.\nINSTRUMENTATION_CODE: 0\n"):
+        fail(f"am instrument did not say that a server stopped in a status crashed: {out[-200:]!r}")
+
+
+def stopped_in_poll(serial):
+    """A server that goes on polling is told that its descriptor is closed; 0 at once kept it, and a core, busy."""
+    start_server(serial, "poll")
+    adb(serial, "shell", "am", "force-stop", PKG)
+    deadline = time.time() + 5
+    while "poll of a closed server: POLLNVAL" not in adb(serial, "logcat", "-d"):
+        if time.time() > deadline:
+            fail("Os.poll did not say POLLNVAL for a server am force-stop closed")
+        time.sleep(0.3)
+
+
+def killed_in_background(serial):
+    """am kill ends only what runs in the background, which an instrumentation does not."""
+    adb(serial, "shell", "am", "kill", PKG)
+    if not server_answers(serial):
+        fail("am kill ended the instrumentation")
+
+
 def screenrecord(serial):
     """`adb shell screenrecord --time-limit 2 /sdcard/F`: returns after the limit, the file pulls and is not empty."""
     t = time.time()
@@ -75,6 +296,58 @@ def screenrecord(serial):
     adb(serial, "shell", "rm", "/sdcard/adb-check-rec.avi")
     if "Usage" not in adb(serial, "shell", "screenrecord", check=False):
         fail("screenrecord without a file did not print its usage")
+
+
+def first_dump(serial):
+    """A dump of every window behind the home screen, the first thing in the process that reads one: with its nodes."""
+    adb(serial, "shell", "apksim", "home")
+    time.sleep(1)
+    dump = adb(serial, "exec-out", "uiautomator", "dump", "--windows", "/dev/tty", check=False)
+    if 'title="Home screen"' not in dump or "in the background" not in dump:
+        fail(f"a first uiautomator dump --windows behind the home screen has no nodes: {dump[:400]!r}")
+    adb(serial, "shell", "am", "start", "-W", "-n", "dev.apksim.composeapp/.MainActivity")
+
+
+def background(serial):
+    """Behind the home or lock screen a dump says so in a node of that screen's, and the app is not the focused one."""
+    pkg = "dev.apksim.composeapp"
+    for screen, front in ("home", "com.android.launcher3"), ("lock", "com.android.systemui"):
+        adb(serial, "shell", "apksim", screen)
+        time.sleep(1)
+        for how in [], ["--compressed"], ["--windows"]:
+            dump = adb(serial, "exec-out", "uiautomator", "dump", *how, "/dev/tty", check=False)
+            if f'package="{front}"' not in dump or "in the background" not in dump or pkg in dump:
+                fail(f"uiautomator dump {how} behind the {screen} screen does not say where the app is: {dump[:400]!r}")
+        focus = re.findall(r"mCurrentFocus=.*|mFocusedApp=.*", adb(serial, "shell", "dumpsys", "window"))
+        if focus != ["mCurrentFocus=null", "mFocusedApp=null"]:
+            fail(f"dumpsys window behind the {screen} screen: {focus}")
+        adb(serial, "shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+        if pkg not in adb(serial, "exec-out", "uiautomator", "dump", "/dev/tty"):
+            fail(f"the app did not come back from the {screen} screen")
+
+
+def background_root(serial, port):
+    """There, UiAutomation's root node can be read as any other: its children, their parent, its window, and a refresh."""
+    pkg = "dev.apksim.composeapp"
+    for screen, front in ("home", "com.android.launcher3"), ("lock", "com.android.systemui"):
+        adb(serial, "shell", "apksim", screen)
+        time.sleep(1)
+        root = request(port, "root")
+        if not root.startswith(f"{front} refresh=true children=3 child=true parent=false window=true windows=1 back=true "
+                               f"texts=[{screen.capitalize()} screen, The app is in the background."):
+            fail(f"UiAutomation's root node behind the {screen} screen: {root}")
+        request(port, "overlay")  # a service's stays above that screen
+        root = request(port, "root")
+        dump = adb(serial, "exec-out", "uiautomator", "dump", "--windows", "/dev/tty", check=False)
+        request(port, "overlay")
+        if not root.startswith(front + " ") or " windows=2 " not in root or dump.count("<window ") != 2 or "in the background" not in dump:
+            fail(f"the {screen} screen under an overlay window: {root}; {dump[:400]!r}")
+        adb(serial, "shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+        if request(port, "refresh") != "false":
+            fail(f"the {screen} screen's node is still there with the app back in front")
+        root = request(port, "root")
+        if not re.match(pkg + " refresh=true children=[1-9][0-9]* child=true parent=false ", root):
+            fail(f"UiAutomation's root node after the {screen} screen: {root}")
 
 
 def uiautomator_dump(serial):
@@ -385,11 +658,12 @@ def activity_flags(serial):
     """Starts whose flags finish activities, as a device's activity manager does; they stayed stopped in the stack, their
     windows up. NEW_TASK | CLEAR_TASK (issue 892: an app restarting itself) finishes the whole task; CLEAR_TOP on a
     standard activity finishes it and those above it, and makes it again; a no-history activity finishes once an opaque
-    one covers it. Each step starts from MainActivity alone."""
+    one covers it. And the intent the task was started with, which makes no activity. Each step starts from MainActivity alone."""
     pkg = "dev.apksim.composeapp"
+    other = "-a", "android.intent.action.VIEW"  # (not the intent the task was started with, which only brings it to the front)
 
     def start(cls, *flags):
-        adb(serial, "shell", "am", "start", "-W", "-n", f"{pkg}/.{cls}", *flags)
+        return adb(serial, "shell", "am", "start", "-W", "-n", f"{pkg}/.{cls}", *flags)
 
     def expect(want, why):
         stack = adb(serial, "shell", "apksim", "stack").strip()
@@ -404,15 +678,154 @@ def activity_flags(serial):
     start("MainActivity", "--activity-clear-top")
     expect(["MainActivity=resumed"], "a clear-top start of a standard activity left the ones above it")
     start("SecondActivity", "--activity-no-history")
-    start("MainActivity")  # (not SecondActivity again: am start of the top activity only brings it to the front)
+    start("MainActivity", *other)
     expect(["MainActivity=resumed", "MainActivity=stopped"], "a no-history activity stayed once another covered it")
     start("SecondActivity", "--activity-no-history")
     start("FloatingActivity")  # see-through: the one below stays, paused
     expect(["FloatingActivity=resumed", "SecondActivity=paused", "MainActivity=stopped", "MainActivity=stopped"],
            "a no-history activity finished under a see-through one")
+    # The launcher's intent for a running app: its task comes to the front as it is, the arguments of the new one are lost
+    # (Maestro's launchApp and monkey send it). Another intent makes another activity on top.
+    main = "-a", "android.intent.action.MAIN", "-c", "android.intent.category.LAUNCHER"
+    start("MainActivity", *main, "--activity-new-task", "--activity-clear-task")
+    start("SecondActivity")
+    covered = ["SecondActivity=resumed", "MainActivity=stopped"]
+    launcher = "am start -W " + " ".join(main)
+    for line in (f"{launcher} -n {pkg}/.MainActivity", f"{launcher} -n {pkg}/.MainActivity --es tab trips",
+                 f"{launcher} -p {pkg}", f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1"):
+        for home in (False, True):
+            if home:
+                adb(serial, "shell", "input", "keyevent", "3")
+            out = adb(serial, "shell", line)
+            expect(covered, f"{line} did not bring the running task to the front as it was")
+            if "its current task has been brought to the front" not in out:
+                fail(f"{line} does not say so: {out[:300]!r}")
+    start("MainActivity", *other)
+    expect(["MainActivity=resumed", "SecondActivity=stopped", "MainActivity=stopped"], "another intent for the first activity")
+    # With the first activity on top, extras do not make another one either.
+    start("MainActivity", *main, "--activity-new-task", "--activity-clear-task")
+    out = start("MainActivity", *main, "--es", "tab", "trips")
+    expect(["MainActivity=resumed"], "the launcher's intent with an extra made a second launcher activity")
+    if "its current task has been brought to the front" not in out:
+        fail(f"am start does not say that the activity on top did not get the intent: {out[:300]!r}")
+    out = start("MainActivity", *main, "--es", "tab", "trips", "--activity-single-top")
+    if "its current task has been brought to the front" in out:
+        fail(f"am start says that a single-top activity on top did not get the intent: {out[:300]!r}")
+    # A task keeps the intent it was started with: when its first activity was given another one, and when that activity
+    # is gone (a sign-in screen that started the home screen with a clear-task start).
+    start("MainActivity", *other, "--activity-single-top")
+    start("SecondActivity")
+    start("MainActivity", *main)
+    expect(covered, "the launcher's intent made another activity after a link was delivered to the first one")
+    start("SecondActivity", "--activity-new-task", "--activity-clear-task")
+    start("MainActivity", *main)
+    expect(["SecondActivity=resumed"], "the launcher's intent made another activity after a clear-task start finished the first one")
     # The steps after this one expect MainActivity alone, as the launch left it.
     start("MainActivity", "--activity-new-task", "--activity-clear-task")
     expect(["MainActivity=resumed"], "a clear-task start left the task's earlier activities")
+
+
+def deep_links(serial):
+    """VIEW links by what their filter takes (issues 1046 and 1058): `open`, `restart`, `am start -d`, and that with
+    `-p PACKAGE` or the package as its last argument agree on a filter with DEFAULT alone and one with BROWSABLE too, and all refuse an unmatched host. A
+    browser's intent (`-c BROWSABLE`) still needs the BROWSABLE filter. Ends with MainActivity alone, as it began."""
+    view = "am start -W -a android.intent.action.VIEW"
+    alias, second = f"{APP}.QaLinks", f"{APP}.SecondActivity"
+
+    def alone():
+        adb(serial, "shell", "am", "start", "-W", "-n", f"{APP}/.MainActivity", "--activity-new-task", "--activity-clear-task")
+        stack = adb(serial, "shell", "apksim", "stack").strip()
+        if stack != f"{APP}.MainActivity=resumed":
+            fail(f"deep links: the stack before a link: {stack[:300]!r}")
+
+    ways = {
+        "open": (lambda u: f"apksim open {u}", f"opening in {alias}"),
+        "restart": (lambda u: f"apksim restart {u}", f"ok, {second}"),
+        "am start": (lambda u: f"{view} -d {u}", f"Activity: {alias}\n"),
+        "am start -p": (lambda u: f"{view} -d {u} -p {APP}", f"Activity: {APP}/{alias}\n"),
+        "am start PKG": (lambda u: f"{view} -d {u} {APP}", f"Activity: {APP}/{alias}\n"),
+        "am start -c BROWSABLE": (lambda u: f"{view} -c android.intent.category.BROWSABLE -d {u} -p {APP}", f"Activity: {APP}/{alias}\n"),
+        "am start -p another package": (lambda u: f"{view} -d {u} -p com.example.other", None),
+    }
+    plain = {"open", "restart", "am start", "am start -p", "am start PKG"}
+    # The host, and the ways that reach it.
+    for link, reached in (("home", plain), ("item/123", plain), ("late", plain), ("web", plain | {"am start -c BROWSABLE"}),
+                          ("nope", set()), ("nodefault", set())):
+        for way, (command, opened) in ways.items():
+            if link == "nodefault" and way in ("am start -p", "am start PKG"):
+                continue  # (its resolution does not ask for DEFAULT, as a device's does: not what this checks)
+            alone()
+            out = adb(serial, "shell", command(f"apksim-qa://{link}"), check=False)
+            stack = adb(serial, "shell", "apksim", "stack").strip()
+            # `open` answers "opening in ...": the start is posted, and a busy machine may run it after the next command.
+            deadline = time.monotonic() + 5
+            while way == "open" and way in reached and not stack.startswith(f"{second}=resumed") and time.monotonic() < deadline:
+                time.sleep(0.05)
+                stack = adb(serial, "shell", "apksim", "stack").strip()
+            if way in reached:
+                if opened not in out or not stack.startswith(f"{second}=resumed"):
+                    fail(f"{way} of apksim-qa://{link} did not open it: {out[:300]!r}, stack {stack[:200]!r}")
+            elif not re.search("no activity in |unable to resolve", out) or stack != f"{APP}.MainActivity=resumed":
+                fail(f"{way} of apksim-qa://{link}, which no filter takes, was not refused: {out[:300]!r}, stack {stack[:200]!r}")
+            if way == "restart":  # a task that the link started: the same link again would only bring it to the front
+                adb(serial, "shell", "apksim", "restart")
+    alone()
+    out = adb(serial, "shell", "am", "start", "-n", f"{APP}/.NoSuchActivity", check=False)
+    if f"Error: Activity class {{{APP}/{APP}.NoSuchActivity}} does not exist." not in out:
+        fail(f"am start -n of a class the app lacks was not refused as a device does: {out[:300]!r}")
+
+
+def app_links(serial):
+    """`pm set-app-links` and `get-app-links` (issue 1310), and their siblings, on the hosts the app's manifest declares
+    for autoVerify (.WebLinks): the states as a device prints them, its errors, and nothing left set after."""
+    def pm(command):
+        return adb(serial, "shell", "pm " + command)
+
+    def states(want, why, *options):
+        out = pm(f"get-app-links {' '.join(options)} {APP}")
+        lines = [line.strip() for line in out.splitlines()]
+        missing = [w for w in want if w not in lines]
+        if missing or not out.startswith(f"  {APP}:\n    ID: "):
+            fail(f"pm get-app-links, {why}, lacks {missing}:\n{out}")
+        return out
+
+    none = ["links.example.com: none", "*.wild.example.com: none"]
+    out = states(none + ["Domain verification state:", "Invalid autoVerify domains:", "localhost"], "at first")
+    if "unbrowsable.example.com" in out or "nodefault.example.com" in out or "Signatures: [" not in out:
+        fail(f"pm get-app-links: {out}")
+    if pm(f"set-app-links --package {APP} -- 0 all") != "":
+        fail("pm set-app-links printed something")
+    states(none, "after STATE_NO_RESPONSE")
+    pm(f"set-app-links --package {APP} 1 links.example.com other.example.com")
+    out = states(["links.example.com: verified", "*.wild.example.com: none"], "after one host is verified")
+    if "other.example.com" in out:
+        fail(f"pm set-app-links recorded a host the app does not declare: {out}")
+    pm("set-app-links --package all STATE_DENIED all")
+    states(["links.example.com: denied", "*.wild.example.com: denied"], "after STATE_DENIED for all packages")
+    pm(f"set-app-links --package {APP} 2 '*.wild.example.com'")
+    pm(f"reset-app-links {APP}")  # approved and denied stay; only verified goes
+    states(["links.example.com: denied", "*.wild.example.com: approved"], "after reset-app-links")
+    pm(f"set-app-links --package {APP} 0 all")
+    pm(f"set-app-links-user-selection --user 0 --package {APP} true links.example.com")
+    pm(f"set-app-links-allowed --user cur --package {APP} false")
+    states(["User 0:", "Verification link handling allowed: false", "Enabled:", "links.example.com", "Disabled:"],
+           "with a user's choices", "--user", "0")
+    pm(f"reset-app-links --user 0 {APP}")
+    out = states(["Verification link handling allowed: true", "Disabled:"], "after the user's choices are reset", "--user", "0")
+    if "Enabled:" in out:
+        fail(f"pm reset-app-links --user kept a selection: {out}")
+    for command, want in (
+            ("set-app-links --package no.such.app 0 all", "Package not found: no.such.app"),
+            ("get-app-links no.such.app", "Error: package no.such.app unavailable"),
+            (f"set-app-links --package {APP} 4 all", "Invalid state option: 4"),
+            (f"set-app-links --package {APP} 1", "No domains specified"),
+            ("set-app-links 1 all", "Error: no package specified"),
+            (f"set-app-links --package {APP}", f'IllegalArgumentException: Argument expected after "{APP}"')):
+        # `adb shell` passes no exit status on here, so the device's shell is asked for it.
+        out = pm(command + " || echo it failed").strip()
+        if want not in out or not out.endswith("it failed"):
+            fail(f"pm {command}: {out}")
+    print("ok   pm set-app-links, get-app-links and their siblings")
 
 
 def dumpsys(serial):
@@ -420,6 +833,7 @@ def dumpsys(serial):
     formats tools grep: ActivityRecord and Window lines, Package [..] with versionName, Alarm and JOB and
     NotificationRecord entries from what the app scheduled and posted."""
     pkg = "dev.apksim.composeapp"
+    adb(serial, "shell", "pm", "grant", pkg, "android.permission.POST_NOTIFICATIONS")  # dropped without it, as on a device
     adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://notify?kind=ongoing")
     adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://bluetooth")
     time.sleep(1)
@@ -445,6 +859,13 @@ def dumpsys(serial):
     # The Settings tab's Background button schedules job 7 (1 s latency) and an alarm (1.5 s): dump both in the same
     # shell command as the tap, before either fires.
     adb(serial, "shell", "am", "start", "-W", "-n", pkg + "/.MainActivity")
+    # A component or a package as am's last argument (`flutter run` ends with the component).
+    top = f"{pkg}/{pkg}.MainActivity"
+    for last in (f"-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x20000000 --ez enable-dart-profiling true {top}",
+                 top, f"{pkg}/.MainActivity", pkg):
+        out = adb(serial, "shell", f"am start -W {last}", check=False)
+        if "Status: ok" not in out or not re.search(r"^Activity: " + re.escape(pkg) + r"/(\S*\.)?MainActivity$", out, re.M):
+            fail(f"am start -W {last}: {out[:400]!r}")
     # `am start -W` returns once the activity is resumed and has drawn (a tap right after it was once lost to a slow first
     # composition in CI, leaving the Home tab): the stack's top says so, and the tap is retried until the Settings tab
     # ("Preferences") shows.
@@ -497,6 +918,115 @@ def wait_texts(port, want, seconds=10):
         time.sleep(0.3)
 
 
+def typed_keys(serial, port):
+    """Keys injected through UiAutomation reach a focused text field, by either overload of injectInputEvent, as Maestro
+    types (issue 1129): letters, digits, shift by either of its bits, symbols on the number pad, a digit there with Num Lock,
+    a letter with Caps Lock, then backspace."""
+    shift, shift_left, caps_lock, num_lock = 1, 0x40, 0x100000, 0x200000
+    keys = [(48, shift), (37, 0), (16, 0), (62, 0), (8, shift_left), (69, shift_left), (77, 0), (157, 0), (162, 0), (55, 0), (149, num_lock), (29, caps_lock)]
+    for overload in ("", " 3"):
+        adb(serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "apksim://edittext")
+        wait_texts(port, ["Type here"])
+        for code, meta in keys:
+            if request(port, f"key {code} {meta}{overload}") != "true":
+                fail(f"injecting key {code} was not answered true")
+        wait_texts(port, ["Ti9 !_@+(,5A"])
+        for _ in range(5):
+            request(port, f"key 67 0{overload}")
+        wait_texts(port, ["Ti9 !_@"])
+        if request(port, f"key 9999 0{overload}") != "false":
+            fail("injecting a key code that does not exist was not refused")
+        adb(serial, "shell", "input", "keyevent", "BACK")
+        time.sleep(1)
+
+
+def undelivered(port):
+    """Motion events that are no touch are answered false (log_check: each for its own reason)."""
+    for action, fingers in ((7, 1), (8, 1), (11, 1), (5, 2)):  # hover, scroll, a mouse button, and last a second finger with no first
+        if request(port, f"motion {action} {fingers}") != "false":
+            fail(f"injecting motion action {action} with {fingers} finger(s) was not refused")
+
+
+def touches(serial, port, what, requests, then=None):
+    """What the app's touch pad (apksim://touches, a new one each time) received of those requests, an entry an event.
+    `then`: run after them, before the pad is read."""
+    adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://touches")
+    wait_texts(port, ["touch pad"])
+    for line, answer in requests:
+        if (said := request(port, line)) != answer:
+            fail(f"{what}: {line!r} answered {said!r}, not {answer!r}")
+    if then:
+        then()
+    deadline = time.time() + 5
+    while True:
+        text = next((t for t in request(port, "texts") if t.startswith("touches: ")), "touches: ")
+        received = text.removeprefix("touches: ").split("; ")
+        if received[-1].startswith(("UP ", "CANCEL ")) or time.time() > deadline:
+            break
+        time.sleep(0.2)
+    adb(serial, "shell", "input", "keyevent", "BACK")
+    time.sleep(0.5)
+    return received
+
+
+def several_fingers(serial, port):
+    """Injected events of several fingers, as the app receives them: how many, their ids, and that each is a finger
+    (tool type 1). motion's ACTION: 0 down, 1 up, 2 move, 3 cancel, 5 pointer down, 6 pointer up."""
+    def check(what, lines, want):
+        received = touches(serial, port, what, [(line, "true") for line in lines])
+        if received != want:
+            fail(f"{what}: the app received {received}, not {want}")
+
+    two, three = "0/1 1/1", "0/1 1/1 2/1"
+    check("three fingers, the first lifted last", ("motion 0 1", "motion 5 2", "motion 5 3", "motion 2 3", "motion 6 3", "motion 6 2", "motion 1 1"),
+          ["DOWN 0 0/1", f"POINTER_DOWN 1 {two}", f"POINTER_DOWN 2 {three}", f"MOVE 0 {three}", f"POINTER_UP 2 {three}", f"POINTER_UP 1 {two}", "UP 0 0/1"])
+    # The first finger lifts first, as UiAutomator's pinch does it: its lift is held until the other one has lifted.
+    down = ("motion 0 1", "motion 5 2", "motion 2 2", "motion 6 2 0")
+    began = ["DOWN 0 0/1", f"POINTER_DOWN 1 {two}", f"MOVE 0 {two}"]
+    check("the first finger lifted first", (*down, "motion 2 1 0 1", "motion 1 1 0 1"),
+          [*began, f"POINTER_UP 1 {two}", "UP 0 0/1"])
+    check("a cancel after the first finger lifted", (*down, "motion 3 1 0 1"), [*began, f"CANCEL 0 {two}"])
+    check("a new touch after the first finger lifted", (*down, "motion 0 1", "motion 1 1"),
+          [*began, f"CANCEL 0 {two}", "DOWN 0 0/1", "UP 0 0/1"])
+
+    # A new finger with the id of the held one: the app still has that id down, so the touch is cancelled.
+    received = touches(serial, port, "the first finger's id again", [*((line, "true") for line in down), ("motion 5 2 0", "false")])
+    if received != [*began, f"CANCEL 0 {two}"]:
+        fail(f"a further finger with the lifted first one's id: the app received {received}")
+
+    def restart():  # the port forward goes to the socket's name, which the new server takes
+        adb(serial, "shell", "am", "force-stop", PKG)
+        start_server(serial)
+
+    received = touches(serial, port, "the server ends", [(line, "true") for line in down], restart)
+    if received != [*began, f"CANCEL 0 {two}"]:
+        fail(f"a server ended after the first finger lifted: the app received {received}")
+
+    for direction in ("open", "close"):  # UiAutomator's own, through UiObject2
+        received = touches(serial, port, f"pinch {direction}", [(f"pinch {direction}", "ok")])
+        want = [*began, f"POINTER_UP 1 {two}", "UP 0 0/1"]
+        if received != want:
+            fail(f"UiObject2.pinch{direction.title()}: the app received {received}, not {want}")
+
+
+def log_check(path):
+    """typed_keys and undelivered in the instance's log. What was typed is not to be read there, a key at a time or by its
+    modifiers (a password comes the same way), other keys are; and hover does not take the place of a dropped finger."""
+    text = open(path, encoding="utf-8", errors="replace").read()
+    keys = re.findall(r"^\[apksim\] control [\d:]+ (key .*)$", text, re.M)
+    if keys.count("key (1 characters)") < 24:
+        fail(f"--log {path}: the injected keys' lines are not there (typed_keys sends 24): {sorted(set(keys))}")
+    if "key DEL" not in keys:
+        fail(f"--log {path}: a key that types nothing (DEL) is not shown by its name: {sorted(set(keys))}")
+    told = [k for k in keys if re.match(r"key (\w|SPACE|MINUS|AT|NUMPAD_\w+|COMMA)\b(?!.*(ctrl|meta))", k)]
+    if told:
+        fail(f"--log {path}: typed keys can be read: {told}")
+    for why in ("a further finger with no first one down", "hover", "scroll", "a mouse button"):
+        if len(re.findall(rf"injectInputEvent: not delivered \({why}", text)) != 1:
+            fail(f"--log {path}: not told once as not delivered: {why}")
+    print("adb check, the log: injected keys by their length, and why each undelivered event was dropped")
+
+
 def bluetooth(serial, port):
     """`pm list features` lists the device's (Bluetooth among them), and `svc bluetooth` switches the adapter, which
     the test app's apksim://bluetooth screen shows with the ACTION_STATE_CHANGED broadcasts it received."""
@@ -516,6 +1046,7 @@ def bluetooth(serial, port):
     time.sleep(1)
     # The app turns it off itself (BluetoothAdapter.disable): the same broadcasts, and a device switch (the features
     # applied again) leaves it off; `bluetooth toggle` reads the adapter, so it turns it on.
+    adb(serial, "shell", "pm", "grant", APP, "android.permission.BLUETOOTH_CONNECT")  # disable() asks for it
     adb(serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "apksim://bluetooth?disable=1")
     wait_texts(port, ["bluetooth: off, scanner yes", "broadcasts: TURNING_OFF OFF"])
     for d in ("tablet", "phone"):
@@ -553,8 +1084,9 @@ def granting_install(serial, apk):
         "pm install -g": lambda: adb(serial, "shell", "pm", "install", "-r", "-g", remote),
     }
     for how, run in sent.items():
-        if "Success" not in run():
-            fail(f"{how} of the running app")
+        out = run()
+        if "Success" not in out:
+            fail(f"{how} of the running app: {out.strip()}")
         got = granted() - before
         if not (want <= got if "-g" in how else not got) or "android.permission.WRITE_SECURE_SETTINGS" in got:
             fail(f"{how} granted {sorted(got)}")
@@ -576,17 +1108,512 @@ def granting_install(serial, apk):
     adb(serial, "shell", "rm", remote, check=False)
 
 
+def end_record(data):
+    """(offset, central directory's offset) of an APK's end record."""
+    at = data.rindex(b"PK\5\6")
+    return at, struct.unpack_from("<I", data, at + 16)[0]
+
+
+def rebuilt(apk, out, tag):
+    """APK with TAG in its signing block: another file with the same content, which its v2/v3 signature still covers."""
+    data = open(apk, "rb").read()
+    end, cd = end_record(data)
+    if data[cd - 16:cd] != b"APK Sig Block 42":
+        fail(f"{apk} has no v2 signature")
+    size = struct.unpack_from("<Q", data, cd - 24)[0]
+    pair = struct.pack("<QI", 4 + len(tag), 0x41504B53) + tag
+    block = struct.pack("<Q", size + len(pair)) + pair + data[cd - size:cd - 24]
+    block += struct.pack("<Q", size + len(pair)) + b"APK Sig Block 42"
+    tail = bytearray(data[cd:])
+    struct.pack_into("<I", tail, end - cd + 16, cd + len(pair))
+    with open(out, "wb") as f:
+        f.write(data[:cd - size - 8] + block + tail)
+    return out
+
+
+def other_certificate(apk, out):
+    """APK with another name in its signing certificate: the same length and the same entries."""
+    data = open(apk, "rb").read()
+    _, cd = end_record(data)
+    block = cd - struct.unpack_from("<Q", data, cd - 24)[0]
+    changed = data[block:cd].replace(b"Android Debug", b"Android Other")
+    if changed == data[block:cd]:
+        fail(f"{apk} is not signed with a debug key")
+    with open(out, "wb") as f:
+        f.write(data[:block] + changed + data[cd:])
+    return out
+
+
+def unsigned(apk, out, version, renamed=None):
+    """APK without its signature, with VERSION as its versionCode: a new manifest after the last entry. RENAMED, a string of
+    the manifest's, has another last letter in it."""
+    data = open(apk, "rb").read()
+    end, cd = end_record(data)
+    entries = bytearray(data[cd:end])
+    if data[cd - 16:cd] == b"APK Sig Block 42":
+        cd -= struct.unpack_from("<Q", data, cd - 24)[0] + 8
+    with zipfile.ZipFile(apk) as z:
+        xml = bytearray(z.read("AndroidManifest.xml"))
+    at, ids, done = 8, [], False
+    while not done:
+        kind, _, size = struct.unpack_from("<HHI", xml, at)
+        if kind == 0x0180:
+            ids = struct.unpack_from(f"<{(size - 8) // 4}I", xml, at + 8)
+        elif kind == 0x0102:  # the manifest element: its versionCode's value
+            start, step, count = struct.unpack_from("<HHH", xml, at + 24)
+            for a in range(at + 16 + start, at + 16 + start + step * count, step):
+                name = struct.unpack_from("<I", xml, a + 4)[0]
+                if name < len(ids) and ids[name] == 0x0101021B:
+                    struct.pack_into("<I", xml, a + 16, version)
+                    done = True
+            if not done:
+                fail(f"{apk}'s manifest has no versionCode")
+        at += size
+    before = bytes(xml)
+    if renamed:
+        for coding in ("utf-8", "utf-16-le"):
+            xml = xml.replace(renamed.encode(coding), (renamed[:-1] + "q").encode(coding))
+        if xml == before:
+            fail(f"{apk}'s manifest names no {renamed}")
+    name = b"AndroidManifest.xml"
+    p = 0
+    while entries[p + 46:p + 46 + struct.unpack_from("<H", entries, p + 28)[0]] != name:
+        p += 46 + sum(struct.unpack_from("<HHH", entries, p + 28))
+    crc = zlib.crc32(xml)
+    struct.pack_into("<H", entries, p + 10, 0)
+    struct.pack_into("<III", entries, p + 16, crc, len(xml), len(xml))
+    struct.pack_into("<I", entries, p + 42, cd)
+    local = struct.pack("<IHHHHHIIIHH", 0x04034B50, 20, 0, 0, 0, 0x21, crc, len(xml), len(xml), len(name), 0) + name + xml
+    tail = bytearray(data[end:])
+    struct.pack_into("<I", tail, 16, cd + len(local))
+    with open(out, "wb") as f:
+        f.write(data[:cd] + local + entries + tail)
+    return out
+
+
+def streamed(serial, apk):
+    """The install as Android Studio and Gradle stream it: the APK, then pm's answer, on one connection to the adb server."""
+    with socket.create_connection(("127.0.0.1", int(os.environ.get("ANDROID_ADB_SERVER_PORT", 5037))), timeout=120) as s:
+        for service in (f"host:transport:{serial}", f"exec:cmd package install -r -t -S {os.path.getsize(apk)}"):
+            s.sendall(f"{len(service):04x}{service}".encode())
+            if (answer := s.recv(4, socket.MSG_WAITALL)) != b"OKAY":
+                fail(f"{service}: {answer!r}")
+        with open(apk, "rb") as f:
+            s.sendfile(f)
+        return s.makefile("rb").read().decode()
+
+
+def update(serial, apk, uiserver):
+    """`adb install` of another build of the running app, each way tools send it (issue 1143)."""
+    def path():
+        return adb(serial, "shell", "pm", "path", APP).strip()
+
+    def started(why, *args):
+        adb(serial, "shell", "am", "start", *args)
+        top = adb(serial, "shell", "apksim", "activity")
+        if "MainActivity" not in top:
+            fail(f"am start as {why} sends it, after the update: {top.strip()}")
+
+    def camera():
+        return re.search(rf"{re.escape(CAMERA)}: granted=(\w+)", adb(serial, "shell", "dumpsys", "package", APP))[1] == "true"
+
+    kept = f"/data/data/{APP}/files/adb-check-update"
+    adb(serial, "shell", f"echo kept > {kept}")
+    adb(serial, "shell", "pm", "grant", APP, CAMERA)
+    adb(serial, "install", "-r", uiserver)
+
+    def follow(*args):
+        p = subprocess.Popen([ADB, "-s", serial, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        lines = []
+        threading.Thread(target=lambda: lines.extend(iter(p.stdout.readline, "")), daemon=True).start()
+        return p, lines
+
+    def heard(what, lines, text, count=1):
+        deadline = time.time() + 10
+        while sum(text in l for l in lines) < count:
+            if time.time() > deadline:
+                fail(f"{what} from before the updates did not go on: {lines[-5:]}")
+            time.sleep(0.1)
+
+    log, lines = follow("logcat", "-T", "1", "-v", "tag")
+    file = "/data/local/tmp/adb-check.log"
+    to_file, _ = follow("shell", f"logcat -v tag > {file}")
+    shell, answers = follow("shell")
+    print(file=to_file.stdin, flush=True)  # which logcat never reads, so the first instance to end owes an OKAY for it
+    adb(serial, "shell", "log", "-t", "adbcheck", "before the updates")
+    print("cd /sdcard\necho before", file=shell.stdin, flush=True)
+    heard("a shell", answers, "before")
+    heard("logcat", lines, "before the updates")
+    seen = {path()}
+
+    def first_installed():
+        return re.search(r"firstInstallTime=(.*)", adb(serial, "shell", "dumpsys", "package", APP))[1].strip()
+
+    since = first_installed()
+
+    def installed(how, out):
+        now = path()
+        if "Success" not in out or "Failure" in out or now in seen:
+            fail(f"{how} of another build: {out.strip()}; pm path {now}")
+        seen.add(now)
+        if adb(serial, "shell", "cat", kept).strip() != "kept" or not camera():
+            fail(f"{how} lost the app's data or its camera permission")
+        if first_installed() != since:
+            fail(f"{how} changed firstInstallTime from {since} to {first_installed()}")
+        if PKG not in adb(serial, "shell", "pm", "list", "instrumentation"):
+            fail(f"{how} lost the instrumentation installed beside the app")
+        heard("logcat", lines, "got android.intent.action.MY_PACKAGE_REPLACED", len(seen) - 1)
+
+    def force_stopped(build):
+        """`am force-stop` of the app, then a start (agent-device's `open --relaunch`): the build, its data and what adb had
+        there stay, and between the two a device shows no process and no activity of the app."""
+        def silent(how, *args):
+            if out := adb(serial, "shell", *args):
+                fail(f"{how} said {out.strip()!r}, on {build}")
+
+        def gone(how):
+            for dump in (("activity", "activities"), ("activity", "top"), ("window", "windows")):
+                if APP in (out := adb(serial, "shell", "dumpsys", *dump)):
+                    fail(f"after {how} dumpsys {' '.join(dump)} still names the app, on {build}: {out.strip()}")
+            if pid := adb(serial, "shell", "pidof", APP, check=False).strip():
+                fail(f"after {how} the app has the pid {pid}, on {build}")
+            if APP in (out := adb(serial, "shell", "ps", "-A")):
+                fail(f"after {how} ps still lists the app, on {build}: {out.strip()}")
+
+        now, replaced = path(), sum("MY_PACKAGE_REPLACED" in l for l in lines)
+        adb(serial, "shell", "am", "start", "-W", "-a", "android.intent.action.VIEW", "-d", "apksim://trips")
+        server, said = follow("shell", "am", "instrument", "-w", "-r", f"{PKG}/{PKG}.UiServer")
+        heard("the server", said, "INSTRUMENTATION_STATUS_CODE: 200")
+        silent("am force-stop of the app", "am", "force-stop", APP)
+        gone("am force-stop")
+        try:
+            server.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            fail("am instrument did not hear that the server ended with the app's process")
+        heard("what am instrument says of a server that ended,", said, "INSTRUMENTATION_RESULT: shortMsg=Process crashed")
+        silent("a second am force-stop", "am", "force-stop", APP)
+        gone("a second am force-stop")
+        silent("a tap where no app is", "input", "tap", "300", "300")
+        gone("am force-stop and a tap")
+        out = adb(serial, "shell", "am", "start", "-W", "-n", f"{APP}/.MainActivity")
+        stack = adb(serial, "shell", "apksim", "stack").strip()
+        if "Status: ok" not in out or stack != f"{APP}.MainActivity=resumed":
+            fail(f"am start after am force-stop, on {build}: {out.strip()}; the stack is {stack}")
+        if adb(serial, "shell", "cat", kept).strip() != "kept" or not camera():
+            fail(f"am force-stop lost the app's data or its camera permission, on {build}")
+        if path() != now or first_installed() != since or sum("MY_PACKAGE_REPLACED" in l for l in lines) != replaced:
+            fail(f"am force-stop installed the app again, on {build}: {path()}, was {now}")
+        if PKG not in adb(serial, "shell", "pm", "list", "instrumentation"):
+            fail(f"am force-stop lost the instrumentation installed beside the app, on {build}")
+        out = adb(serial, "shell", f"am force-stop {APP} && am start -W -n {APP}/.MainActivity && echo went on")
+        if "went on" not in out or "MainActivity" not in adb(serial, "shell", "apksim", "activity"):
+            fail(f"the command line did not go on after am force-stop, on {build}: {out.strip()}")
+
+    force_stopped("the build it was launched from")
+    with tempfile.TemporaryDirectory() as d:
+        new = rebuilt(apk, os.path.join(d, "new.apk"), b"1")
+        installed("adb install -r", adb(serial, "install", "-r", new))
+        started("Expo", "-f", "0x20000000", "-n", f"{APP}/.MainActivity")
+        started("Android Studio", "-n", f"{APP}/{APP}.MainActivity", "-a", "android.intent.action.MAIN", "-c",
+                "android.intent.category.LAUNCHER", "--splashscreen-show-icon")
+        now = path()
+        if "Success" not in adb(serial, "install", "-r", new) or path() != now:
+            fail("the build that runs, installed again, did not stay")
+        force_stopped("a build adb installed")
+        # flutter run: stop, install (the build that runs, too), then a start with extras of its own.
+        for args in (("am", "start", "-n", f"{APP}/.MainActivity"), ("monkey", "-p", APP, "-c", "android.intent.category.LAUNCHER", "1")):
+            adb(serial, "shell", "am", "force-stop", APP)
+            installed("adb install -r after am force-stop", adb(serial, "install", "-r", new))
+            time.sleep(1)
+            if (top := adb(serial, "shell", "apksim", "activity").strip()) not in ("", "none"):
+                fail(f"an install after am force-stop started {top}")
+            adb(serial, "shell", *args)
+            if "MainActivity" not in (top := adb(serial, "shell", "apksim", "activity")):
+                fail(f"{args[0]} after am force-stop and an install: {top.strip()}")
+            now = path()
+            if "Success" not in adb(serial, "install", "-r", new) or path() != now:
+                fail(f"the build that runs, installed again after {args[0]} started it, did not stay")
+        # `flutter run` stops the app as it quits, too: started again, it is not started over.
+        for args in (("apksim", "restart"), ("am", "start", "-a", "android.intent.action.VIEW", "-d", "apksim://trips")):
+            adb(serial, "shell", "am", "force-stop", APP)
+            adb(serial, "shell", *args)
+            time.sleep(0.5)
+            if "Success" not in adb(serial, "install", "-r", new) or path() != now:
+                fail(f"the build that runs, installed again after {' '.join(args)}, did not stay")
+        # As adb streams it (`cmd package install -S`), and a command line that goes on after it.
+        new = rebuilt(apk, os.path.join(d, "new2.apk"), b"22")
+        installed("a streamed install", streamed(serial, new))
+        new = rebuilt(apk, os.path.join(d, "new3.apk"), b"333")
+        adb(serial, "push", new, "/data/local/tmp/new.apk")
+        adb(serial, "shell", "pm", "revoke", APP, CAMERA)
+        sid = re.search(r"\[(\d+)\]", adb(serial, "shell", "cmd", "package", "install-create", "-r", "-g"))[1]
+        adb(serial, "shell", "pm", "install-write", sid, "base", "/data/local/tmp/new.apk")
+        out = adb(serial, "shell", f"pm install-commit {sid} && ls /data/local/tmp && echo went on")
+        installed("a session made with -g", out)
+        if "new.apk" not in out or "went on" not in out:
+            fail(f"the command line did not go on after the install: {out.strip()}")
+        adb(serial, "shell", "rm", "/data/local/tmp/new.apk")
+        now = path()
+        out = adb(serial, "install", "-r", unsigned(apk, os.path.join(d, "unsigned.apk"), 1), check=False)
+        if "INSTALL_PARSE_FAILED_NO_CERTIFICATES" not in out or path() != now:
+            fail(f"an unsigned build over a signed one: {out.strip()}")
+    adb(serial, "shell", "log", "-t", "adbcheck", "after the updates")
+    heard("logcat", lines, "after the updates")
+    print("pwd", file=shell.stdin, flush=True)
+    heard("a shell", answers, "/sdcard")
+    logged = []
+    deadline = time.time() + 10
+    while not any("after the updates" in l for l in logged) and time.time() < deadline:
+        logged = adb(serial, "shell", "cat", file).splitlines()
+    for text in ("before the updates", "after the updates"):
+        if not any(text in l for l in logged):
+            fail(f"the file a logcat writes to has nothing from {text}: {logged[-5:]}")
+    for p in (log, to_file, shell):
+        p.kill()
+        p.wait()
+    adb(serial, "shell", "rm", kept, file)
+    adb(serial, "uninstall", PKG)
+
+
+def own_instances(apk, uiserver):
+    """`--update`: the update on instances of its own, then what a device refuses."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def launch(d, target, *options, standby=False, env=(), tries=5):
+        """(process, control port, serial) of an instance that is up: cold, or from a standby."""
+        global LOG
+        control = free_port()
+        log = LOG = os.path.join(d, "log")
+        with open(log, "w") as f:
+            p = subprocess.Popen([os.path.join(root, "apksim"), "--headless", "--fresh", "--control", str(control), *options, target],
+                                 stdout=f, stderr=f, env=dict(os.environ, **({"APKSIM_STANDBY": "0"} if not standby else {}), **dict(env)))
+        atexit.register(lambda: p.poll() is None and p.terminate())  # a check that failed leaves none
+        deadline = time.time() + 60
+        while "first-frame" not in (text := open(log).read()):
+            if p.poll() is not None or time.time() > deadline:
+                fail(f"{' '.join(options)} did not start: {text[-2000:]}")
+            time.sleep(0.1)
+        warm = "] handoff" in text
+        m = re.search(r"adb device on localhost:(\d+)(?: \((emulator-\d+))?", text)
+        serial = m[2] or f"localhost:{m[1]}"
+        if not m[2]:
+            subprocess.run([ADB, "connect", serial], capture_output=True, timeout=30)
+        adb(serial, "wait-for-device")
+        if standby and not warm:  # one is ready some seconds after a launch's first frame
+            if tries == 0:
+                fail(f"no standby took the launch: {text[-2000:]}")
+            time.sleep(4)
+            quit(p, control, serial)
+            time.sleep(3)
+            return launch(d, target, *options, standby=True, tries=tries - 1)
+        return p, control, serial
+
+    def quit(p, control, serial):
+        subprocess.run([sys.executable, os.path.join(root, "scripts", "drive.py"), str(control), "quit"], capture_output=True, timeout=30)
+        if p.wait(timeout=30) != 0:
+            fail(f"the updated instance ended with {p.returncode}")
+        subprocess.run([ADB, "disconnect", serial], capture_output=True, timeout=30)
+
+    with tempfile.TemporaryDirectory() as d:
+        for what, options, standby in (("a cold launch", ("--adb", "auto"), False),
+                                       ("a launch from a standby", ("--adb", "auto"), True),
+                                       ("--adb emulator", ("--adb", "emulator"), False)):
+            if standby and sys.platform != "darwin":
+                continue
+            seed = "adb-check-seed"
+            p, control, serial = launch(d, apk, *options, "--data-file", f"files/{seed}=text:launch", standby=standby)
+            if what == "a cold launch":
+                out = adb(serial, "install", "-r", other_certificate(apk, os.path.join(d, "other.apk")), check=False)
+                if "Success" in out or "Failure" not in out:
+                    fail(f"the same build with another certificate: {out.strip()}")
+            adb(serial, "shell", f"echo the app wrote this > /data/data/{APP}/files/{seed}")
+            update(serial, apk, uiserver)
+            if "the app" not in adb(serial, "shell", "cat", f"/data/data/{APP}/files/{seed}"):
+                fail("an update wrote --data-file again")
+            quit(p, control, serial)
+            print(f"ok   {what}: updated four ways")
+        five = unsigned(apk, os.path.join(d, "five.apk"), 5)
+        before = open(five, "rb").read()
+        p, control, serial = launch(d, five, "--adb", "auto")
+
+        def refused(why, how, *args):
+            now = adb(serial, "shell", "pm", "path", APP)
+            out = adb(serial, "install", *args, check=False)
+            if why not in out or adb(serial, "shell", "pm", "path", APP) != now:
+                fail(f"{how}: {out.strip()}")
+
+        def version(want, how, *args):
+            out = adb(serial, "install", *args, check=False)
+            got = re.search(r"versionCode=(\d+)", adb(serial, "shell", "dumpsys", "package", APP))[1]
+            if "Success" not in out or got != want:
+                fail(f"{how}: {out.strip()}, version {got}")
+
+        def not_stopped(why, how, over, app=APP):
+            out = adb(serial, "shell", f"am force-stop {app} || echo status 1")  # adb itself is not told a status here
+            top = adb(serial, "shell", "dumpsys", "activity", "activities")
+            if "status 1" not in out or why not in out or ("starts it over" in out) != over or "topResumedActivity=ActivityRecord" not in top:
+                fail(f"{how}: {out.strip()}; {top.strip()}")
+            if not adb(serial, "shell", "pidof", app, check=False).strip():
+                fail(f"{how}: the app that runs on has no pid")
+
+        def stops_and_starts(how, app, activity):
+            out = adb(serial, "shell", "am", "force-stop", app)
+            if out or (stack := adb(serial, "shell", "apksim", "stack", check=False).strip()) != "none":
+                fail(f"am force-stop of {how}: {out.strip() or 'the stack is ' + stack}; {open(os.path.join(d, 'log')).read()[-600:]}")
+            out = adb(serial, "shell", "am", "start", "-W", "-n", f"{app}/{activity}")
+            if "Status: ok" not in out or "=resumed" not in adb(serial, "shell", "apksim", "stack"):
+                fail(f"am start after am force-stop of {how}: {out.strip()}")
+
+        six = unsigned(apk, os.path.join(d, "six.apk"), 6)
+        four = unsigned(apk, os.path.join(d, "four.apk"), 4)
+        refused("INSTALL_FAILED_UPDATE_INCOMPATIBLE", "a build signed with another key", "-r", apk)
+        refused("INSTALL_FAILED_VERSION_DOWNGRADE", "a downgrade", "-r", four)
+        refused("INSTALL_FAILED_ALREADY_EXISTS", "-R", "-R", six)
+        version("6", "a newer version", "-r", six)
+        version("4", "a downgrade with -d", "-r", "-d", four)
+        # The app restarts its own process: the build adb installed is the one that comes back, at the same port.
+        now, up = adb(serial, "shell", "pm", "path", APP), adb(serial, "shell", "apksim", "stats")
+        folder = os.path.dirname(now.strip().removeprefix("package:"))
+        os.utime(folder, (1, 1))
+        adb(serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "'apksim://exit?kind=restart'", check=False)
+        deadline = time.time() + 30
+        while adb(serial, "shell", "pm", "path", APP, check=False) != now or "launching it again" not in open(os.path.join(d, "log")).read():
+            if time.time() > deadline:
+                fail(f"the updated app did not come back from restarting itself (was {up.strip()})")
+            time.sleep(0.2)
+        if os.stat(folder).st_mtime < time.time() - 60:
+            fail("a cache sweep could take the build's folder while the app restarts itself")
+        if open(five, "rb").read() != before:
+            fail("the launched file changed")
+        quit(p, control, serial)
+        p, control, serial = launch(d, five, "--adb", "auto", "--no-relaunch-on-exit")
+        version("5", "the launched file, launched again and installed over itself", "-r", five)
+        refused("--no-relaunch-on-exit", "an update with --no-relaunch-on-exit", "-r", six)
+        # A launch that cannot restart does not promise to, and the build it runs still installs.
+        not_stopped("--no-relaunch-on-exit", "am force-stop with --no-relaunch-on-exit", over=False)
+        version("5", "the build that runs, after am force-stop with --no-relaunch-on-exit", "-r", five)
+        quit(p, control, serial)
+        print("ok   an unsigned build: a newer one, a downgrade with -d, and what a device refuses")
+        # Gradle writes its next build over the file the instance was launched from: a stop would run that one.
+        launched = shutil.copy(five, os.path.join(d, "launched.apk"))
+        p, control, serial = launch(d, launched, "--adb", "auto")
+        shutil.copy(six, launched)
+        not_stopped("has changed since", "am force-stop once the launched file is another build", over=True)
+        os.remove(launched)
+        not_stopped("has changed since", "am force-stop once the launched file is gone", over=True)
+        version("6", "an install after them", "-r", six)
+        if adb(serial, "shell", "apksim", "stack").strip() != "none":
+            fail("an install after am force-stop could not stop the app started it")
+        quit(p, control, serial)
+        # A set of splits: the archive, or any APK of the folder, decides what the new process would run.
+        split_app, fixture = "dev.apksim.splitfixture", os.path.join(root, "testapks", "split-fixture", "split-fixture.apks")
+        archive, folder = shutil.copy(fixture, os.path.join(d, "set.apks")), os.path.join(d, "set")
+        os.mkdir(folder)
+        with zipfile.ZipFile(fixture) as z:
+            for name in z.namelist():
+                if name.endswith(".apk"):
+                    with open(os.path.join(folder, os.path.basename(name)), "wb") as f:
+                        f.write(z.read(name))
+        for how, target, part in (("an archive of splits", archive, archive),
+                                  ("a folder of splits", folder, os.path.join(folder, "base-de.apk"))):
+            p, control, serial = launch(d, target, "--adb", "auto", "--locale", "de-DE")
+            stops_and_starts(how, split_app, ".Main")
+            os.rename(part, part + ".gone")  # first: within 2 s of a start nothing has read the running set yet
+            not_stopped("has changed since", f"am force-stop once {how} is gone or lacks one", over=True, app=split_app)
+            os.rename(part + ".gone", part)
+            with zipfile.ZipFile(part, "a") as z:
+                z.writestr("next", "1")
+            not_stopped("has changed since", f"am force-stop once {how} is another build", over=True, app=split_app)
+            quit(p, control, serial)
+        print("ok   am force-stop where the app cannot be stopped says so, and its status is 1")
+        # A build with no launcher activity, which a plain install refuses, and what is left once it restarts its own process.
+        none = unsigned(apk, os.path.join(d, "none.apk"), 8, renamed="android.intent.category.LAUNCHER")
+        p, control, serial = launch(d, five, "--adb", "auto")
+        refused("no launcher activity", "a build with no launcher activity", "-r", none)
+        adb(serial, "shell", "am", "force-stop", APP)
+        version("8", "the same after am force-stop", "-r", none)
+        up = "launching it again"
+        adb(serial, "shell", "am", "start", "-n", f"{APP}/.ExitActivity", "-a", "android.intent.action.VIEW", "-d", "'apksim://exit?kind=restart'", check=False)
+        deadline = time.time() + 30
+        while up not in (text := open(os.path.join(d, "log")).read()) or "versionCode=8" not in adb(serial, "shell", "dumpsys", "package", APP, check=False):
+            if time.time() > deadline or p.poll() is not None:
+                fail(f"a build with no launcher activity that restarted itself: exit {p.poll()}, {text[-1500:]}")
+            time.sleep(0.2)
+        time.sleep(1)
+        adb(serial, "shell", "am", "start", "-n", f"{APP}/.MainActivity")
+        if "MainActivity" not in (top := adb(serial, "shell", "apksim", "activity")):
+            fail(f"a start after that restart: {top.strip()}")
+        quit(p, control, serial)
+        print("ok   a build with no launcher activity: after am force-stop only, and it comes back from its own restart")
+        p, control, serial = launch(d, none, "--adb", "auto", "--activity", ".MainActivity")
+        stops_and_starts("a build with no launcher activity, launched with --activity", APP, ".MainActivity")
+        quit(p, control, serial)
+        # As on a device: installed, then its process dies as it starts. Here that is the device's end, as for any crash.
+        p, control, serial = launch(d, five, "--adb", "auto")
+        out = adb(serial, "install", "-r", unsigned(apk, os.path.join(d, "crashes.apk"), 7, renamed=f"{APP}.ComposeApp"), check=False)
+        if "Success" not in out or p.wait(timeout=30) != 10:
+            fail(f"a build that crashes as it starts: {out.strip()}, exit {p.poll()}")
+        print("ok   a build that crashes as it starts is installed, and the instance ends with 10")
+        if sys.platform != "darwin":
+            return
+        # A restart that fails: a JDK that is gone meanwhile (a clone of it, which takes no space).
+        with open(os.path.join(root, "work", "jdk.path")) as f:
+            jdk = os.path.join(root, f.readline().strip())
+        own = os.path.join(d, "jdk")
+        subprocess.run(["/bin/cp", "-Rc", os.path.realpath(jdk), own], check=True)
+        java = os.path.join(own, "bin", "java")
+        p, control, serial = launch(d, five, "--adb", "auto", env={"APKSIM_JAVA": java})
+        shell = subprocess.Popen([ADB, "-s", serial, "shell"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        adb(serial, "push", six, "/data/local/tmp/six.apk")
+        os.rename(java, java + ".gone")
+        now = adb(serial, "shell", "pm", "path", APP)
+        out = adb(serial, "shell", "pm install -r /data/local/tmp/six.apk; ls /data/local/tmp; pm path " + APP, check=False)
+        if "could not restart" not in out or "six.apk\n" not in out or now.strip() not in out:
+            fail(f"an update whose restart fails: {out.strip()}")
+        out = adb(serial, "shell", "pm install -r /data/local/tmp/six.apk > /data/local/tmp/out; cat /data/local/tmp/out", check=False)
+        if not out.startswith("Failure") or "Success" in out:
+            fail(f"the same, into a file: {out!r}")
+        os.rename(java + ".gone", java)
+        version("6", "the same update, once it can restart", "-r", six)
+        out = shell.communicate("echo still here\nexit\n", timeout=30)[0]
+        if "\nstill here" not in out:
+            fail(f"a shell from before both: {out}")
+        quit(p, control, serial)
+        print("ok   an update whose restart fails: the client hears why, and the instance goes on")
+
+
 def main():
+    if sys.argv[1:2] == ["--log"] and len(sys.argv) == 3:
+        return log_check(sys.argv[2])
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "--update":
+        if len(sys.argv) == 4:
+            own_instances(*sys.argv[2:])
+        else:
+            serial = sys.argv[4]
+            subprocess.run([ADB, "connect", serial], capture_output=True, timeout=30)
+            adb(serial, "wait-for-device")
+            update(serial, *sys.argv[2:4])
+        print("adb update check passed")
+        return
     if len(sys.argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     serial, apk = sys.argv[1], sys.argv[2]
     subprocess.run([ADB, "connect", serial], capture_output=True, timeout=30)
     adb(serial, "wait-for-device")
+    first_dump(serial)  # first: nothing has read a window yet
     uiautomator_dump(serial)
+    background(serial)
     screenrecord(serial)
     logcat_formats(serial)
     activity_flags(serial)
+    deep_links(serial)
+    app_links(serial)
 
     out = adb(serial, "install", "-t", "-g", apk)
     if "Success" not in out:
@@ -594,27 +1621,15 @@ def main():
     if f"instrumentation:{PKG}/{PKG}.UiServer" not in adb(serial, "shell", "pm", "list", "instrumentation"):
         fail("pm list instrumentation does not list the server")
 
-    # Started as the Android CLI starts its server: in the background, read until it reports it is listening.
-    proc = subprocess.Popen([ADB, "-s", serial, "shell", f"am instrument -w {PKG}/.UiServer &"],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    # readline() blocks, so a server that never reports (or never prints a whole line) is ended by a timer.
-    timer = threading.Timer(60, proc.kill)
-    timer.start()
-    seen = ""
-    while True:
-        line = proc.stdout.readline()
-        if not line:
-            break
-        seen += line
-        if "INSTRUMENTATION_STATUS_CODE: 200" in line:
-            break
-    timer.cancel()
-    # The client goes away, as the CLI's does (the server keeps running); reaped either way.
-    proc.kill()
-    proc.wait(timeout=10)
-    proc.stdout.close()
-    if "INSTRUMENTATION_STATUS_CODE: 200" not in seen:
-        fail(f"am instrument never reported status 200: {seen.strip()}")
+    start_server(serial)
+    crash_handling(serial)
+    killed_in_background(serial)
+    stopped_server(serial)
+    stopped_while_starting(serial)
+    stopped_in_accept(serial)
+    stopped_in_poll(serial)
+    stopped_in_status(serial)
+    start_server(serial)
 
     info = adb(serial, "shell", "am", "broadcast", "-a", f"{PKG}.GET_INFO")
     if f'data="version=uiserver-1 socket={SOCKET}"' not in info:
@@ -622,6 +1637,15 @@ def main():
 
     port = int(adb(serial, "forward", "tcp:0", f"localabstract:{SOCKET}").strip())
     try:
+        over_descriptor(port)
+        socket_pair(port)
+        # 0: no prefetch; 40: depth first and uninterruptible, as a tool that reads the whole tree at once asks for it.
+        nodes = [int(request(port, f"nodes {strategy}")) for strategy in (0, 40)]
+        if nodes[0] < 10 or nodes[1] != nodes[0]:
+            fail(f"the window has {nodes[0]} nodes, and {nodes[1]} read with an uninterruptible prefetch")
+        both = request(port, "nodes 12")  # two descendant strategies at once, hybrid and depth first
+        if both != "IllegalArgumentException":
+            fail(f"two descendant prefetching strategies at once: {both}")
         adb(serial, "shell", "input", "tap", "130", "1690")  # the Home tab
         time.sleep(1)
         texts = request(port, "texts")
@@ -655,9 +1679,13 @@ def main():
             time.sleep(0.1)
         else:
             fail(f"the hold had not lifted 5 s after input swipe returned (wanted {want!r}): {texts}")
+        typed_keys(serial, port)
+        undelivered(port)
+        several_fingers(serial, port)
         bluetooth(serial, port)
         dumpsys(serial)
         covered_windows(serial, port)
+        background_root(serial, port)
         if request(port, "finish") != "ok":
             fail("finish was not answered")
     finally:
@@ -668,8 +1696,8 @@ def main():
         fail("adb uninstall failed")
     if len(sys.argv) == 4:
         granting_install(serial, sys.argv[3])
-    print("adb check passed: uiautomator dump, install, am instrument, am broadcast, forward to a local socket,"
-          " UiAutomation read and tap, input swipe hold, clear-task, no-history and clear-top starts, pm list features, svc bluetooth, dumpsys, windows covered by dialogs")
+    print("adb check passed: uiautomator dump, install, am instrument, am force-stop, am broadcast, forward to a local socket, its file descriptor,"
+          " UiAutomation read, tap and typed keys, input swipe hold, clear-task, no-history and clear-top starts, deep links, pm list features, svc bluetooth, dumpsys, windows covered by dialogs")
 
 
 if __name__ == "__main__":

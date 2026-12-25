@@ -44,10 +44,12 @@ class SlotStateActivity : ComponentActivity() {
     var sysfs by remember { mutableStateOf(sysfs()) }
     var own by remember { mutableStateOf(describeData(this)) }
     var media by remember { mutableStateOf(downloads(this)) }
-    Column(Modifier.fillMaxSize().padding(24.dp)) {
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
       Text("Slot state", style = MaterialTheme.typography.titleLarge)
       Text("at app start: ${ComposeApp.slotAtCreate}")
       Text("own data at app start: ${ComposeApp.dataAtCreate}")
+      Text("at attach: ${ComposeApp.attachAtStart} createFile=${ComposeApp.attachFileAtCreate}",
+          style = MaterialTheme.typography.bodySmall)
       Text("now: $now")
       Text("typed: $typed")
       Text("storage: ${storage()}")
@@ -57,6 +59,9 @@ class SlotStateActivity : ComponentActivity() {
       Text("media: $media")
       // A hardware state node read straight from /sys, as a camera privacy cover's app does (--sysfs, `sysfs` command).
       Text("sysfs: $sysfs")
+      Text("proc: ${proc()}")
+      Text("processors: ${processors()}")
+      Text("open files: own ${ComposeApp.openFileAtClassInit.takeIf { it != "named" } ?: openFile(filesDir)}, sdcard ${openFile(getExternalFilesDir(null)!!)}")
       Button(onClick = { sysfs = sysfs() }, Modifier.testTag("reread")) { Text("Reread") }
       Text("font scale: ${resources.configuration.fontScale}")
       Button(onClick = {
@@ -73,12 +78,13 @@ class SlotStateActivity : ComponentActivity() {
         typed = typed(this@SlotStateActivity)
         try {
           File(Environment.getExternalStorageDirectory(), FILE).writeText("written")
+          ComposeApp.attachIdSnapshot?.let { File(filesDir, "apksim-attach-id.txt").writeText(it) }
         } catch (e: Exception) {
           // same
         }
         now = describe(this@SlotStateActivity)
         media = saveDownload(this@SlotStateActivity)
-      }, Modifier.padding(top = 24.dp).testTag("write")) { Text("Write") }
+      }, Modifier.padding(top = 8.dp).testTag("write")) { Text("Write") }
       // The app changing what --data-file seeded, and leaving the backup an interrupted preferences write would.
       Button(onClick = {
         getSharedPreferences("apksim-seed", MODE_PRIVATE).edit().putString("source", "by-app").commit()
@@ -134,6 +140,40 @@ class SlotStateActivity : ComponentActivity() {
     java.io.FileReader("/sys/devices/apksim-test/state").useLines { it.firstOrNull() ?: "empty" }
   } catch (e: java.io.FileNotFoundException) {
     "missing"
+  }
+
+  /** /proc/self/stat as the app start read it (ComposeApp's static initializer and attachBaseContext), one answer if they agree. */
+  private fun proc() = listOf(ComposeApp.statAtClassInit, ComposeApp.statAtAttach).map(::proc).distinct().joinToString(" / ")
+
+  /** The kernel's list of possible processors and how many /proc/cpuinfo has, as this process reads them: a Mac has neither file. */
+  private fun processors(): String = try {
+    "${File("/sys/devices/system/cpu/possible").readText().trim()}, ${File("/proc/cpuinfo").readLines().count { it.startsWith("processor\t") }} in cpuinfo"
+  } catch (e: java.io.IOException) {
+    "missing (${e.message})"
+  }
+
+  /** Whether a file open in [dir] is in /proc/self/fd under its name there: "named", "other" (at another path), or what is wrong. */
+  private fun openFile(dir: File): String = try {
+    val file = File(dir, "apksim-open-file")
+    val said = java.io.RandomAccessFile(file, "rw").use {
+      val links = File("/proc/self/fd").listFiles().orEmpty().mapNotNull {
+        try { android.system.Os.readlink(it.path) } catch (e: android.system.ErrnoException) { null }  // closed since, or not to be told
+      }
+      if (file.path in links || file.canonicalPath in links) "named" else if (links.any { it.endsWith("/apksim-open-file") }) "other" else "missing"
+    }
+    file.delete()
+    said
+  } catch (e: java.io.IOException) {
+    "failed: ${e.message}"
+  }
+
+  /** Whose [stat] is, and whether its start is this process's. */
+  private fun proc(stat: String?): String {
+    if (stat == null) return "missing"
+    val ticks = stat.substringAfterLast(") ").split(" ")[22 - 3].toLong()
+    val before = android.os.Process.getStartElapsedRealtime() - ticks * 10  // 100 ticks a second
+    val pid = if (stat.startsWith("${android.os.Process.myPid()} (")) "own pid" else "another's pid"
+    return "$pid, ${if (before in -10..10_000) "started with the process" else "started $before ms before the process"}"
   }
 
   /**

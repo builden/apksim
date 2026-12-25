@@ -110,11 +110,11 @@ An Espresso test in `src/androidTest` runs here from the APKs Gradle already bui
 
     `-e class` also takes `Class#method` for one test and a comma-separated list. The [quick start](#quick-start) has the whole-APK run and the CI runner.
 
-3. Read the result. The run prints what `am instrument -w -r` prints on a device, an `INSTRUMENTATION_STATUS` block per test, and exits 1 on any failure. For JUnit XML, run the same APKs through `scripts/instrument.py` with `--xml` (app APK first there). To watch the test, add [`--window`](#watching-a-run).
+3. Read the result. Like `am instrument -w -r`, the run prints `INSTRUMENTATION_STATUS` blocks for each test's start and end, and exits 1 on any failure. A call to `Instrumentation.sendStatus` prints its own block with the bundle's keys and values and an `INSTRUMENTATION_STATUS_CODE` line. Use `--instrument` directly to collect these measurements. For JUnit XML, `scripts/instrument.py` with `--xml` requests just the runner's results (app APK first there). To watch the test, add [`--window`](#watching-a-run).
 
 **Use Espresso 3.7.0 or newer.** apksim runs Android 17, which no longer has `InputManager.getInstance()`. Older versions of `espresso-core` call it and fail with a `NoSuchMethodException`, so set `androidx.test.espresso:espresso-core:3.7.0` in the app's `androidTest` dependencies.
 
-**Compared with `connectedAndroidTest`:** the APKs are the same, but there is no device or emulator to boot, and nothing to install on one. Each test gets a fresh `Application` and data folder. Tests run the Robolectric way, not the device way: the test body runs on the main thread, on a simulated clock that skips idle time (`--realtime-clock` switches to real time).
+**Compared with `connectedAndroidTest`:** the APKs are the same, but there is no device or emulator to boot, and nothing to install on one. Each test gets a fresh `Application` and data folder (with some runners, [each class](#what-the-tests-of-one-process-share)). Tests run the Robolectric way, not the device way: the test body runs on the main thread, on a simulated clock that skips idle time (`--realtime-clock` switches to real time). Calls that a device makes on the instrumentation thread still work from the body. These include `Instrumentation.sendKeyDownUpSync`, `sendStringSync`, `sendPointerSync` and the other `send*Sync` input methods, `waitForMonitor`, `CountDownLatch.await` and `Thread.sleep`: the main thread runs its queue while they wait, and input goes to the focused window, a dialog's included.
 
 **Compared with Robolectric local tests:** those live in `src/test` and run your classes on the JVM as Gradle compiled them from source. This runs the built APKs: the app's DEX code as packaged, R8's output included, with its resources and manifest, and the tests you already have in `src/androidTest`.
 
@@ -155,12 +155,14 @@ Runs up to `N` tests of one class per process, then exits. Combine with `--isola
 
 ### What the tests of one process share
 
-A run without `--isolate` is one process, as `am instrument` is on a device: test classes run in name order and a class's tests in JUnit's order, app statics carry over, and so do the system's limits on an app. Each test gets a fresh `Application`.
+A run without `--isolate` is one process, as `am instrument` is on a device: test classes run in name order and a class's tests in JUnit's order, app statics carry over, and so do the system's limits on an app. Each test gets a fresh `Application`; the tests of a class with a third-party runner (TestParameterInjector, `MockitoJUnitRunner`) share one, and so do those of a `@RunWith(JUnit4::class)` class that has a `@BeforeClass`, `@AfterClass` or `@ClassRule`.
 
+- **Class fixtures with `AndroidJUnit4`, `Parameterized` or no `@RunWith`:** each test's fresh `Application` comes after `@BeforeClass` and `@ClassRule` have run, so preferences, files and permissions they set up are gone by then (statics stay). Set those up in `@Before` or a `@Rule`, or run the class with `JUnit4`.
 - **Leaked registrations add up:** Android refuses an app its 100th outstanding network callback (`TooManyRequestsException`) and its 1001st broadcast receiver, whichever test asks for it. What a test class's own code leaves registered counts in the next tests here too. What the app's code leaves is not counted, because a leak cannot be told from a singleton that each test's fresh `Application` registers again. Within a test, all of it counts, and the 501st alarm and the 152nd job are refused as well.
 - **Finding the app's leaks:** a run whose tests left half a limit or more ends with a line on stderr that says where they were registered. `--jvm -Dapksim.systemLimits=report` prints it for any number. `=strict` counts them across tests as a device would, but may also refuse a singleton that the `Application` does not hold.
 - **Shards hide leaks:** each process starts at zero, so `--shards` and `--isolate` need more tests to reach a limit.
 - **Turning it off:** `=test` counts each test alone, `=false` removes the limits.
+- **Touch mode carries over:** touch mode belongs to the display, so a test that ends after a key (Tab, a typed character) leaves the next test's windows out of touch mode until something taps the screen, as on an emulator. The first test of a process starts in touch mode, like a freshly booted phone. Taps and keys sent through UiAutomator, `UiAutomation.injectInputEvent` or Espresso switch it for every window of the app, including dialogs and popups opened later. So does the app's own `requestInputMode(InputMode.Keyboard)`. Compose's `performTouchInput` and `performKeyInput` don't switch it, on a device either. A test that needs a known mode can set it with `Instrumentation.setInTouchMode` or `executeShellCommand("apksim touchmode on|off")`. Each `--isolate` process starts in touch mode, whatever the test before it left.
 
 ### Crash &amp; hang resilience
 
@@ -175,8 +177,8 @@ A run without `--isolate` is one process, as `am instrument` is on a device: tes
 <div class="beam-sec-col" markdown>
 <div class="sim-card-label">Supported out of the box</div>
 
-- **Frameworks:** Compose UI (`createComposeRule`, `createAndroidComposeRule`), Espresso, `ActivityScenario`, UiAutomator, AndroidX Test rules, `Parameterized`, and custom `AndroidJUnitRunner.newApplication`.
-- **Rendering:** Offscreen GLES 2.0/3.0, EGL14, and legacy EGL10 via ANGLE/Metal (macOS) or Mesa (Linux).
+- **Frameworks:** Compose UI (`createComposeRule`, `createAndroidComposeRule`), Espresso, `ActivityScenario`, UiAutomator, AndroidX Test rules, Hilt, custom `AndroidJUnitRunner.newApplication`, and any JUnit runner in `@RunWith` (`JUnit4`, `Parameterized`, `Suite`, TestParameterInjector, a suite's own).
+- **Rendering:** Offscreen GLES 2.0/3.0, EGL14, and legacy EGL10 via ANGLE/Metal (macOS, with [`apksim gles install`](installation.md#flutter-apps-on-a-mac) or the Android SDK's emulator) or Mesa (Linux).
 - **Device environment:** `ANDROID_ID`, granted normal permissions, AndroidX Startup providers, validated network, test APK assets, `--start-activities`, and `UiAutomation` shell commands (`settings`, `getprop`, `logcat`, `am broadcast`).
 - **Clock modes:** Robolectric-style simulated clock by default (skips idle time); pass `--realtime-clock` for UI with real-time delays or timeouts.
 </div>
@@ -186,6 +188,7 @@ A run without `--isolate` is one process, as `am instrument` is on a device: tes
 - **Runtime permissions** start denied, as after a plain `adb install`. Android Gradle's connected tests may install with `-g`, which grants them all: `instrument.py --grant-permissions` (`apksim --permissions grant`) does the same, so the suite takes the path it took there.
 - **Match CI emulators:** pass `--timezone` and `--device tablet` after `--` to mirror your existing emulator config.
 - **Mockito:** `--mock-maker auto` (default) swaps ART mock makers (`dexmaker`/`mockito-android`) for Mockito's JVM subclass maker automatically.
+- **MockK and inline mocks:** `mockk-android`'s final-class, `mockkObject`, `mockkStatic` and `mockkConstructor` mocks, Mockito's inline mock maker, and a test's own `ByteBuddyAgent.install()` get a Java agent that apksim loads in the test process the first time one asks (under 0.1 s, once per process). Nothing to set up.
 - **Not supported:** multi-process tests waiting on another process, and `adb shell am instrument` of external test APKs.
 </div>
 </div>

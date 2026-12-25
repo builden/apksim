@@ -4,6 +4,11 @@ Agent reference notes, moved out of AGENTS.md so they are read only when needed.
 code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's index says which.
 
 ## Code notes
+- `invoke-direct` can name a constructor whose forwarding body the optimizer removed. ART finds the same descriptor up
+  the superclass chain. HotSpot requires the declaring class at `invokespecial` (`MethodTranslator.constructorOwner`).
+  Follow known app classes, stopping at the first declaration or a Java or Android parent. A missing class outside
+  that chain leaves the call unchanged. No constructor is added for reflection. Checked on Android 13 and the JVM
+  with `elided-init.dex` (two missing levels, a declared overload, arguments and a platform parent).
 - DEX `const-class` for a primitive emits the wrapper's `TYPE` field. An `ldc` of the descriptor would make
   HotSpot look for a class named e.g. `I`. `primitive-class.dex` exercises a primitive literal passed to
   `Array.newInstance` to make a multidimensional array.
@@ -12,7 +17,22 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   caller. The translator applies the adjustment after the call so it preserves virtual dispatch and adds no
   apksim frame to the capture. `stack-trace.dex` checks the caller positions and that a terminated thread
   still returns an empty stack.
+- Older D8/R8 builds can omit `ACC_PUBLIC` from a nested type's or nested `@interface`'s DEX `class_def` while keeping
+  `ACC_PUBLIC` or `ACC_PROTECTED` in `dalvik.annotation.InnerClass`; `ClassTranslator` promotes top-level `ACC_PUBLIC`
+  from `innerAccess` (leaving package-private and `private` nested classes non-public) so OpenJDK's `ProxyBuilder` and
+  cross-package callers can access them. Checked by `inner-public.dex` (`scripts/check-translator.sh`).
 - `AppClasses`: adds an `apksim:` URL to the JVM app class path. Class bytes are translated from DEX on demand.
+  The JDK percent-encodes the name it asks that URL for, so its handler decodes it (`MappedClassPath.decodePercent`, as
+  the runtime's own class path does). Without that, a class or Java resource with a space or a non-ASCII letter in its
+  name was not found: Kotlin names the classes of a method's body after the method, so a test called
+  `when tapped then ...` ran until its first object or coroutine, then failed with NoClassDefFoundError. `EncodedNamesTest`
+  in the test app checks it. DEX takes a space in a name only from minSdk 30 (D8 refuses it below), and no comma,
+  parenthesis or `+` at any level. Not done: characters outside the BMP (emoji), whose surrogates the JDK encodes one by
+  one; and the startup cache of a pair of APKs (`APKSIM_TEST_AOT`, `--build-apk-aot --test`; launch.md "Per-APK AOT
+  cache, test runs") when a class the tests load, or one such a class refers to, has a space in its name. The JDK's
+  `AOTMode=create` stops with `class list format error`, so no cache is built; the tests still pass without it. An APK's
+  launch cache has the same limit when such a class is loaded at startup. Leaving those classes out of the class list
+  `ApkAot` hands to `create` should fix it (tried by hand, on a launch cache only).
   DEX files are mapped from the APK (`DexFile` reads a `ByteBuffer`), not copied onto the heap; compressed ones
   (APKs for older Android versions) are inflated once into the APK's cache entry's `dex/` (`ApkCache`) and mapped from there
   (inflating the test app's 36 MB took ~60 ms a launch). Classes are found by binary search of the DEX's sorted
@@ -42,14 +62,23 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   mtime, never for the cap. File locks, not PIDs, as containers sharing a cache
   volume repeat PIDs. `scripts/apk-cache-check.sh` checks it (CI: `ci-smoke.sh`).
 - `ClassCache`: translated classes kept between launches in `work/cache/classes/<runtime hash>/<dex crc>.pack`.
-  An entry is used only while the "is X an interface?" answers it was translated with still hold, and the
-  hierarchy answers a retargeted super call used (the translator's only inputs from other classes; each kept as 14
-  bits of a hash in two one-byte answers, so a changed hierarchy leaves a stale entry in use once in ~16,000).
+  An entry is reused while the interface answers, the hierarchy answers for retargeted super calls and
+  constructors, and the enum names used in annotations still match. Each hierarchy or enum answer takes 14
+  bits of a hash in two one-byte answers, so a changed answer can go undetected about once in 16,000.
   `<package>.classes` lists what the app loaded, so worker threads pre-translate the classes of changed DEX files once
   the app asks for its first class. `--jvm -Dapksim.classCache=false` turns it off.
   *A pack* ("AXC2", `ClassCache.Pack`) is mapped, not read: its classes one after another, then a table of name hashes
   and offsets sorted by hash, in which a class is found when it is asked for. The old format was read whole into a map
-  as the pack was opened, which a pack holding every class of its DEX file made dear for each test process.
+  as the pack was opened, which a pack holding every class of its DEX file made dear for each test process. `get()`
+  reads already-open packs without taking `ClassCache`'s monitor (`Pack.read` is a `ConcurrentHashMap`, `loaded[]` uses
+  release/acquire `VarHandle` accesses, `hits` is an `AtomicInteger`, and `loaded()` skips synchronizing for names
+  already in the immutable `previousSet`), so the `answer` callback must be thread-safe. Before that, `apksim-load-*`
+  workers contended on the single `ClassCache` monitor while holding `BuiltinClassLoader` locks and blocked the main
+  thread for 26–38 ms during warm startup (alongside `InstallState.seesBrowser()` re-parsing `AndroidManifest.xml`,
+  which now checks `AppInfo.manifestHasQueriesOrAll` first): fixing both brought warm first frame on the test app from
+  +23% down to +7.6% against v0.90.0 (blocked time 0 ms). `Pack.open` skips `setLastModifiedTime` when a pack was
+  touched within 5 minutes (`Pack.TOUCH_SKIP_MS`), and `capPacks` widens its 1-hour guard by that margin so a pack used
+  within the hour is never dropped.
   *Saves merge*: a save takes `save.lock` in the folder, reads the pack that is there then and adds its classes to it
   (raw copies of the entries), and renames the new file over it. Before, a process wrote what it had read at its start plus its own, so
   of the test processes that ended at the same moments the last to save lost the others' classes (the test app's packs
@@ -57,6 +86,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   (a stopped process holds it) is done without, from then on at once. A damaged pack counts as empty until its file is replaced.
   *In a test run* a process looks again (at most every 50 ms a DEX file, by the file's inode and size) at a pack that
   lacked a class, for what another process has saved since: an `apksim --prepare` beside it, or its neighbours.
+- Beside `classes/`, `cache/shaders/` keeps the shaders ANGLE compiled for apps that draw with their own GLES (native.md "ANGLE's shaders"), and on Linux Mesa's own cache (`MESA_SHADER_CACHE_DIR`).
 - `Prepare` (`apksim --prepare [--instrument TEST.apk] APP.apk`, also written `--prepare APP.apk TEST.apk`): fills what
   a first run would fill, running none of the APKs' code: `ApkCache`'s entry, and every class of every DEX file
   translated into its pack (`AppClasses.translateAll`: a DEX file at a time, on two thirds of the cores,
@@ -69,6 +99,14 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   Whole packs are 2-3 times what a suite loads (112 MB for the test app's pair, 168 MB for a large app), so
   A sweep also drops the temporary files of saves killed over an hour ago (a whole pack's can be 170 MB). `ClassCache.capPacks` keeps the folder under 2 GB (`-Dapksim.classCacheMB`), dropping the packs used longest ago, never one used
   within the hour; it runs with the sweep after a save or a fill. `scripts/class-cache-fill-check.sh` checks all of it.
+  `apksim --prepare-startup APP.apk` builds the APK cache and partial class packs without running app code.
+  It uses compatible load hints for that package and any class rules in
+  [`--prepare-profile FILE`](../baseline-profile.md#preparing-the-recorded-classes), resolved against the current
+  DEX files. It accepts class lines with flags retained by profile merging and ignores method and array rules.
+  It leaves the load hints alone. With neither, it fills only the APK cache. An explicit profile with
+  no matching classes fails. The default is one worker below 1,024 names, up to two above that threshold
+  (`-Dapksim.prepareThreads`). A standalone preparation reports failure if it cannot save the DEX or class cache.
+  It reports an interrupted wait or a DEX write still pending after 1.5 s separately from a failed write.
   The runtime hash (the folder's name) covers what a translation depends on, not the whole of apksim
   (`ClassCache.keyPart`): the entries of `dev/apksim/dex/`, `AppClasses` and `ClassCache` (and their nested classes),
   the stand-ins outside `dev/apksim/` an app's code may call (window extensions, GLES, wearable: what a translation
@@ -92,8 +130,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   property the translator reads that `ClassCache.open` adds no suffix for, and on a class or resource the translator
   loads by name. It runs `ClassCacheKeyCheck` first, with apksim's class path, for what a reference scan cannot see:
   each class outside `dev/apksim/` the key leaves out must be a copy of a class of another jar on the class path, of
-  the same kind (interface or class), or one of apksim's own two it lists with the reason no app names them
-  (`ApksimClock`, a thread of the `FailOnTimeout` copy); every `KEYED_CLASSES` name must be a class of the jar; and the
+  the same kind (interface or class), or one of apksim's own classes listed with the reason no app names them
+  (for example `ApksimClock`, `ApksimResults` and a thread of the `FailOnTimeout` copy); every `KEYED_CLASSES` name must be a class of the jar; and the
   key must change with the `android-all*.jar` names and the JDK's release. Narrowing the key to the translator alone,
   or dropping one of those inputs, fails it (each tried). Failure
   bundles' `runtime:` line names the whole jar (`ClassCache.jarHash`) and this key. `scripts/build.sh` renames a new
@@ -154,11 +192,11 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   The R8 app's first launch, local, no class cache, medians of 5 interleaved: 633 ms without the profile and 539 ms
   with it (5 threads: 534 ms) one day, 542 and 514 ms another; 355 ms with exact hints and no translations (the main
   thread still translates 500-1,000 classes itself without them), 250 ms cached. `-Dapksim.baselineProfile=false`
-  turns it off (on the launcher's warm list, as is `-Dapksim.speculateThreads`). `ci-smoke.sh`'s minified app leg
+  turns it off (on the launcher's warm list, as is `-Dapksim.speculateThreads`). `ci-smoke.sh`'s `minified` part
   checks that its first launch in the image finds, parses and matches its profile, and
   `scripts/check-baseline-profile.sh` (CI quick checks) reads profiles it encodes back field for field, refuses
-  malformed ones (every cut of the file, sizes past it) in time without allocating what they claim, and matches the
-  minified test app's profile to its DEX files by zip CRC.
+  malformed ones (every cut of the file, sizes past it) in time without allocating what they claim, and with the
+  minified APK there matches its profile to its DEX files by zip CRC (in CI the `minified` leg does that, which has the APK).
   A DEX file with a new CRC is not all new (issue 558): a rebuilt debug app changes nearly every file's checksum while
   ~99.7% of its classes are what they were, a string added anywhere moving every later index. Each saved class is also
   in `<package>.index` (content hash -> the pack holding it, entries whose pack is gone dropped at each save), by
@@ -188,9 +226,25 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   instruction that can throw (returns cannot), and only there: merging more (a handler's live registers at every
   block of its range, or at a return) typed ints and floats as references and dropped them
   (`-Dapksim.debugTypes=owner/Class.method` reports such a merge). Methods over 64 KB are split automatically
-  (`emitSplit`). In methods without explicit monitors, long straight-line blocks get extra boundaries
-  so they fit into chunks. An invoke or filled-new-array stays with its move-result. A single oversized
-  instruction or a long block in a method with monitor operations can still exceed the limit.
+  (`emitSplit`). Long straight-line blocks get extra boundaries so they fit into chunks. An invoke or filled-new-array stays with its move-result. A chunk holds 2,500 DEX code
+  units, about 12 KB of JVM code in most initializers. When a chunk is still over the limit (a call with 40 arguments
+  is 3 units and over 200 bytes), `ClassTranslator` translates the class again with half as many units for that
+  method, until every chunk fits (issue 1047, `wide-calls.dex`). Overloads that are both split name their chunks apart
+  (`fill$apksim$0`, `fill$1$apksim$0`): with one name the JVM ran one overload's code for both. A single oversized
+  instruction can still exceed the limit.
+  **Locks in a split method** (issue 1094, `monitors-d8-debug.dex`, `monitors-r8.dex`): a JVM method must release the
+  locks it took, so no chunk takes one. A chunk that reaches a monitor-enter or -exit leaves the object in the result's
+  register slot and returns `-2 - instruction`; the driver, the split method itself, does it and calls the chunk with
+  the next block. So a `synchronized` block may be divided anywhere, be larger than a chunk, nest, and be left by an
+  exception or a return; what the monitor instruction itself throws (a null lock) goes to its DEX handlers from the
+  driver. A synchronized method is the same: D8 and R8 write its lock as explicit instructions. HotSpot does not compile
+  a method whose locks it cannot pair (`COMPILE SKIPPED: ... unbalanced monitors`), so a driver with locks is always
+  interpreted; the chunks are not affected. If the stack overflows between driver and chunk, the interpreter releases
+  the driver's locks. Before this, a divided block failed with IllegalMonitorStateException and a long one with
+  MethodTooLargeException. The driver has the size limit too: a `synchronized` block takes about 88 bytes of it, so a
+  split method with more than about 740 of them still fails with MethodTooLargeException (650 worked). Not compared
+  with a device; no app has been seen with the shape. The driver gives a monitor instruction its source line when lines
+  are translated; `check-translator.sh` runs these two fixtures a second time with `-Dapksim.debugInfo=true` for that.
   It also rewrites app calls: `System.loadLibrary` → `Natives`, `new RuntimeShader` →
   `TrackedRuntimeShader`, `Canvas.draw*(…Paint)` of shapes and paths → `GpuCanvas`, `RenderEffect.create*` → `GpuEffects`,
   `new RenderNode` → `GpuRenderNode`, wall-clock reads (`System.currentTimeMillis`, java.time `X.now()`,
@@ -204,6 +258,52 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   instruction only with debug info), DEX references sit in arrays by index shared across threads' views. That
   halved translation time and allocation; a translator change must leave `translate-all.java`'s output identical
   unless it means to change the bytecode.
+- **A line counter (`--coverage`) stays out of a try range whose handler reads an object from a register that holds none
+  there** (`MethodTranslator.misleadsHandler`, `coveredTries`). A counter cannot throw, but HotSpot takes its bytecodes for
+  ones that can: a GC that finds the method interpreted follows them to the handler with the registers as they are, and
+  ends the process ("Rewriting method not allowed at this stage") when one is an int where the handler wants a lock. It ended a
+  CI run with `--coverage` in `SystemLimitsTest#networkCallbacksRunOutAt100`, and only when a GC came at that moment. The other counters stay inside: one outside
+  every try while a lock is held would keep the method from being compiled. `check-translator.sh`'s third pass covers D8's
+  debug fixture and collects inside such a method; the translator before the fix ends the JVM there every time.
+- **React Native timers** use a deadline from `nanoTime()` in `JavaTimerManager.createTimer`. The frame
+  callback compares it with a Choreographer timestamp. The host JVM can have days of uptime while the simulated frame clock has seconds.
+  `MethodTranslator` uses `android.os.SystemClock.uptimeNanos()` for that read, both through the React Native
+  wrapper and after R8 inlines it (`ReactTimerTest`). Other reads keep host time, so polling loops can make progress.
+  During a normal launch a worker can create a timer partway through a looper turn. `FrameTimerClock`
+  projects the elapsed part of the turn onto simulated uptime without advancing the looper, bounded by
+  the amount Host can catch up. Before polling, Host adds the requested idle sleep to the 50 ms
+  allowance. The next frame anchor resets it. Instrumentation has no Host anchor and keeps its existing clock.
+  `scripts/worker-timer-check.sh` exercises both call sites during one main-thread turn.
+  The match follows a relocated `react/modules/core/JavaTimerManager` and its own `react/common/SystemClock`.
+  In a video player, a relocated copy scheduled a 295 ms tap timer six days ahead of the frame clock. With both on uptime,
+  tapping the video paused it, resumed it and paused it again. The D8 and R8 fixtures count both clock reads
+  and check that a different caller, method or wrapper namespace still uses host time.
+  In React Native 0.86.3, repeating timers reschedule
+  from the frame itself and idle callbacks already use Android uptime. To check the full path, use the
+  [Expo example in #1055](https://github.com/aglose/apksim/issues/1055) and verify the rendered text contains
+  `setTimeout-0`, `setTimeout-200`, `setTimeout-3000` and `requestAnimationFrame` after the first frame.
+- **Byte Buddy advice** (`MethodTranslator.parametersInPlace`, `ClassTranslator.isAdvice`): a method annotated
+  `@Advice.OnMethodEnter` or `@Advice.OnMethodExit` (any package ending in `/asm/Advice`, so relocated copies too) keeps
+  a parameter it may write in its argument slot, with or without debug info. Byte Buddy
+  inlines advice code into the advised method and maps the advice's parameter slots onto that method's, so MockK's and
+  Mockito's exit advice set the mocked call's answer with `returned = callable.call()`. Other methods' written
+  parameters get a copy at entry (`copyParams`), and the write went to the copy: every inline mock answered null
+  (instrumentation-tests.md, "Inline mocking"). The parameters it may write (`ClassTranslator.writableParams`) are those
+  Byte Buddy takes a write to: `@Advice.Local`, and an `@Advice` annotation with `readOnly = false` (`Return`,
+  `Argument`, `This`, `Enter`, `Exit`, `Thrown`, `FieldValue`, `AllArguments`; the default is true). MockK's and
+  Mockito's answers go to `@Advice.Return(readOnly = false)`. The others keep the copy: D8 `--release` reuses a dead
+  parameter's register, and Mockito's `MockMethodAdvice.enter` got its dispatcher stored in the slot of the
+  `@Identifier String` constant ("Cannot write to constant value", so no inline mock was made). A register D8 also uses
+  for a value of another kind or width keeps its copy even when the parameter is writable, or Byte Buddy would write
+  that value into the advised method's argument; one of the same kind cannot be told from a write and is stored in
+  place (none in MockK 1.14.11 or Mockito 5.11.0). Fixture: `testapks/translator-fixture/advice.dex` (`advice/`:
+  `Checks` built with `javac -g` and D8 `--debug` as a library jar is, `Reuse` with D8 `--release`), in which
+  `TranslatorCheck.adviceParameters` finds a writable parameter copied at entry (7 without any of this) and a store to
+  a read-only parameter's slot (4 with every parameter kept in place). Not done: D8 `--release` removes the exit advice's
+  `returned = callable.call()` itself, as nothing reads the parameter after it, so with a test APK dexed that way an
+  inline mock is made but its stubs answer null, whatever the translator does. `translate-all.java`: the test app and a
+  large app (96,916 classes) identical; in test APKs
+  only the advice classes (MockK's three, Mockito's `MockMethodAdvice` and two nested ones).
 - **Super calls to an interface's default**: HotSpot takes an `invokespecial` of an interface method only through a
   direct superinterface of the caller; ART's invoke-super naming an interface runs that interface's default
   (`FindVirtualMethodForInterfaceSuper` on the named interface) whatever the path to it. R8 leaves calls naming an
@@ -220,6 +320,25 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `SuperCall3` (overriding superclass), `SuperCall4` (redeclaring own interface). Only those classes' bytecode changed
   (`translate-all.java`: the test app identical; jitsi 56 classes and demodulate 48, these and SoLoader's `mapLibraryName` call); the corpus's link check went from
   55 and 43 `icce-indirect-super` to 0.
+- **Protected calls on a sibling** (`ProtectedCalls`): ART lets a class call a protected method it inherits from another
+  package on any instance (`CanAccessMember` asks only whether the caller is a subclass of the declaring class).
+  HotSpot also wants the class the call names to be the caller, a superclass or a subclass of it
+  (`Reflection::verify_member_access`), and throws `IllegalAccessError`. javac refuses the shape, but
+  play-services-wearable ships it: `DataItemRef.getAssets` calls `DataBufferRef.getString` on a `DataItemAssetRef`.
+  Such an invoke-virtual names the closest superclass both share instead: the receiver is one, the same method
+  is found from there, and the receiver's class still selects what runs. Methods keep their access flags (making each
+  protected method public changes every class that has one, and what `getModifiers()` says). Only classes with a superclass of the app's in another package
+  ask the hierarchy anything, as each question is kept in the class cache and checked when the class is read: 15,261
+  questions in the test app against 1,143 before, its class cache 1% larger, cold launches the same within noise. Bytecode
+  (`translate-all.java`): the test app (debug and minified) and the Wear test app identical; of
+  play-services-wearable 18.2.0 and its dependencies (1,353 classes) that one class. Fixture: `ProtectedSibling`; only
+  the D8 build fails without this, as R8 makes the method public. `link-check.java` applies HotSpot's rule. A
+  method declared in the caller's own package is treated alike: with one class loader HotSpot takes either call, verified or not,
+  and with two (a DexClassLoader's class) it is another package. HotSpot's verifier refuses the call as rewritten too (`VerifyError: Bad access to
+  protected data`: the receiver is not the caller's class). apksim loads translated classes unverified, but recording an APK's
+  own AOT cache verifies them, so a class with such a call should be left out of that cache (tried on hand-made classes, not with `ApkAot`). Not done:
+  protected fields and constructors, a method declared by a framework class, a shared superclass that is itself
+  package-private in another package.
 - **Reflective access** (`dev.apksim.dex.ArtAccess`): ART's `Method.invoke`, `Constructor.newInstance` and `Field`
   reads and writes check only the member's own access against the caller (reflection.cc `VerifyAccess`), so a public
   member of a class that is not public is reachable from any package; the JDK checks the class's access too and throws
@@ -229,7 +348,7 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   marking every translated class public would change what `getModifiers()` reports. Instead, before each of app
   code's `Method.invoke`, `Constructor.newInstance`, `Field.get`/`set` and the eight primitive `getX`/`setX` pairs,
   `MethodTranslator.emitInvoke` passes the member, the receiver and the calling class (an `ldc` of the class being
-  translated) to `ArtAccess.method`/`constructor`/`fieldRead`/`fieldWrite`, and makes the call as written on the member
+  translated) to `ArtAccess.method` (by way of `JniNames.method`, "Class names with slashes")/`constructor`/`fieldRead`/`fieldWrite`, and makes the call as written on the member
   that comes back. That is the member itself for a public member of a public class or one already accessible (the
   usual call: two flag reads), and when ART would refuse the call too (a package-private or private member from
   elsewhere, a protected one on another class's instance, a final field written without `setAccessible`); else an
@@ -249,6 +368,62 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   DEX code names one of them); startup unchanged (`bench.py` interleaved on the test app from two fresh checkouts,
   warm medians 662/492/322/278 ms before against 381/281/266/262 after, the machine busy); the test app's suite
   passes (535 tests, none failed).
+- **Final fields** (`dev.apksim.dex.ArtFields`, from `ArtAccess`): code written for Android makes a final field
+  writable by clearing FINAL in `java.lang.reflect.Field`'s private `int accessFlags`. Expo does it twice: the dev
+  client's `ReactActivityDelegateWrapper.onCreate` replaces `ReactActivity.mDelegate` (issue 1048: a dev build stopped
+  there with `NoSuchFieldException: accessFlags`), and `ExpoLogBoxReflectionExtensionsKt.setProtectedDeclaredField`.
+  The JDK's Field keeps the same number in `modifiers`, which reflection's filter leaves out. App code's
+  `Class.getDeclaredField` and `getDeclaredFields` go to `ArtAccess`, one comparison for any class but Field; for Field
+  it hands out the JDK's `modifiers` Field (from `Class.getDeclaredFields0`, which does not filter) under ART's name
+  and flags. What the app writes is so what `getModifiers()` answers on that object, as on ART, and the JDK then lets
+  the instance field be set; a field cleared but not made accessible is written as ART allows it (its own access
+  only). No JVM option changes.
+  - **Static final fields.** ART 17 lets `setAccessible` alone suffice while the app targets 36 or lower, and refuses
+    from 37 on whatever the flags say, reading the field's own flags (`Field.cc ThrowIAEIfFieldIsNotOverwritable`,
+    `art_field-inl.h IsUnmodifiable`). The JDK always refuses, and answers a read or write of one whose FINAL was
+    cleared with `InternalError`. So a write ART allows goes to a copy of the Field whose accessor is the JDK's own for
+    that type with a setter of `jdk.internal.misc.Unsafe`'s; the app's object is not touched, and the first such write
+    opens `jdk.internal.misc` and `jdk.internal.reflect` to the runtime. Refused ones go to a copy with the declared
+    flags, for the JDK's `IllegalAccessException`. The JDK's own classes (named modules) stay refused.
+    **The limit:** HotSpot compiles a static final field's value into hot code as a constant, so a method compiled
+    before the write keeps the old value (a getter called 2 million times first still answered it; one compiled after
+    the write answers the new one). Apps write these at startup, before anything is hot.
+  - **Not covered:** `Executable.accessFlags` and the native pointers `Executable.artMethod` and `Field.artFieldIndex`
+    and `offset` stay `NoSuchFieldException`: nothing refuses a call for a Method's FINAL, and what reads the others
+    goes on to patch ART's own structures in memory, which do not exist here (`Field.class.getDeclaredFields()` lists
+    `accessFlags` alone). `Class` and `AccessibleObject` are passed to the JDK unchanged, so these throw it too:
+    `Class.accessFlags` (HotSpot takes a loaded class's FINAL from its own structures, so a number handed out would not
+    let anything extend the class) and the VM state ART keeps beside it (`classLoader`, `dexCache`, `status`,
+    `vtable`...), and `AccessibleObject.override`, which `setAccessible` and `isAccessible` write and read. Whether a
+    device's hidden-API policy lets an app reach those was not checked. Nor calls of `getDeclaredField` made through
+    `Method.invoke` or a method handle; a write by framework code with the app's Field; ART's refusal of a record's
+    final fields (translated records carry no `Record` attribute, so the JDK lets them be set).
+  - **Checks:** `fixture.FinalFields` in the translator fixture, run for targets 36 and 37 (Expo's sequence, every
+    primitive type, not accessible, refused, a class first initialized by the write), and `FinalFieldTest` in the test
+    app (its `-Papksim.targetSdk=37` build too). Expo's own `setProtectedDeclaredField`, from the corpus's syncup, throws before and writes the field after.
+    Bytecode changes only in the classes that call the two methods (`translate-all.java`: 57 of the test app's 34,862
+    classes, 70 of syncup's 27,429, exactly the callers). The test app's suite passes (1,034 tests, none failed).
+    ART's rules are read from its source (android17-release), not compared on a device.
+
+- **`ThreadPoolExecutor.setCorePoolSize` above the pool's maximum** (`dev.apksim.ThreadPools`, issue 1194): the JDK throws
+  IllegalArgumentException, Android took that check out for a library that sets the core size before the maximum
+  ("Android-changed" in libcore's `ojluni` ThreadPoolExecutor, android16-release). Picasso does, from its network listener,
+  and the crash ended an app at startup. A call on the class, on `ScheduledThreadPoolExecutor` or on a subclass of the
+  app's (found with the app's hierarchy, as for `loadClass`), a super call, and a call through an interface of the app's
+  whose receiver turns out to be a pool, first asks whether the size is above the maximum; if so `ThreadPools` sets it as
+  libcore does. Both read the JDK's own fields, as libcore's method does, not getters an app's subclass may override; the
+  package is opened only when one is needed (a size above the maximum, or a pool of a class of the app's). Every other
+  call stays the app's own, an app's override too (its super call is the one replaced). As on Android the maximum stays
+  as it was: a task given to the pool then gets a thread by the core size, while a thread started for a task already
+  waiting finds too many threads and ends.
+  - **Siblings:** android16-release's `java.util.concurrent` compared with JDK 24's, comments left out: no other
+    constructor or setter there takes what the JDK's refuses. Two differences that throw nothing are not handled:
+    `ScheduledThreadPoolExecutor` on Android drops delayed tasks already due when it is shut down with
+    `setExecuteExistingDelayedTasksAfterShutdownPolicy(false)`, and may skip missed runs of `scheduleAtFixedRate` (a
+    compat change). Calls by reflection keep the JDK's check.
+  - **Checks:** `fixture.Pools` in the translator fixture (R8 and D8; both threw before) and `ThreadPoolTest` in the test
+    app, not run on a device. `translate-all.java`: one of the test app's 34,904 classes changes, CameraX's
+    `CameraExecutor`, which makes such a call.
 
 - What the caches leave of a launch (2026-12-12, launch.md "Apps the cache was not trained on"): with a class cache
   and load hints, three corpus apps' warm launches translate nothing on the main thread and define their 2,000-2,600
@@ -258,6 +433,44 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   only on the first launch of a build. Known and not handled by the translator: a static initializer that loops over
   its own class's static fields runs each access through HotSpot's resolution path (launch.md "Static initializers
   that loop over their own fields"); caching such reads in locals is sound only between calls.
+
+## Kotlin's metadata
+A launch leaves `@kotlin.Metadata` out of an app that does not read it (`AppClasses.shouldStripKotlinMetadata`; 15-20% of
+the translated bytes of a build that is not minified; packs without it are in a `-nokm` folder of their own, and DEX files
+the app loads at run time follow the app's choice). `AppClasses.readsKotlinMetadata` tells, from all the app's DEX files as
+they are opened, and one sign is enough:
+- **A library's class by its name**: kotlin-reflect, Moshi's and Jackson's Kotlin modules, kotlin-metadata-jvm. In a
+  minified app these have other names: in an Expo app with R8, `KClass.primaryConstructor` was null for every enum and a
+  screen with a video player stayed blank (issue 1162).
+- **The string `kotlin.Metadata`**, which R8 does not change: kotlin-reflect compares the names of a class's annotations with it
+  (`JvmAnnotationNames.METADATA_FQ_NAME`), and Moshi looks the class up by it, also without its Kotlin module (it refuses
+  a Kotlin class no adapter takes, by the annotation). So an app with plain Moshi keeps the annotation now, minified or
+  not. Of about 50 public APKs, the five with kotlin-reflect have the string and no other.
+- **R8's marker**, the string `~~R8{...}`: R8 removes the annotation itself, from every class unless a rule keeps
+  `kotlin.Metadata`, and then from those no rule keeps (`KotlinMetadataEnqueuerExtension.done`). What is left was asked
+  for, and code that names the annotation's class (a renamed kotlin-metadata-jvm, the app's own) has no string to go
+  by. It costs little: 3% of the translated bytes of Markor, whose rules keep it on 1,902 of 8,986 classes and which never reads
+  it; most minified apps have none.
+
+Each is a binary search in a DEX file's sorted tables. `-Dapksim.stripKotlinMetadata=false` always keeps the annotation.
+`scripts/kotlin-reflect-check.sh` covers R8's marker, the string and kotlin-metadata-jvm's two names; no check has
+kotlin-reflect, Moshi's or Jackson's module under its own name.
+
+**A test process** (`--instrument`, and `ApkAot`'s cache for a pair of APKs, `AppClasses.forTestHints`, whose classes such a
+process loads) keeps it for every APK whatever they bring, as a device does. The decision used to look at the app APK (and
+a test APK's target) only, so when only the test APK had kotlin-reflect (MockK brings it), MockK read an app's suspend
+function as a Java method ending in an ordinary argument, matched the continuation with `eq` and found no answer
+(`MockKException: no answer found ... eq(continuation {})`). Keeping it for test runs rather than when the test APK has
+kotlin-reflect covers what reads it without kotlin-reflect too (Moshi's `ClassJsonAdapter` refuses a class with it, a test
+may ask for it). A test run of an app that does not read it uses the cache without the suffix, not the launches'.
+`MockkTest.aSuspendFunctionOfTheAppIsStubbed` and `theAppsClassesKeepKotlinMetadata` (the app's `Greeter`): both failed
+before, pass now and on an API 36 emulator, and pass on the pair's startup cache (`APKSIM_TEST_AOT=1`), whose app classes
+carry the annotation where the launch cache's do not. `scripts/class-cache-fill-check.sh` checks that `--prepare` for
+a test run fills no `-nokm` folder.
+
+Not done, each a launch without the annotation where a device has it: an app that is not minified and reads it only in its
+own code, by the class (`Metadata::class.java`); an app without a sign of it that loads code with kotlin-reflect at run
+time. The property helps in both.
 
 ## The runtime's libraries
 An app's classes are on the same class path as the runtime's (`AppClasses` appends an `apksim:` URL to the system
@@ -385,13 +598,13 @@ with several APKs.
 - **Libraries.** `ElfLoader` extracts `lib/<abi>/` from the base and then each split into the entry's `lib/`.
 - **adb.** `pm path` lists the base and each split. `adb install-multiple` (`pm install-create/-write/-commit` with
   several APKs, or `pm install-multiple`) of the running app succeeds when every APK is the one it runs (a split for
-  another ABI included); another build, a split it was not launched with, or splits of another app are refused with
-  the reason (adb.md).
+  another ABI included); another build of it, or another set of its splits, restarts the instance with that one, and splits
+  of another app are refused with the reason (adb.md).
 - Checked: `testapks/split-fixture` (`scripts/split-fixture-check.sh`): `.apks`, the same with a `toc.pb` of four
   variants (standalone at 21, the base alone at 26, the set at 29, another at 40), `.xapk`, `.apkm` and a folder each
   reach their first frame with `greeting=Hallo density=xhdpi native=42 feature=feature-ok` and four split names, warm
-  and cold; the base alone ends with exit 10; `adb install-multiple` of the running set gives Success, of a changed
-  split a Failure. The test app's debug bundle split by bundletool 1.18.1 (`build-apks`, 93 APKs, two variants): 82
+  and cold; the base alone ends with exit 10; `adb install-multiple` of the running set gives Success, a changed split
+  runs after a restart, and `-p` of one split keeps the others. The test app's debug bundle split by bundletool 1.18.1 (`build-apks`, 93 APKs, two variants): 82
   splits chosen, three ABIs left out, first frame and a `locale de-DE` change. Before this an archive was read as an
   APK and failed (no `AndroidManifest.xml`).
 - Not done: components a feature split's own manifest declares (AGP merges a dynamic feature's into the base's, so
@@ -452,6 +665,11 @@ but `dalvik.system.DexFile`'s natives, where ART opens the files and defines a c
   Making it takes about 2 ms of a launch, less in a warm one (`AppLoader.warm` in a standby's warm-up). Its two natives
   about oat files (`isBackedByOatFile`, `verifyInBackgroundNative`), which every `PathClassLoader` calls, are answered:
   none, and nothing to verify.
+  `Class.getClassLoader()` in the APK's code answers it too for the app's own classes (`AppLoader.of`, a rewritten call),
+  as a device's does: SoLoader's `SysUtil.getClassLoaderLdLoadLibrary` threw for the JVM's, which ended a React Native app
+  in `Application.onCreate`. `Proxy.newProxyInstance` is rewritten with it, since the JVM takes an interface that is not
+  public only with the loader that defines it. Byte Buddy and Mockito are left the JVM's. Not done: reflection on
+  `getClassLoader` itself, and a class asked before anything asked the Context for its loader.
 - **Hot fixes at the next launch** (`ReplacedClasses`): load-ahead and the per-APK AOT cache give the JVM the classes
   an app used last time before the app's code runs, so a fix installed in `attachBaseContext` would come too late from
   the second launch on. The names a file ahead of the APK replaces are written to
@@ -485,6 +703,38 @@ but `dalvik.system.DexFile`'s natives, where ART opens the files and defines a c
 - `ShadowSimDelegateLastClassLoader`: libcore's `loadClass`, `getResource` and `getResources` start at
   `Object.class.getClassLoader()`, null on a JVM (a NullPointerException). The same order here: the platform, the
   loader's own files, then the parent, under the loader's lock as `ClassLoader.loadClass` takes it.
+- **Class names with slashes** (`JniNames`, issue 1067): ART makes a descriptor of the name `loadClass` gets, so
+  "a/b/C" and "a.b.C" are one class to it. The JDK's loaders answer "a/b/C" with NoClassDefFoundError ("IllegalName")
+  when the class path has the file, and native code or a loader that expects ClassNotFoundException does not catch it.
+  The embedded Cronet's native code asks a ClassLoader of its own (`JNIUtils.JniClassLoader`, whose parent is the app's
+  loader) for "internal/J/N": the process ended while the engine was built. The refusal is at the end of the
+  parent chain, in a call the app's Java code makes, so accepting slashes from native code for the app's
+  own loader was not enough. `JniNames` walks the chain as libcore's `ClassLoader.loadClass` does: an override of the
+  app's is called and it and `findClass` get the name as it was asked for, the runtime's and the JDK's loaders get it
+  with dots, a missing class is a ClassNotFoundException. Native code comes by `native/jninames.h` (native.md); for Java code
+  `MethodTranslator.byJniName` puts a test of the name before each `loadClass` call on a class loader (super calls too)
+  and leaves the app's own call for any other name, so stack traces of ordinary loads are unchanged. A `loadClass` call
+  on an interface (a loader can implement one by the method it inherits) gets the test too, then one of the receiver's
+  type: what is no class loader keeps its own call. An override of `loadClass(String, boolean)` gets the caller's second
+  argument, by every route; libcore's method does not read it.
+  - By reflection (issue 1097): app code's `Method.invoke` passed its Method through `ArtAccess` already ("Reflective
+    access"); now it goes to `JniNames.method`, which asks `ArtAccess` and gets the arguments too. With a class loader as
+    the receiver, a `loadClass` with a JNI name (either overload, a Method of any class or interface) is made on
+    `JniNames.load` or `loadProtected` with the loader put before the app's arguments (`JniNames.arguments`). The invoke stays in the app's
+    class, so exceptions come in its InvocationTargetException and `Class.forName` sees the same caller; a Method the
+    JDK would refuse, or wrong arguments, go to the JDK as they are. The cost is a type test of the receiver, twice: a
+    call in a loop took 4.0 ns before and after (3.9 and 4.3 ns on a class loader's other methods; best of 25 rounds,
+    the machine busy). Bytecode changes only in the classes that call `Method.invoke` (`translate-all.java`: 142 of the
+    test app's 34,893).
+  - `NativeLoaderTest.ownLoadersFindClassesByJniName` (every way in, over four shapes of loader),
+    `nonvirtualLoadClassSkipsTheLoadersOverride`, `loadClassKeepsResolveForAnOverride`,
+    `loadClassThroughAnInterfaceTakesJniNames`, `reflectiveLoadClassKeepsMethodInvokesRules`,
+    `DexLoadingTest.loadersTakeNamesWithSlashes` and `fixture.Reflect.loadClass` in the translator fixture pin it.
+  - Not covered, so the JDK's error still comes out: `loadClass` through a method handle
+    (`MethodHandles.Lookup.findVirtual` or `unreflect`), a `Method.invoke` that framework code makes for the app, and
+    a JNI call whose method id came from an interface of the app's, not from ClassLoader or the loader's class.
+  - More lenient than a device: ART's boot loader refuses a slashed name of a platform class nothing has loaded yet
+    when it is asked directly.
 - `ShadowSimClassPathUrls` (`libcore.io.ClassPathURLStreamHandler`): Java resources of an archive on a loader's path.
   libcore opens it with a `JarFile` constructor only Android has (NoSuchMethodError); the shadow reads it with the
   JDK's and answers the JDK's own `jar:file:/…/plugin.apk!/a/b.txt` URLs, the form a device's have.
@@ -497,10 +747,12 @@ but `dalvik.system.DexFile`'s natives, where ART opens the files and defines a c
   copy is what its classes get from a `DelegateLastClassLoader`, and from a `PathClassLoader` or `DexClassLoader` whose
   parent is null or `getSystemClassLoader()`. With the app's loader as parent, a parent-first loader gives the
   runtime's copy, where a device, whose app has none, gives the plugin's.
-- Checked: `DexLoadingTest` (testapks/composeapp, 32 tests over the `:plugin` module's APK, test-app.md). The first 14
+- Checked: `DexLoadingTest` (testapks/composeapp, 36 tests over the `:plugin` module's APK, test-app.md). The first 14
   also passed on an API 37 emulator; the later ones follow libcore's source and the DEX format's specification, not a
-  device. `scripts/dex-cache-check.sh` (CI): a second launch translates none of the classes the first did, and a
-  replaced class stays replaced. The container reader, once by hand, on what R8 9.6.0-alpha16 writes with
+  device. The failed-initialization tests (`FailInit`) have been run on apksim only: the ART cause chain of a second
+  initialization is expected, not yet observed (docs/conformance.md). `scripts/dex-cache-check.sh` (CI): a second
+  launch translates none of the classes the first did, and a replaced class stays replaced. The container reader,
+  once by hand, on what R8 9.6.0-alpha16 writes with
   `-Dcom.android.tools.r8.dexContainerExperiment=1` for the test app: 5 files in one, all 34,850 classes translated,
   34,585 byte for byte as from the same D8's ordinary DEX files and 265 with the same instructions but their exception
   handlers laid out in another order.
@@ -533,3 +785,17 @@ R8-minified apps have pc-encoded lines (retrace them with the app's mapping file
   "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=PORT"` and attach `scripts/jdi/Trace.java` (which
   methods run, with arguments) or `Ret.java` (what they return). Suspect the translator when a value is impossible:
   `scripts/translate-class.java` and javap show `aconst_null`/`if_acmpne` where Dalvik had ints.
+
+### Enum constants in annotations
+
+DEX encodes a field reference. Java reflection looks up the string passed to the enum constructor,
+which can survive a field rename. `DexFile.enumName` tracks registers across the straight-line prefix of
+`<clinit>` without running it (`const-string`/`/jumbo`, `const/4`, `const/16`, `const`, `const/high16`,
+`move*`/`move-object*`, `new-instance`, `invoke-direct`/`/range`, and optional `sput-object`), so it handles
+R8's direct `Enum.<init>` calls, omitted `sput-object` writes for unreferenced constants, and register moves
+past `v15`. Enums with constructor arguments, constant-specific bodies, or other initializer code stop the
+tracker and keep the field name. Dynamically loaded code follows the same sibling and installed classes as
+shape. `AppClasses` records the resolved name as a hierarchy answer for cache reuse across builds, including
+references within one DEX. `enum-name.dex` (D8 debug) and `enum-name-r8.dex` (a real R8 build with an
+unreferenced early constant and 24 constants) check default, explicit, and high-ordinal annotation values in
+`scripts/check-translator.sh`.

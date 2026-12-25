@@ -218,6 +218,8 @@ final class Journey {
         if ((meta & KeyEvent.META_SHIFT_ON) != 0) mods.add("shift");
         if ((meta & KeyEvent.META_ALT_ON) != 0) mods.add("alt");
         if ((meta & KeyEvent.META_META_ON) != 0) mods.add("meta");
+        if ((meta & KeyEvent.META_NUM_LOCK_ON) != 0) mods.add("numlock");
+        if ((meta & KeyEvent.META_CAPS_LOCK_ON) != 0) mods.add("capslock");
         if (!mods.isEmpty()) s.put("mods", mods);
         add(s);
       }
@@ -234,7 +236,11 @@ final class Journey {
         s.put("amount", type == SimWindow.ROTARY ? -e.value() : e.value());
         add(s);
       }
-      case SimWindow.TOUCH2_CENTRE -> notes.add("a two-finger gesture at +" + t + " ms uptime was left out");
+      case SimWindow.TOUCH2_CENTRE, SimWindow.SECOND_DOWN -> {
+        gesture = null;
+        anotherTap = false;
+        notes.add("a two-finger gesture at +" + t + " ms uptime was left out");
+      }
       case SimWindow.RESIZE -> notes.add("a window resize to " + Math.round(e.x()) + "x" + Math.round(e.y()) + " was left out");
       default -> {
       }
@@ -393,7 +399,7 @@ final class Journey {
     try {
       Nodes.walk(roots(), n -> {
         // Only what is on screen: a label scrolled away is not "there" for an expectation (nodes marks it offscreen).
-        if (!n.info.isPassword() && !n.text().isBlank() && n.info.isVisibleToUser()) out.add(n.text());
+        if (!n.info.isPassword() && !n.text().isBlank() && n.onScreen()) out.add(n.text());
       });
     } catch (RuntimeException e) {
       // a tree that cannot be read now: no expectations from it
@@ -418,7 +424,7 @@ final class Journey {
     for (Nodes.Node n : all) {
       n.info.getBoundsInScreen(r);
       // Only a node the user could see there: an invisible one keeping its bounds must not give the tap its label.
-      if (r.width() <= 0 || r.height() <= 0 || !r.contains(Math.round(x), Math.round(y)) || !n.info.isVisibleToUser()) continue;
+      if (r.width() <= 0 || r.height() <= 0 || !r.contains(Math.round(x), Math.round(y)) || !n.onScreen()) continue;
       String[] l = label(n);
       if (l != null) {  // walk order is depth first: a later match is deeper (or a later sibling on top)
         kind = l[0];
@@ -435,7 +441,7 @@ final class Journey {
       n.info.getBoundsInScreen(r);
       if (r.width() <= 0 || r.height() <= 0) continue;
       // Every match counts (journey.py counts them all), but only a visible one under the point is the target.
-      if (r.contains(Math.round(x), Math.round(y)) && n.info.isVisibleToUser()) index = count;
+      if (r.contains(Math.round(x), Math.round(y)) && n.onScreen()) index = count;
       count++;
     }
     Map<String, Object> t = new LinkedHashMap<>();

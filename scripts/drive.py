@@ -19,18 +19,35 @@ if token_file:
     f.write("auth " + open(token_file).read().strip() + "\n"); f.flush()
     if f.readline().strip() != "ok":
         sys.exit("drive.py: the instance refused the token in " + token_file)
+# Keys that type something, or (Shift, Alt) tell what the next one types: the instance's log hides the same (CommandLog.java).
+TYPING_KEYS = set("""SPACE COMMA PERIOD GRAVE MINUS EQUALS LEFT_BRACKET RIGHT_BRACKET BACKSLASH SEMICOLON APOSTROPHE SLASH AT PLUS
+    STAR POUND SHIFT_LEFT SHIFT_RIGHT ALT_LEFT ALT_RIGHT SYM EXPLORER ENVELOPE""".split())
+
+
+def types(name):
+    """Whether `key NAME` types: a letter, a digit, a symbol (by its name, or by itself, which is no key's name)."""
+    if len(name) == 1:  # before upper(), which makes two letters of some
+        return True
+    name = name.upper()
+    return name in TYPING_KEYS or name.startswith("NUMPAD_") and name != "NUMPAD_ENTER"
+
+
 def shown_command(cmd):
-    """Redacts command payloads (typed text, autofill values, secrets) the way Host.java logs them."""
+    """Redacts command payloads (typed text, autofill values, secrets) the way the instance's log does (CommandLog.java)."""
     stripped = cmd.lstrip()
     parts = stripped.split()
     if not parts:
         return cmd
     verb = parts[0]
+    if verb == "checked" and len(parts) > 1:
+        return "checked " + shown_command(stripped[len(verb) + 1:])
     if verb == "type":
         text = stripped[5:] if stripped.startswith("type ") else ""
         return f"type ({len(text)} characters)"
     if verb == "type64":
         return f"type64 ({len(parts[1]) if len(parts) > 1 else 0} Base64 characters)"
+    if verb == "key" and len(parts) > 1 and types(parts[1]) and not {"ctrl", "meta"} & set(parts[2:]):
+        return f"key ({([n for n in parts[2:] if n.isdigit()] or ['1'])[-1]} characters)"
     if verb == "autofill" and len(parts) > 2 and parts[1] == "fill":
         return f"autofill fill ({len(stripped.split(None, 2)[2])} characters)"
     if verb == "devpush" and len(parts) > 1:
@@ -46,9 +63,10 @@ def shown_command(cmd):
 
 
 for cmd in sys.argv[2:]:
-    if cmd.startswith("wait ") and cmd.split()[1].isdigit():  # not `wait until`, an instance command
-        time.sleep(int(cmd.split()[1]) / 1000); continue
+    words = cmd.removeprefix("checked ").split()
+    if words[:1] == ["wait"] and words[1:] and words[1].isdigit():  # not `wait until`, an instance command
+        time.sleep(int(words[1]) / 1000); continue
     # Allow the full 60 s condition wait plus time for the reply.
-    s.settimeout(65 if cmd.split()[:2] == ["wait", "until"] else 30)
+    s.settimeout(65 if words[:2] == ["wait", "until"] else 30)
     f.write(cmd + "\n"); f.flush()
     print(shown_command(cmd), "->", f.readline().strip())

@@ -8,7 +8,7 @@ static inline int jni_onload(JNIEnv *env, JavaVM *vm, Module *module, jobject *a
   if (!module->jni_onload_done) {
     module->jni_onload_done = 1;
     module->jni_onload_version = JNI_VERSION_1_6;
-    jint (JNICALL *onload)(JavaVM *, void *) = elf_find(module, "JNI_OnLoad");
+    jint (JNICALL *onload)(JavaVM *, void *) = elf_find_in_group(module, "JNI_OnLoad");
     if (onload) {
       jobject outer = *active_loader;
       *active_loader = loader;

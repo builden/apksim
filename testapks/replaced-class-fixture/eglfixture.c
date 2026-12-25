@@ -85,6 +85,8 @@ static const char *check_texture_buffers(int count) {
 }
 
 static const char *draw(ANativeWindow *window) {
+  if (eglGetDisplay((EGLNativeDisplayType)1) != EGL_NO_DISPLAY || eglGetError() != EGL_BAD_PARAMETER || eglGetError() != EGL_SUCCESS)
+    return "native EGL did not report a non-default display";
   EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
   if (display == EGL_NO_DISPLAY || !eglInitialize(display, NULL, NULL)) return "native eglInitialize failed";
   if (!eglBindAPI(EGL_OPENGL_ES_API)) return "native eglBindAPI failed";
@@ -98,6 +100,23 @@ static const char *draw(ANativeWindow *window) {
   const EGLint context_attributes[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
   EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
   if (context == EGL_NO_CONTEXT) return "native context creation failed";
+  EGLint too_many[259];
+  for (int i = 0; i < 258; i += 2) {
+    too_many[i] = EGL_RENDER_BUFFER;
+    too_many[i + 1] = EGL_BACK_BUFFER;
+  }
+  too_many[258] = EGL_NONE;
+  if (eglCreateWindowSurface(display, config, window, too_many) != EGL_NO_SURFACE || eglGetError() != EGL_BAD_ATTRIBUTE)
+    return "native EGL accepted more than 128 window attributes";
+  for (int i = 0; i < 258; i += 2) {
+    too_many[i] = EGL_RED_SIZE;
+    too_many[i + 1] = 8;
+  }
+  if (eglChooseConfig(display, too_many, &config, 1, &count) || eglGetError() != EGL_BAD_ATTRIBUTE)
+    return "native EGL accepted more than 128 config attributes";
+  too_many[256] = EGL_NONE;
+  if (!eglChooseConfig(display, too_many, NULL, 0, &count) || count < 1)
+    return "native EGL rejected 128 config attributes";
   const EGLint invalid_colorspace[] = {EGL_GL_COLORSPACE_KHR, -1, EGL_NONE};
   EGLSurface bad = eglCreateWindowSurface(display, config, window, invalid_colorspace);
   if (bad != EGL_NO_SURFACE || eglGetError() != EGL_BAD_ATTRIBUTE) return "native EGL accepted an invalid window colorspace";

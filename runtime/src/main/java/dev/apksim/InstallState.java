@@ -19,21 +19,19 @@ final class InstallState {
     // in both, as one the slot kept does.
     if (TestActivities.testRun()) SlotDevice.applySeeds(app, false);
     seedAndroidId(app);
-    // The install time apps show (PackageInfo.firstInstallTime/lastUpdateTime): the launch (the app's clock, so --clock moves it), as apksim installs at launch.
-    try {
-      dev.apksim.health.ShadowSimPackageManager.stampInstallTime(app, SimClock.currentTimeMillis());
-      dev.apksim.health.ShadowSimPackageManager.shareStorage(app);
-    } catch (Exception | Error e) {
-      System.err.println("[apksim] install time: " + e);
-    }
+    // The install time apps show (PackageInfo.firstInstallTime/lastUpdateTime): persistent for the data slot unless
+    // --clock overrides the clock.
+    stampInstallTimeAndStorage(app);
     grantInstallPermissions(app);
     nameRunningProcess(app);
     launchPeers(app);
     if (TestActivities.testRun() || dev.apksim.net.Net.offline() || Radios.custom()) hostNetworks(app);
     else HostNetworks.arm(app);
     standInBrowser(app);  // before the providers: AndroidX Startup initializers may look for a browser
+    standInPicker(app);
     standInWebView(app);  // and for the WebView's version (crash reporters, device info)
     MediaStoreProvider.install(app);  // a system provider: there before the app's own start
+    DeviceDocuments.register(app);
     installProviders(app);
   }
 
@@ -44,12 +42,8 @@ final class InstallState {
   private static void nameRunningProcess(Application app) {
     String process = app.getApplicationInfo().processName;
     if (process == null || process.equals(app.getPackageName())) return;
-    java.util.List<android.app.ActivityManager.RunningAppProcessInfo> running =
-        app.getSystemService(android.app.ActivityManager.class).getRunningAppProcesses();
-    if (running == null) return;
-    for (android.app.ActivityManager.RunningAppProcessInfo p : running) {
-      if (p.pid == android.os.Process.myPid()) p.processName = process;
-    }
+    app.getSystemService(android.app.ActivityManager.class);  // its shadow makes the entry
+    ShadowSimActivityManager.nameProcess(process);
   }
 
   /**
@@ -95,18 +89,35 @@ final class InstallState {
         .grantPermissions("android.permission.INTERNET");
     MediaStoreProvider.install(app);  // attaching a provider starts AppOpsManager (~9 ms); reset before the launch
     standInWebView(app);  // loads ShadowWebView and the addPackage path before the hand-off; reset before the launch
+    networks(app);
+  }
+
+  /**
+   * The host's networks, once: AndroidX WorkManager asks for the ConnectivityManager as it starts, in the app's own
+   * startup, and installing them for the first time loads ~200 android.net and android.net.wifi classes (~14 ms of a
+   * launch's main thread). A waiting standby grows by ~0.5 MB. The launch installs its own at the first lookup
+   * (LazySystemServices.forgetLoaded, at the end of the warm-up).
+   */
+  private static void networks(Application app) {
+    try {
+      HostNetworks.install(app);
+    } catch (Exception | LinkageError e) {
+      System.err.println("[apksim] standby: host networks: " + e);
+    }
   }
 
   /** The stand-in browser's package: what resolves a web link, as a device with Chrome does. */
   static final String BROWSER = "com.android.chrome";
 
   /**
-   * A browser, as an emulator image has one: a package whose activity answers the VIEW probes browser-detecting code sends (a
-   * web link, with or without BROWSABLE), so `queryIntentActivities` and `resolveActivity` find it. OAuth SDKs (Auth0's
-   * WebAuthProvider, AppAuth) ask for one before they start and stop with "no compatible browser" otherwise (issue
-   * 236). A launch for it leaves the app, so Host hands it to the Mac's browser (DeviceControls.openOnHost). It has no
-   * CustomTabsService, so those SDKs fall back to a plain VIEW launch. Not for an app that is itself a browser
-   * (its own filters resolve first).
+   * A browser, as a device with Chrome has one: a package whose activity takes a VIEW of any web page, so
+   * `queryIntentActivities` and `resolveActivity` find it. OAuth SDKs (Auth0's WebAuthProvider, AppAuth) ask for one
+   * before they start and stop with "no compatible browser" otherwise (issue 236), and expo-web-browser asks with the
+   * very intent it is about to start. A launch for it leaves the app, so Host hands it to the Mac's browser
+   * (DeviceControls.openOnHost). It has no CustomTabsService, so those SDKs fall back to a plain VIEW launch.
+   *
+   * <p>It stands behind every other activity (priority -1): the app's own link filters come first, and Host asks for the
+   * apps this one cannot see before it ({@link #isStandIn}).
    */
   private static void standInBrowser(Application app) {
     try {
@@ -117,6 +128,13 @@ final class InstallState {
       } catch (android.content.pm.PackageManager.NameNotFoundException e) {
         // not there yet
       }
+      android.content.IntentFilter web = new android.content.IntentFilter(android.content.Intent.ACTION_VIEW);
+      web.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      web.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
+      web.addDataScheme("http");
+      web.addDataScheme("https");
+      web.setPriority(-1);
+      if (!seesBrowser(app, web)) return;
       android.content.pm.PackageInfo pi = new android.content.pm.PackageInfo();
       pi.packageName = BROWSER;
       pi.versionName = "130.0.0.0";
@@ -126,44 +144,145 @@ final class InstallState {
       pi.applicationInfo.name = "Chrome";
       pi.applicationInfo.enabled = true;
       pi.applicationInfo.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM;
-      android.content.pm.ActivityInfo ai = new android.content.pm.ActivityInfo();
-      ai.packageName = BROWSER;
-      ai.name = "com.google.android.apps.chrome.Main";
-      ai.exported = true;
-      ai.enabled = true;
-      ai.applicationInfo = pi.applicationInfo;
-      pi.activities = new android.content.pm.ActivityInfo[] {ai};
       org.robolectric.shadows.ShadowPackageManager spm = org.robolectric.Shadows.shadowOf(pm);
       spm.addPackage(pi);
-      android.content.ComponentName cn = new android.content.ComponentName(BROWSER, ai.name);
-      android.content.IntentFilter f = new android.content.IntentFilter(android.content.Intent.ACTION_VIEW);
-      f.addCategory(android.content.Intent.CATEGORY_DEFAULT);
-      f.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
-      f.addDataScheme("http");
-      f.addDataScheme("https");
-      spm.addActivityIfNotPresent(cn);
-      // Robolectric cannot attach intent filters to an activity added this way, so the probes browser-detecting code
-      // sends are answered by intent: AppAuth's BrowserSelector (VIEW + BROWSABLE on `http:` and example.com), Auth0's
-      // (the same without the category), https for either.
-      android.net.Uri[] urls = {android.net.Uri.parse("http://www.example.com"), android.net.Uri.parse("https://www.example.com"),
-          android.net.Uri.parse("http://example.com"), android.net.Uri.parse("https://example.com"),
-          android.net.Uri.fromParts("http", "", null), android.net.Uri.fromParts("https", "", null)};  // AppAuth's "http:"
-      for (android.net.Uri url : urls) {
-        for (boolean browsable : new boolean[] {false, true}) {
-          android.content.Intent probe = new android.content.Intent(android.content.Intent.ACTION_VIEW, url);
-          if (browsable) probe.addCategory(android.content.Intent.CATEGORY_BROWSABLE);
-          android.content.pm.ResolveInfo ri = new android.content.pm.ResolveInfo();
-          ri.activityInfo = ai;
-          ri.priority = 0;
-          ri.isDefault = true;
-          ri.filter = f;  // AppAuth asks for GET_RESOLVED_FILTER and skips a result without one
-          ri.match = 0x108000;
-          spm.addResolveInfoForIntentNoDefaults(probe, ri);
-        }
-      }
+      android.content.ComponentName cn = new android.content.ComponentName(BROWSER, "com.google.android.apps.chrome.Main");
+      spm.addActivityIfNotPresent(cn).exported = true;  // (an activity the package came with could take no filters)
+      spm.addIntentFilterForActivity(cn, web);
     } catch (Exception | Error e) {
       System.err.println("[apksim] stand-in browser: " + e);
     }
+  }
+
+  /**
+   * Package visibility (Android 11), as SystemLink has it for another app: from target 30 an app sees a browser only when
+   * its {@code <queries>} name the package, an intent it takes (a web page's) or the Custom Tabs service Chrome has, or
+   * with QUERY_ALL_PACKAGES. Libraries that look for one bring theirs. Starting one needs none of it. Read with the
+   * app's own resources, as each launch asks.
+   */
+  private static boolean seesBrowser(Application app, android.content.IntentFilter web) throws Exception {
+    if (app.getApplicationInfo().targetSdkVersion < 30) return true;
+    if (Boolean.FALSE.equals(AppInfo.manifestHasQueriesOrAll(app.getApplicationInfo().sourceDir))) return false;
+    android.content.res.AssetManager assets = app.getAssets();
+    int cookie = assets.findCookieForPath(app.getApplicationInfo().sourceDir);
+    if (cookie == 0) return true;  // no APK of its own to ask
+    String ns = "http://schemas.android.com/apk/res/android";
+    try (android.content.res.XmlResourceParser xml = assets.openXmlResourceParser(cookie, "AndroidManifest.xml")) {
+      boolean queries = false;
+      String action = null, scheme = null, type = null;
+      for (int event; (event = xml.next()) != org.xmlpull.v1.XmlPullParser.END_DOCUMENT; ) {
+        String tag = xml.getName();
+        if (event == org.xmlpull.v1.XmlPullParser.END_TAG && queries && tag.equals("intent")) {
+          android.net.Uri data = scheme == null ? null : android.net.Uri.parse(scheme + "://x");
+          if (web.match(action, type, scheme, data, null, "apksim") >= 0 || CUSTOM_TABS.equals(action)) return true;
+        }
+        if (event != org.xmlpull.v1.XmlPullParser.START_TAG) continue;
+        if (xml.getDepth() == 2) queries = tag.equals("queries");
+        String name = xml.getAttributeValue(ns, "name");
+        if (tag.equals("uses-permission") && "android.permission.QUERY_ALL_PACKAGES".equals(name)) return true;
+        if (!queries) continue;
+        switch (tag) {
+          case "package" -> {
+            if (BROWSER.equals(name)) return true;
+          }
+          case "intent" -> action = scheme = type = null;
+          case "action" -> action = name;
+          case "data" -> {
+            if (xml.getAttributeValue(ns, "scheme") != null) scheme = xml.getAttributeValue(ns, "scheme");
+            if (xml.getAttributeValue(ns, "mimeType") != null) type = xml.getAttributeValue(ns, "mimeType");
+          }
+          default -> { }
+        }
+      }
+    }
+    return false;
+  }
+
+  /** The action of the service a browser with Custom Tabs has. */
+  private static final String CUSTOM_TABS = "android.support.customtabs.action.CustomTabsService";
+
+  /** The system's documents app: the stand-in's package, as Google's images name it. */
+  private static final String DOCUMENTS = "com.google.android.documentsui";
+
+  /**
+   * The system's documents app: what resolves a request for a file, and here for a photo too (a device's gallery). Apps
+   * and libraries ask before they start one (Flutter's file_picker: "Can't find a valid activity to handle the
+   * request", and nothing is picked). A start for a result is answered as before, by ActivityResults (the Mac's file
+   * panel; for a folder or a new file, a chooser over the app; `pick`).
+   *
+   * <p>It stands behind every other activity (priority -1), as the app's own picker or another app's is what opens for a
+   * request it has a filter for; Host asks for the apps this one cannot see first ({@link #isStandIn}). On a device
+   * the documents app comes first (priority 100) and offers those as places to pick from, which the Mac's panel cannot.
+   */
+  private static void standInPicker(Application app) {
+    try {
+      android.content.pm.PackageManager pm = app.getPackageManager();
+      try {
+        pm.getPackageInfo(DOCUMENTS, 0);
+        return;
+      } catch (android.content.pm.PackageManager.NameNotFoundException e) {
+        // not there yet
+      }
+      android.content.pm.PackageInfo pi = new android.content.pm.PackageInfo();
+      pi.packageName = DOCUMENTS;
+      pi.versionName = "17";
+      pi.signatures = new android.content.pm.Signature[0];
+      pi.applicationInfo = new android.content.pm.ApplicationInfo();
+      pi.applicationInfo.packageName = DOCUMENTS;
+      pi.applicationInfo.nonLocalizedLabel = "Files";
+      pi.applicationInfo.enabled = true;
+      pi.applicationInfo.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM | android.content.pm.ApplicationInfo.FLAG_INSTALLED;
+      org.robolectric.shadows.ShadowPackageManager spm = org.robolectric.Shadows.shadowOf(pm);
+      spm.addPackage(pi);
+      android.content.ComponentName cn = new android.content.ComponentName(DOCUMENTS, "com.android.documentsui.picker.PickActivity");
+      spm.addActivityIfNotPresent(cn).exported = true;  // (an activity the package came with could take no filters)
+      android.content.IntentFilter files = new android.content.IntentFilter(android.content.Intent.ACTION_OPEN_DOCUMENT);
+      files.addAction(android.content.Intent.ACTION_GET_CONTENT);
+      files.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      files.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+      files.addDataType("*/*");
+      files.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, files);
+      android.content.IntentFilter save = new android.content.IntentFilter(android.content.Intent.ACTION_CREATE_DOCUMENT);
+      save.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      save.addCategory(android.content.Intent.CATEGORY_OPENABLE);
+      save.addDataType("*/*");
+      save.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, save);
+      android.content.IntentFilter folder = new android.content.IntentFilter(android.content.Intent.ACTION_OPEN_DOCUMENT_TREE);
+      folder.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      folder.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, folder);
+      android.content.IntentFilter media = new android.content.IntentFilter(android.content.Intent.ACTION_PICK);
+      media.addAction(android.provider.MediaStore.ACTION_PICK_IMAGES);
+      media.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      media.addDataType("image/*");
+      media.addDataType("video/*");
+      media.addDataType(android.provider.MediaStore.Images.Media.CONTENT_TYPE);
+      media.addDataType(android.provider.MediaStore.Video.Media.CONTENT_TYPE);
+      media.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, media);
+      // A pick from the images with no type: a device asks the provider for it, Robolectric's PackageManager does not.
+      android.content.IntentFilter collection = new android.content.IntentFilter(android.content.Intent.ACTION_PICK);
+      collection.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      collection.addDataScheme("content");
+      collection.addDataAuthority(android.provider.MediaStore.AUTHORITY, null);
+      collection.addDataPath("/.*/images/media", android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+      collection.addDataPath("/.*/video/media", android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+      collection.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, collection);
+      android.content.IntentFilter photos = new android.content.IntentFilter(android.provider.MediaStore.ACTION_PICK_IMAGES);
+      photos.addCategory(android.content.Intent.CATEGORY_DEFAULT);
+      photos.setPriority(-1);
+      spm.addIntentFilterForActivity(cn, photos);
+    } catch (Exception | Error e) {
+      System.err.println("[apksim] stand-in documents app: " + e);
+    }
+  }
+
+  /** Whether an activity is a stand-in's (the documents app's, the browser's or the camera's): nothing that opens, only a yes to who asks. */
+  static boolean isStandIn(android.content.ComponentName c) {
+    return DOCUMENTS.equals(c.getPackageName()) || BROWSER.equals(c.getPackageName()) || Cameras.isCaptureActivity(c);
   }
 
   /** The stand-in WebView provider's package. */
@@ -175,7 +294,7 @@ final class InstallState {
    * Chrome, so the provider is Google's. Apps read its version at startup for diagnostics and crash reports, from
    * WebView.getCurrentWebViewPackage() (Robolectric's ShadowWebView answers null until told) and then from
    * getPackageInfo; both had nothing, and an app whose startup did not catch the NameNotFoundException stopped there
-   * (issue 874). Only the package: no WebView code runs, and apksim's WebView remains Robolectric's.
+   * (issue 874). The update service advertises this package. None of its code runs: pages are dev.apksim.webview's.
    */
   private static void standInWebView(Application app) {
     try {
@@ -186,18 +305,22 @@ final class InstallState {
       } catch (android.content.pm.PackageManager.NameNotFoundException e) {
         pi = new android.content.pm.PackageInfo();
         pi.packageName = WEBVIEW;
-        pi.versionName = "130.0.6723.102";
+        pi.versionName = dev.apksim.webview.Mac.CHROMIUM;  // a constant: loads nothing
         pi.setLongVersionCode(672310233L);
         pi.applicationInfo = new android.content.pm.ApplicationInfo();
         pi.applicationInfo.packageName = WEBVIEW;
         pi.applicationInfo.name = "Android System WebView";
         pi.applicationInfo.enabled = true;
+        pi.applicationInfo.metaData = new android.os.Bundle();
+        pi.applicationInfo.metaData.putString("com.android.webview.WebViewLibrary", "libwebviewchromium.so");
         pi.applicationInfo.flags = android.content.pm.ApplicationInfo.FLAG_SYSTEM
             | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP;
         org.robolectric.Shadows.shadowOf(pm).addPackage(pi);
         pi = pm.getPackageInfo(WEBVIEW, 0);
       }
       org.robolectric.shadows.ShadowWebView.setCurrentWebViewPackage(pi);
+      org.robolectric.shadows.ShadowServiceManager.addBinderService("webviewupdate",
+          android.webkit.IWebViewUpdateService.class, new WebViewUpdateService(pi));
     } catch (Exception | Error e) {
       System.err.println("[apksim] stand-in WebView: " + e);
     }
@@ -241,12 +364,16 @@ final class InstallState {
       var runtime = granted(app, true);
       runtime.removeAll(granted(app, false));
       for (String change : changes.split(",")) {
+        if (change.equals("+*")) permissions.addAll(runtime);  // an update's `adb install -g` (Updates)
         if (change.length() < 2 || !runtime.contains(change.substring(1))) continue;
         if (change.startsWith("+")) permissions.add(change.substring(1));
         else if (change.startsWith("-")) permissions.remove(change.substring(1));
       }
     }
     org.robolectric.Shadows.shadowOf(app).grantPermissions(permissions.toArray(new String[0]));
+    // Robolectric resets the telephony flags to granted between tests. Re-apply once a shadow has loaded; a no-op
+    // before that, so an app that never touches telephony does not initialize those classes.
+    PermissionGuards.syncTelephony();
   }
 
   /** The permissions the app asks for that an install grants: the normal ones, and with [runtime] (`adb install -g`) the runtime ones. */
@@ -378,9 +505,33 @@ final class InstallState {
    * its data slot, as its serial does (DeviceIdentity): the same each launch of a slot, another for another slot, so
    * two instances side by side are two devices to a backend.
    */
-  private static void seedAndroidId(Application app) {
+  private static String apkIdentity() {
+    String cache = System.getProperty("apksim.cache");
+    if (cache == null || cache.isEmpty()) return null;
+    String entry = java.nio.file.Path.of(cache).getFileName().toString();
+    int dash = entry.lastIndexOf('-');
+    return dash >= 0 && entry.length() - dash - 1 == 16 ? entry.substring(dash + 1) : entry;
+  }
+
+  static void stampInstallTimeAndStorage(android.content.Context app) {
+    try {
+      long now = SimClock.currentTimeMillis();
+      long firstMillis = now, updateMillis = now;
+      if (Host.dataDir() != null && System.getProperty("apksim.clock") == null) {
+        long[] times = SlotDevice.installTimes(now, apkIdentity(), Updates.justInstalled());
+        firstMillis = times[0];
+        updateMillis = times[1];
+      }
+      dev.apksim.health.ShadowSimPackageManager.stampInstallTime(app, firstMillis, updateMillis);
+      dev.apksim.health.ShadowSimPackageManager.shareStorage(app);
+    } catch (Exception | Error e) {
+      System.err.println("[apksim] install time: " + e);
+    }
+  }
+
+  static void seedAndroidId(android.content.Context app) {
     android.content.ContentResolver cr = app.getContentResolver();
-    if (Settings.Secure.getString(cr, Settings.Secure.ANDROID_ID) == null) {
+    if (cr != null && Settings.Secure.getString(cr, Settings.Secure.ANDROID_ID) == null) {
       Settings.Secure.putString(cr, Settings.Secure.ANDROID_ID, TestActivities.testRun() ? "a75e5101d0c0ffee" : slotAndroidId());
     }
   }

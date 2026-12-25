@@ -1,15 +1,25 @@
 package dev.apksim;
 
+import static org.robolectric.Shadows.shadowOf;
+import static org.robolectric.util.ReflectionHelpers.ClassParameter.from;
+
 import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.ResolveInfo;
+import android.os.Bundle;
+import android.os.Handler;
 import android.service.notification.StatusBarNotification;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import org.robolectric.shadows.ShadowPendingIntent;
+import org.robolectric.util.ReflectionHelpers;
 
 /**
  * Notifications the app posts. Robolectric keeps them in a list nobody looks at; here each new one shows as a
@@ -25,6 +35,8 @@ import java.util.Map;
  */
 final class Notifications {
   private final Application app;
+  /** Brings the app back from the home or lock screen; nothing when it is in front (DeviceControls.show). */
+  private final Runnable toFront;
   private final NotificationManager manager;
   private final Map<Notification, Boolean> seen = new IdentityHashMap<>();
   private StatusBarNotification lastShown;
@@ -32,8 +44,9 @@ final class Notifications {
   private boolean watched;
   private String watchedSignature = "";
 
-  Notifications(Application app) {
+  Notifications(Application app, Runnable toFront) {
     this.app = app;
+    this.toFront = toFront;
     manager = app.getSystemService(NotificationManager.class);
   }
 
@@ -56,6 +69,8 @@ final class Notifications {
       if (seen.put(n, Boolean.TRUE) != null) continue;
       if (!allowed()) {
         System.err.println("[apksim] notification not shown, POST_NOTIFICATIONS is not granted: " + title(n));
+        // A device drops it, so the app does not find it among its active ones; a foreground service's stays.
+        if ((n.flags & Notification.FLAG_FOREGROUND_SERVICE) == 0) manager.cancel(sbn.getTag(), sbn.getId());
         continue;
       }
       System.err.println("[apksim] notification: " + title(n) + " — " + text(n));
@@ -82,7 +97,7 @@ final class Notifications {
     switch (op) {
       case "open" -> {
         StatusBarNotification n = a.length > 2 && !a[2].equals("last") ? at(all, a[2]) : lastShown;
-        if (n == null) return "no such notification";
+        if (n == null) return Answers.failed("no such notification");
         return open(n);
       }
       case "watch" -> {
@@ -96,23 +111,23 @@ final class Notifications {
       case "action" -> {
         // action KEY N: the notification's Nth action button (from 1), as tapping it in the shade.
         StatusBarNotification n = a.length > 3 ? at(all, a[2]) : null;
-        if (n == null) return "no such notification";
+        if (n == null) return Answers.failed("no such notification");
         Notification.Action[] actions = n.getNotification().actions;
         int i = Integer.parseInt(a[3]) - 1;
-        if (actions == null || i < 0 || i >= actions.length || actions[i].actionIntent == null) return "no such action";
+        if (actions == null || i < 0 || i >= actions.length || actions[i].actionIntent == null) return Answers.failed("no such action");
         try {
-          actions[i].actionIntent.send();
+          send(actions[i].actionIntent);
         } catch (PendingIntent.CanceledException e) {
-          return "its intent was cancelled";
+          return Answers.failed("its intent was cancelled");
         }
         return "ok";
       }
       case "dismiss" -> {
         // dismiss KEY: swiped away in the shade (or "Clear all"): gone unless ongoing, and its deleteIntent sent.
         StatusBarNotification n = a.length > 2 ? at(all, a[2]) : null;
-        if (n == null) return "no such notification";
+        if (n == null) return Answers.failed("no such notification");
         Notification no = n.getNotification();
-        if ((no.flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR)) != 0) return "ongoing";
+        if ((no.flags & (Notification.FLAG_ONGOING_EVENT | Notification.FLAG_NO_CLEAR)) != 0) return Answers.failed("ongoing");
         manager.cancel(n.getTag(), n.getId());
         if (no.deleteIntent != null) {
           try {
@@ -127,7 +142,7 @@ final class Notifications {
         manager.cancelAll();
         return "ok";
       }
-      default -> {
+      case "list", "status" -> {
         if (all.isEmpty()) return "none";
         StringBuilder out = new StringBuilder();
         for (int i = 0; i < all.size(); i++) {
@@ -136,6 +151,9 @@ final class Notifications {
           out.append(i + 1).append(": ").append(title(n)).append(" — ").append(text(n));
         }
         return out.toString();
+      }
+      default -> {
+        return Answers.failed("usage: notifications [list | open N|KEY|last | clear | watch | shell | action KEY N | dismiss KEY]");
       }
     }
   }
@@ -150,13 +168,32 @@ final class Notifications {
     Notification n = sbn.getNotification();
     if ((n.flags & Notification.FLAG_AUTO_CANCEL) != 0) manager.cancel(sbn.getTag(), sbn.getId());
     PendingIntent intent = n.contentIntent;
-    if (intent == null) return "the notification has no action: " + title(n);
+    if (intent == null) return Answers.failed("the notification has no action: " + title(n));
     try {
-      intent.send();
+      send(intent);
     } catch (PendingIntent.CanceledException e) {
-      return "its intent was cancelled";
+      return Answers.failed("its intent was cancelled");
     }
     return "opened: " + title(n);
+  }
+
+  /**
+   * A tap's intent. One that starts an activity of the app brings it back from the home or lock screen, as the started
+   * activity's task comes to the front on a device; a broadcast's or a service's, or another app's activity (a web page
+   * in the browser), leaves the app where it is.
+   */
+  private void send(PendingIntent intent) throws PendingIntent.CanceledException {
+    if (!shadowOf(intent).isActivity()) {
+      intent.send();
+      return;
+    }
+    ResolveInfo to = app.getPackageManager().resolveActivity(shadowOf(intent).getSavedIntent(), 0);
+    if (to != null && app.getPackageName().equals(to.activityInfo.packageName)) toFront.run();
+    // As PendingIntent.send(), but for no result: Robolectric's own passes request code 0, which Host takes for a start
+    // for a result, and so made a second copy of a singleTask activity where the running one gets onNewIntent.
+    ReflectionHelpers.callInstanceMethod(ShadowPendingIntent.class, shadowOf(intent), "send",
+        from(Context.class, app), from(int.class, 0), from(Intent.class, null), from(PendingIntent.OnFinished.class, null),
+        from(Handler.class, null), from(String.class, null), from(Bundle.class, null), from(int.class, -1));
   }
 
   /**

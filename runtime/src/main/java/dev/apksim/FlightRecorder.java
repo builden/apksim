@@ -148,7 +148,7 @@ final class FlightRecorder {
           checkpointEveryMs = Math.max(5, Long.parseLong(rest.get(1))) * 1000;
           return "checkpoints: every " + checkpointEveryMs / 1000 + " s";
         }
-        return "error: usage: rec checkpoint [now|every SECONDS|off]";
+        return Answers.failed("error: usage: rec checkpoint [now|every SECONDS|off]");
       }
       case "save" -> {
         long seconds = windowMs / 1000;
@@ -186,24 +186,31 @@ final class FlightRecorder {
         return "cleared";
       }
       default -> {
-        return "error: usage: rec [status] | on|off [input|logcat|net|db|db+values|screen|all]... | window SECONDS"
-            + " | checkpoint [now|every SECONDS|off] | save [SECONDS] [FILE] | clear";
+        return Answers.failed("error: usage: rec [status] | on|off [input|logcat|net|db|db+values|screen|all]... | window SECONDS"
+            + " | checkpoint [now|every SECONDS|off] | save [SECONDS] [FILE] | clear");
       }
     }
   }
 
   private static synchronized String set(boolean on, List<String> names) {
     List<String> done = new ArrayList<>();
+    boolean unknown = false;
     for (String n : names) {
       switch (n) {
         case "all" -> {
           for (String c : List.of("input", "logcat", "net", "db", "screen")) done.add(one(on, c));
         }
         case "input", "logcat", "net", "db", "db+values", "screen" -> done.add(one(on, n));
-        default -> done.add("error: no channel " + n + " (input, logcat, net, db, db+values, screen, all)");
+        default -> {
+          unknown = true;
+          done.add("error: no channel " + n + " (input, logcat, net, db, db+values, screen, all)");
+        }
       }
     }
-    return String.join("; ", done);
+    String answer = String.join("; ", done);
+    // The network is the one channel that can refuse to start (Net.capture, in a replay).
+    boolean refused = on && !net && (names.contains("net") || names.contains("all"));
+    return unknown || refused ? Answers.failed(answer) : answer;
   }
 
   private static String one(boolean on, String c) {
@@ -287,6 +294,9 @@ final class FlightRecorder {
     EVENTS[SimWindow.RESIZE] = "resize";
     EVENTS[SimWindow.CANCEL] = "cancel";
     EVENTS[SimWindow.ROTARY] = "rotary";
+    EVENTS[SimWindow.SECOND_DOWN] = "second-down";
+    EVENTS[SimWindow.SECOND_UP] = "second-up";
+    EVENTS[SimWindow.SECOND_MOVE] = "second-move";
     EVENTS[SimWindow.TOUCH2_CENTRE] = "touch2-centre";
     EVENTS[SimWindow.TOUCH2_DOWN] = "touch2-down";
     EVENTS[SimWindow.TOUCH2_MOVE] = "touch2-move";
@@ -411,8 +421,16 @@ final class FlightRecorder {
     }
   }
 
-  /** An input event about to be dispatched to the app (main thread). `uptime`: the app's SystemClock.uptimeMillis. */
-  static void input(SimWindow.Event e, long uptime) {
+  static void input(SimWindow.Event e) {
+    input(e, SystemClock.uptimeMillis(), List.of());
+  }
+
+  /**
+   * An input event about to be dispatched to the app (main thread). `at`: the time it carries, which is not the clock's
+   * for one that waited (WindowTimes), and `missed`: the moves merged into it. One entry, as a replay dispatches one
+   * event a turn: with an entry a move, a 120 ms flick from a 500 Hz mouse took 475 ms and did not fling.
+   */
+  static void input(SimWindow.Event e, long at, List<Host.Due> missed) {
     int t = e.type();
     // A gesture or a key about to begin, with a checkpoint due: taken first, while the app is still at rest, and not
     // a moment after, in the middle of what the input starts (issue 320).
@@ -428,6 +446,8 @@ final class FlightRecorder {
     lastInputWall = wall;
     inputSinceCheckpoint++;
     Map<String, Object> m = new LinkedHashMap<>();
+    // The clock's, read after beforeInput: in the order things went out, and never before a checkpoint taken for it.
+    long uptime = SystemClock.uptimeMillis();
     m.put("t", uptime);
     m.put("w", wall);
     m.put("ev", t >= 0 && t < EVENTS.length && EVENTS[t] != null ? EVENTS[t] : "type-" + t);
@@ -470,25 +490,23 @@ final class FlightRecorder {
       m.put("x", e.x());
       m.put("y", e.y());
       m.put("v", e.value());
+      if (at != uptime) m.put("at", at);
+      if (!missed.isEmpty()) m.put("history", missed.stream().map(h -> List.of(h.at(), h.event().x(), h.event().y())).toList());
     }
-    INPUT.add(wall, 96, m);
+    INPUT.add(wall, 96 + 32 * missed.size(), m);
   }
 
   private static boolean printableKey(int code) {
-    return (code >= android.view.KeyEvent.KEYCODE_0 && code <= android.view.KeyEvent.KEYCODE_9)
-        || (code >= android.view.KeyEvent.KEYCODE_A && code <= android.view.KeyEvent.KEYCODE_Z)
-        || (code >= android.view.KeyEvent.KEYCODE_COMMA && code <= android.view.KeyEvent.KEYCODE_AT && code != android.view.KeyEvent.KEYCODE_TAB
-            && code != android.view.KeyEvent.KEYCODE_ENTER && code != android.view.KeyEvent.KEYCODE_DEL)
-        || code == android.view.KeyEvent.KEYCODE_PLUS || code == android.view.KeyEvent.KEYCODE_STAR
-        || code == android.view.KeyEvent.KEYCODE_POUND || code == android.view.KeyEvent.KEYCODE_SPACE
-        || (code >= android.view.KeyEvent.KEYCODE_NUMPAD_0 && code <= android.view.KeyEvent.KEYCODE_NUMPAD_RIGHT_PAREN);
+    String name = android.view.KeyEvent.keyCodeToString(code);
+    return name.startsWith("KEYCODE_") && CommandLog.typingKey(name.substring("KEYCODE_".length()));
   }
 
   /** Device commands a replay must repeat: they change what the app sees. Input commands arrive as their events. */
   private static final Set<String> COMMANDS = Set.of("appearance", "locale", "fontscale", "device", "skin", "size", "fold", "window",
       "rotate", "animscale", "memory", "home", "resume", "lock", "unlock", "open", "push", "permission", "location",
       "biometrics", "recreate", "process-death", "keyboard", "clock", "timezone", "bluetooth", "notifications", "jobs",
-      "pick", "clipboard", "paste", "bars", "thermal", "restart", "network", "ambient", "camera", "sensor", "health", "screenreader");
+      "pick", "clipboard", "paste", "bars", "thermal", "restart", "network", "ambient", "camera", "mic", "sensor", "health", "screenreader",
+      "tile", "whs", "launcher", "watch");
 
   /** A control command (or menu item) about to run (main thread): kept if a replay must repeat it. */
   static void commandRan(String[] a) {
@@ -496,7 +514,10 @@ final class FlightRecorder {
     if (a[0].equals("network") && (a.length == 1 || a[1].equals("status") || a[1].equals("unmatched") || a[1].equals("save")
         || a[1].equals("failures"))) return;
     if (a[0].equals("sensor") && (a.length == 1 || a[1].equals("list"))) return;  // the status query
-    if (a[0].equals("ambient") && a.length == 1) return;  // the status query
+    if (a[0].equals("launcher") && (a.length == 1 || a[1].equals("status"))) return;  // a query
+    if (a[0].equals("tile") && (a.length == 1 || a[1].equals("status") || a[1].equals("list"))) return;  // queries
+    if ((a[0].equals("ambient") || a[0].equals("whs")) && a.length == 1) return;  // the status query
+    if (a[0].equals("watch") && (a.length == 1 || a.length == 2 && a[1].equals("weather"))) return;  // the status query
     if ((a[0].equals("jobs") || a[0].equals("notifications")) && a.length == 1) return;  // listings
     // The system shell's: hearing of changes and reading them change nothing the app sees.
     if (a[0].equals("notifications") && (a[1].equals("watch") || a[1].equals("shell"))) return;
@@ -547,7 +568,7 @@ final class FlightRecorder {
       if (f != null) {
         if (f instanceof TextView tv) {
           pw = password(tv);
-        } else if (f.getAccessibilityNodeProvider() != null) {
+        } else if (!(f instanceof android.webkit.WebView) && f.getAccessibilityNodeProvider() != null) {  // a page is asked below: its tree may be a step behind
           // Compose: the focused editable node of the semantics tree. Asked for directly first (one node), else the
           // whole tree is walked.
           android.view.accessibility.AccessibilityNodeInfo n =
@@ -562,6 +583,13 @@ final class FlightRecorder {
             pw = found[0];
           }
         }
+        // Flutter publishes no tree unless accessibility is on: what the view told the input method of its text field.
+        if (!pw && !(f instanceof TextView)) {
+          android.view.inputmethod.EditorInfo info = ShadowSimInputMethodManager.editorInfo(f);
+          pw = info != null && (password(info.inputType) || LateTrees.drawsItsOwn(f) && passwordBit(info.inputType));
+          // A page's inputmode is what an input method hears of, not that it is a password.
+          if (!pw && f instanceof android.webkit.WebView) pw = dev.apksim.webview.Mac.passwordFocused(f, unknown);
+        }
       }
     } catch (RuntimeException e) {
       pw = unknown;
@@ -570,8 +598,18 @@ final class FlightRecorder {
   }
 
   private static boolean password(TextView tv) {
-    if (tv.getTransformationMethod() instanceof PasswordTransformationMethod) return true;
-    int type = tv.getInputType();
+    return tv.getTransformationMethod() instanceof PasswordTransformationMethod || password(tv.getInputType());
+  }
+
+  /**
+   * Flutter adds the password variation to the keyboard's own: an e-mail address typed unseen has 0xa0, which is a web
+   * page's plain field to the framework. (A number typed unseen has no sign of it: docs/flight-recorder.md.)
+   */
+  private static boolean passwordBit(int type) {
+    return (type & InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_TEXT && (type & InputType.TYPE_TEXT_VARIATION_PASSWORD) != 0;
+  }
+
+  private static boolean password(int type) {
     int cls = type & InputType.TYPE_MASK_CLASS;
     int variation = type & InputType.TYPE_MASK_VARIATION;
     return (cls == InputType.TYPE_CLASS_TEXT && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -792,7 +830,7 @@ final class FlightRecorder {
   /** From {@link #input}, before an event that begins a gesture or a key is recorded and dispatched. */
   private void beforeInput() {
     long now = System.currentTimeMillis();
-    if (checkpointEveryMs <= 0 || stack.isEmpty() || checkpoints.isEmpty() || now - lastCheckpointWall < checkpointEveryMs) return;
+    if (checkpointEveryMs <= 0 || stack.isEmpty() || controls.wearHomeShown() || checkpoints.isEmpty() || now - lastCheckpointWall < checkpointEveryMs) return;
     if (!atRest(now)) return;
     String r = checkpoint("before input");
     if (r.startsWith("error")) System.err.println("[apksim] rec: " + r);
@@ -809,7 +847,8 @@ final class FlightRecorder {
     long now = System.currentTimeMillis();
     sampleFrames(now, frames);
     moveCutoff(now);
-    if (!input || !firstFrameDrawn || stack.isEmpty()) return;
+    // Nor behind a watch's own screens: a replay starts with the app in front, and must go there by the recorded `home`.
+    if (!input || !firstFrameDrawn || stack.isEmpty() || controls.wearHomeShown()) return;
     boolean due = wantCheckpoint
         || (checkpointEveryMs > 0 && inputSinceCheckpoint > 0 && now - lastCheckpointWall >= checkpointEveryMs);
     if (!due) dueSince = 0;
@@ -850,8 +889,9 @@ final class FlightRecorder {
    * The visible activities go to stopped and back, as when the user leaves the app for a moment.
    */
   String checkpoint(String why) {
-    if (stack.isEmpty()) return "error: no activity to checkpoint";
-    if (pointersDown > 0) return "error: a touch is down; try again after it";
+    if (stack.isEmpty()) return Answers.failed("error: no activity to checkpoint");
+    if (controls.wearHomeShown()) return Answers.failed("error: the app is behind the watch's own screens; `resume` brings it back");
+    if (pointersDown > 0) return Answers.failed("error: a touch is down; try again after it");
     long t0 = System.nanoTime();
     long wall = System.currentTimeMillis();
     long uptime = SystemClock.uptimeMillis();
@@ -880,7 +920,7 @@ final class FlightRecorder {
           for (int i = topFirst.size() - 1; i >= 0; i--) Host.moveTo(topFirst.get(i), before[i]);
           // Put the stack as a device has it after coming back (windows shown and touchable again, in order), or
           // touches may not reach the views once a checkpoint has run (issue 320). Backgrounded stays so.
-          Host.arrange(topFirst, controls.hidden());
+          Host.arrange(topFirst, controls.away());
         }
       });
       ActivityController<? extends Activity> top = stack.peek();
@@ -926,7 +966,7 @@ final class FlightRecorder {
     } catch (IOException | RuntimeException e) {
       if (e instanceof Crashes.AppCrash crash) throw crash;
       Storage.deleteTree(dir);
-      return "error: checkpoint failed: " + e;
+      return Answers.failed("error: checkpoint failed: " + e);
     }
   }
 
@@ -940,7 +980,7 @@ final class FlightRecorder {
     synchronized (checkpoints) {
       for (Checkpoint k : checkpoints) if (id < 0 || k.id == id) c = k;
     }
-    if (c == null) return "error: no checkpoint " + (id < 0 ? "yet" : "#" + id);
+    if (c == null) return Answers.failed("error: no checkpoint " + (id < 0 ? "yet" : "#" + id));
     ClassLoader loader = app.getClassLoader();
     List<String> out = new ArrayList<>();
     try (java.io.DataInputStream in = new java.io.DataInputStream(Files.newInputStream(c.dir.resolve("state.bin")))) {
@@ -1396,7 +1436,7 @@ final class FlightRecorder {
   /** `crash`: the stack trace of a crash being saved (synchronously, in this thread), else null (a worker writes). */
   private String save(long seconds, String file, String crash) throws Exception {
     if (!anyOn() && !anyKept()) {
-      return "error: the flight recorder is off: rec on [CHANNEL...], or launch with --rec all";
+      return Answers.failed("error: the flight recorder is off: rec on [CHANNEL...], or launch with --rec all");
     }
     long to = System.currentTimeMillis();
     long from = to - Math.max(1, seconds) * 1000;
@@ -1404,7 +1444,7 @@ final class FlightRecorder {
     if (file != null) {
       out = Storage.absolute(file);
       synchronized (SAVES) {
-        if (writing.contains(out)) return "error: " + out + " is being saved already";
+        if (writing.contains(out)) return Answers.failed("error: " + out + " is being saved already");
         writing.add(out);
       }
     } else {
@@ -1517,6 +1557,7 @@ final class FlightRecorder {
     Map<String, Object> skinShape = Skinning.shape();
     if (skinShape != null) device.put("skin", skinShape);
     device.put("timezone", java.util.TimeZone.getDefault().getID());
+    if (DeviceControls.launcher()) device.put("launcher", true);
     // The wall clock the app sees (SimClock: --clock, `clock`), which the checkpoint's own wall time (real) is not.
     device.put("clock", SimClock.currentTimeMillis());
     device.put("animScale", android.animation.ValueAnimator.getDurationScale());

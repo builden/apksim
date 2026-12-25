@@ -123,6 +123,8 @@ static Manager *am_from_java(JNIEnv *env, jobject am) {
   return m;
 }
 
+void *assets_manager_from_java(void *jenv, void *jam) { return am_from_java((JNIEnv *)jenv, (jobject)jam); }
+
 static int stored_fd(JNIEnv *env, jobject am, jstring jname, int64_t *start, int64_t *length);
 
 static void asset_close(Asset *a) {

@@ -52,6 +52,15 @@ public final class Features {
     return maxFps;
   }
 
+  /**
+   * The refresh rate the app's display reports, by Display and by AChoreographer: 120 Hz, which frames are drawn at. A
+   * cap (--max-fps) does not change it, as it only skips frames. A test run keeps Robolectric's 60 Hz, which is also
+   * what the emulators its answers are compared with say.
+   */
+  public static int displayHz() {
+    return System.getProperty("apksim.instrument") != null ? 60 : 120;
+  }
+
   public static Video video() {
     ensureLoaded();
     return video;
@@ -95,7 +104,7 @@ public final class Features {
     ensureLoaded();
     Video v = parse(Video.class, mode);
     if (v == Video.OFF || video == Video.OFF) {
-      return "error: video off is a launch option (--video off): players keep the codec list they read";
+      return Answers.failed("error: video off is a launch option (--video off): players keep the codec list they read");
     }
     video = v;
     return "video " + v.name().toLowerCase(java.util.Locale.ROOT);
@@ -107,7 +116,7 @@ public final class Features {
     if (a.length > 1) {
       Audio m = parse(Audio.class, a[1]);
       if (m == Audio.OFF || audio == Audio.OFF) {
-        return "error: audio off is a launch option (--audio off): players keep the codec list they read";
+        return Answers.failed("error: audio off is a launch option (--audio off): players keep the codec list they read");
       }
       audio = m;
       dev.apksim.video.SimAudio.remuteAll();

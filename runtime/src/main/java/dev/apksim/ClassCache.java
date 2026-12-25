@@ -3,6 +3,8 @@ package dev.apksim;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -20,6 +22,9 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.function.ToIntFunction;
 import java.util.zip.CRC32;
@@ -64,6 +69,7 @@ final class ClassCache {
    */
   private static final class Pack {
     static final int HEAD = 16;
+    static final long TOUCH_SKIP_MS = 300_000L;
     static final Pack NONE = new Pack(null, 0, 0, false, null);
     private final ByteBuffer b;
     final int count;
@@ -71,7 +77,7 @@ final class ClassCache {
     final boolean whole;
     /** Which file this was (its inode where there is one, and size): another is there once a process saved. */
     private final Object file;
-    private final Map<String, Entry> read = new HashMap<>();
+    private final ConcurrentHashMap<String, Entry> read = new ConcurrentHashMap<>();
 
     private Pack(ByteBuffer b, int count, int table, boolean whole, Object file) {
       this.b = b;
@@ -84,17 +90,26 @@ final class ClassCache {
     /** A pack that cannot be used holds nothing, but knows which file it was: looked at again only once that is replaced. */
     static Pack open(Path path) {
       if (!Files.isRegularFile(path)) return NONE;
-      Object file = identity(path);
+      Object file = null;
+      long mtime = 0;
+      try {
+        var a = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
+        file = identity(a);
+        mtime = a.lastModifiedTime().toMillis();
+      } catch (IOException ignored) {
+      }
       try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
         ByteBuffer b = ch.map(FileChannel.MapMode.READ_ONLY, 0, ch.size());
         if (b.getInt(0) != MAGIC) return new Pack(null, 0, 0, false, file);
         int count = b.getInt(4), table = b.getInt(8);
         if (count < 0 || table < HEAD || (long) table + 8L * count != ch.size()) throw new IOException("not whole");
-        // Touching the file marks it as in use for sweep(). Not a beamed instance's (its seed is read only, and the
-        // agent keeps it as long as the build), and never at the cost of the classes read.
-        if (!BeamSandbox.ON) {
+        // Touching the file marks it as in use for sweep(). Skip when already touched within TOUCH_SKIP_MS so warm
+        // launches do not issue a filesystem write per DEX pack; capPacks() widens its 1 h guard by TOUCH_SKIP_MS.
+        // Not a beamed instance's (seed is read only).
+        long now = System.currentTimeMillis();
+        if (!BeamSandbox.ON && (mtime == 0 || now - mtime > TOUCH_SKIP_MS)) {
           try {
-            Files.setLastModifiedTime(path, FileTime.fromMillis(System.currentTimeMillis()));
+            Files.setLastModifiedTime(path, FileTime.fromMillis(now));
           } catch (IOException e) {
             // a read-only cache: used as it is
           }
@@ -106,10 +121,13 @@ final class ClassCache {
       }
     }
 
+    private static Object identity(java.nio.file.attribute.BasicFileAttributes a) {
+      return a.fileKey() + "/" + a.size();
+    }
+
     private static Object identity(Path path) {
       try {
-        var a = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class);
-        return a.fileKey() + "/" + a.size();
+        return identity(Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class));
       } catch (IOException e) {
         return null;
       }
@@ -121,7 +139,7 @@ final class ClassCache {
       return now != null && !now.equals(file);
     }
 
-    /** The class's entry, or null. Under the cache's lock, as {@link #read} is. */
+    /** The class's entry, or null. Thread-safe: the mapped buffer is read-only and {@link #read} is concurrent. */
     Entry get(String name) {
       if (count == 0) return null;
       Entry e = read.get(name);
@@ -145,8 +163,8 @@ final class ClassCache {
           int len = d.getInt();
           if (len < 0 || len > table - d.position()) throw new IllegalArgumentException("an entry of " + len + " bytes");
           e = new Entry(b, d.position(), len, owners, answers);
-          read.put(name, e);
-          return e;
+          Entry prev = read.putIfAbsent(name, e);
+          return prev != null ? prev : e;
         }
       } catch (RuntimeException ex) {
         System.err.println("[apksim] damaged class cache entry " + name + ": " + ex);
@@ -193,15 +211,18 @@ final class ClassCache {
   /** Read only: earlier builds' class folders (a beamed instance's, issue 578), the content lookup's other source. */
   private final List<Path> siblings;
   private final Object saving = new Object();
+  private static final VarHandle PACKS = MethodHandles.arrayElementVarHandle(Pack[].class);
+
   /** The packs, one per DEX file. Only {@link #slot} changes these, by putting longer copies in their place. */
   private String[] keys;
-  private Pack[] loaded;
+  private volatile Pack[] loaded;
   private Map<String, Fresh>[] fresh;
   /** When each pack's file was last looked at for another process's save ({@link #renewed}). */
   private long[] checked;
   private final Path hintFile;
   private final LinkedHashSet<String> hints = new LinkedHashSet<>();
   private volatile List<String> previous;
+  private volatile Set<String> previousSet = Set.of();
   private final boolean content;
   private final Path indexFile;
   /** Content hash to the key of the pack holding that class; read when the first class misses its own pack. */
@@ -223,7 +244,12 @@ final class ClassCache {
   private volatile boolean exiting;
   private int hintsSaved;
   private int unsaved;
-  int hits;
+  private boolean saveFailed;
+  private final AtomicInteger hits = new AtomicInteger();
+
+  int hits() {
+    return hits.get();
+  }
   /** How many of {@link #hits} came from another build's pack, by content. */
   int contentHits;
 
@@ -295,6 +321,7 @@ final class ClassCache {
     // the sibling named would keep none, and get no siblings once it has packs of its own (Serve.beamSiblings).
     hintsSaved = borrowed ? 0 : hints.size();
     previous = List.copyOf(hints);
+    previousSet = Set.copyOf(hints);
     loaded = new Pack[keys.length];
     checked = new long[keys.length];
     fresh = new Map[keys.length];
@@ -392,7 +419,7 @@ final class ClassCache {
 
   /** What the cached translation of a class was made from (its recorded questions), or null: there is none. */
   synchronized String[] owners(int dex, String name) {
-    if (loaded[dex] == null) loaded[dex] = Pack.open(packFile(keys[dex] + ".pack"));
+    if (loaded[dex] == null) PACKS.setRelease(loaded, dex, Pack.open(packFile(keys[dex] + ".pack")));
     Entry e = loaded[dex].get(name);
     if (e == null && renewed(dex)) e = loaded[dex].get(name);
     Fresh f = fresh[dex].get(name);
@@ -446,9 +473,10 @@ final class ClassCache {
   /** Drops parsed pack indices on idle trim; reloaded lazily from the pack files if another class is loaded later. */
   void trimIdle() {
     previous = List.of();
+    previousSet = Set.of();
     synchronized (saving) {
       synchronized (this) {
-        for (int i = 0; i < loaded.length; i++) loaded[i] = null;
+        for (int i = 0; i < loaded.length; i++) PACKS.setRelease(loaded, i, null);
         otherPacks.clear();
         index = null;
       }
@@ -473,8 +501,11 @@ final class ClassCache {
   }
 
   /** Notes that the app loaded this class, for the next launch's {@link #hints}. */
-  synchronized void loaded(String name) {
-    if (hints.add(name)) unsaved++;
+  void loaded(String name) {
+    if (previousSet.contains(name)) return;
+    synchronized (this) {
+      if (hints.add(name)) unsaved++;
+    }
   }
 
   /** Whether a usable translation of the class is cached. */
@@ -499,7 +530,7 @@ final class ClassCache {
   private static final long RECHECK_NANOS = 50_000_000L;
 
   private Entry valid(int dex, String name, ToIntFunction<String> answer) {
-    if (loaded[dex] == null) loaded[dex] = Pack.open(packFile(keys[dex] + ".pack"));
+    if (loaded[dex] == null) PACKS.setRelease(loaded, dex, Pack.open(packFile(keys[dex] + ".pack")));
     Entry e = check(loaded[dex].get(name), answer);
     return e == null && renewed(dex) ? check(loaded[dex].get(name), answer) : e;
   }
@@ -516,7 +547,7 @@ final class ClassCache {
     checked[dex] = now;
     Path f = packFile(keys[dex] + ".pack");
     if (!loaded[dex].replaced(f)) return false;
-    loaded[dex] = Pack.open(f);
+    PACKS.setRelease(loaded, dex, Pack.open(f));
     return true;
   }
 
@@ -553,16 +584,30 @@ final class ClassCache {
 
   /** The cached translation of a class in DEX file {@code dex}, if its recorded answers still hold. */
   byte[] get(int dex, String name, ToIntFunction<String> answer, Supplier<byte[]> hash) {
+    return (byte[]) get(dex, name, answer, hash, false);
+  }
+
+  /**
+   * The same, and with {@code mapped} the pack's own bytes where a pack has the class (a read-only ByteBuffer, for
+   * {@link MappedClass}), not a copy of them. A pack is only ever replaced by a rename, so a mapped one never changes.
+   */
+  Object get(int dex, String name, ToIntFunction<String> answer, Supplier<byte[]> hash, boolean mapped) {
+    Pack[] packs = loaded;
+    Pack p = dex < packs.length ? (Pack) PACKS.getAcquire(packs, dex) : null;
+    if (p != null) {
+      Entry e = check(p.get(name), answer);
+      if (e != null) return hit(e, mapped);
+    }
     synchronized (this) {
       Entry e = valid(dex, name, answer);
-      if (e != null) return copy(e);
+      if (e != null) return hit(e, mapped);
       Fresh f = fresh[dex].get(name);
       if (f != null) {
         // Translated or taken from another build's pack since the last save, and not yet in this one's pack.
         for (int i = 0; i < f.owners.length; i++) {
           if (answer.applyAsInt(f.owners[i]) != f.answers[i]) return null;
         }
-        hits++;
+        hits.incrementAndGet();
         return f.bytes.clone();
       }
       if (!contentPossible()) return null;
@@ -570,21 +615,22 @@ final class ClassCache {
     byte[] h = hash.get(); // outside the lock: the walk is the slow part
     synchronized (this) {
       Entry e = byContent(dex, name, answer, h);
-      if (e != null) return copy(e);
+      if (e != null) return hit(e, mapped);
       Fresh f = fresh[dex].get(name);  // put or found by another thread while this one hashed
       if (f == null) return null;
       for (int i = 0; i < f.owners.length; i++) {
         if (answer.applyAsInt(f.owners[i]) != f.answers[i]) return null;
       }
-      hits++;
+      hits.incrementAndGet();
       return f.bytes.clone();
     }
   }
 
-  private byte[] copy(Entry e) {
+  private Object hit(Entry e, boolean mapped) {
+    hits.incrementAndGet();
+    if (mapped) return e.pack.slice(e.offset, e.length);
     byte[] out = new byte[e.length];
     e.pack.get(e.offset, out);
-    hits++;
     return out;
   }
 
@@ -659,18 +705,22 @@ final class ClassCache {
   }
 
   /** Saves what this process translated since the last save, before it exits (it halts, so no daemon gets to). */
-  static void flush() {
+  static boolean flush() {
+    boolean ok = true;
     String loadedCode = AppClasses.runTimeReport();
     if (loadedCode != null && !Boolean.getBoolean("apksim.quiet")) System.err.println(loadedCode);
     for (ClassCache cache : OPEN) cache.exiting = true;  // a saver in the middle of hashing lets go of `saving`
     for (ClassCache cache : OPEN) {
       synchronized (cache.saving) {
+        boolean dirty;
         synchronized (cache) {
-          if (cache.unsaved == 0) continue;
+          dirty = cache.unsaved != 0;
         }
-        cache.save(TEST_RUN ? 150_000_000L : 1_500_000_000L);
+        if (dirty) cache.save(TEST_RUN ? 150_000_000L : 1_500_000_000L);
+        ok &= !cache.saveFailed;
       }
     }
+    return ok;
   }
 
   private void save(long hashBudgetNanos) {
@@ -756,7 +806,7 @@ final class ClassCache {
           written += write(pack, Pack.open(read(keys[dex] + ".pack")), t.getValue(), false);
           Pack now = Pack.open(pack);
           synchronized (this) {
-            loaded[dex] = now;
+            PACKS.setRelease(loaded, dex, now);
           }
         }
       }
@@ -768,6 +818,7 @@ final class ClassCache {
       }
       if (!BeamSandbox.ON) sweep();  // a beamed instance's folder is new each launch, and the agent's to tidy
     } catch (IOException e) {
+      saveFailed = true;
       System.err.println("[apksim] could not save translated classes: " + e);
       return;
     }
@@ -927,7 +978,7 @@ final class ClassCache {
   boolean whole(int dex) {
     Pack p = Pack.open(packFile(keys[dex] + ".pack"));
     synchronized (this) {
-      loaded[dex] = p;
+      PACKS.setRelease(loaded, dex, p);
     }
     return p.whole;
   }
@@ -950,7 +1001,7 @@ final class ClassCache {
         write(pack, Pack.open(read(keys[dex] + ".pack")), add, all);
         Pack now = Pack.open(pack);
         synchronized (this) {
-          loaded[dex] = now;
+          PACKS.setRelease(loaded, dex, now);
         }
       }
     }
@@ -1094,7 +1145,7 @@ final class ClassCache {
     if (total <= cap) return;
     all.sort((x, y) -> Long.compare(x.at, y.at));
     for (Used u : all) {
-      if (total <= cap || now - u.at < 3600_000) return;
+      if (total <= cap || now - u.at < 3600_000L + Pack.TOUCH_SKIP_MS) return;
       try {
         Files.deleteIfExists(u.file);
         total -= u.bytes;

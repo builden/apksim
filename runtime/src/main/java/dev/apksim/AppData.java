@@ -1,6 +1,6 @@
 package dev.apksim;
 
-import android.app.Application;
+import android.content.Context;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,7 +26,8 @@ final class AppData {
         System.getProperty("apksim.avdName", "avd") + "@" + data.getFileName());
     if (wiped != null && (!Files.exists(wiped) || !Files.readString(wiped).equals(wipe))) fresh = true;
     if (fresh) Storage.clearDataDir(data);
-    if (Restarts.restoreId() == null) SlotDevice.seedDataFiles(data);
+    // A task restore, an adb update and am force-stop keep the app's latest writes.
+    if (Restarts.restoreId() == null && !Updates.justInstalled() && !Restarts.stopped()) SlotDevice.seedDataFiles(data);
 
     // Keep Robolectric's ApplicationInfo path stable while backing it with the slot from the first app callback.
     Path link = RuntimeEnvironment.getTempDirectory().getBasePath().resolve(pkg + "-dataDir");
@@ -39,7 +40,7 @@ final class AppData {
     }
   }
 
-  static synchronized Path take(Application app) throws IOException {
+  static synchronized Path take(Context app) throws IOException {
     prepare();
     Slot slot = prepared;
     SlotDevice.take(slot.path(), slot.fresh(), app);

@@ -16,6 +16,9 @@ import android.media.ImageReader;
 import android.os.SystemClock;
 import android.view.Surface;
 import android.view.WindowManager;
+import dev.apksim.Answers;
+import dev.apksim.video.ShadowSimSurfaceTexture;
+import dev.apksim.video.SurfaceTarget;
 import dev.apksim.video.VideoSurfaces;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -46,8 +49,8 @@ import org.robolectric.util.ReflectionHelpers;
  * <p>Targets: an ImageReader's Surface gets an Image of the reader's size and format ({@link ShadowSimImageReader}:
  * YUV_420_888 laid out as a device's NV21-backed planes, JPEG, RGBA_8888, or PRIVATE without planes), whose timestamp
  * is the result's SENSOR_TIMESTAMP, which CameraX matches them by. A TextureView's or SurfaceView's Surface (a preview)
- * gets a picture in {@link VideoSurfaces}, as a decoded video does. Anything else (an encoder's input Surface) gets
- * nothing. The buffer an ImageReader gets is the scene turned so that rotating it by the rotation apps compute from
+ * gets a picture in {@link VideoSurfaces}, as a decoded video does. An encoder's input Surface gets the buffer
+ * as an ImageReader does, at its size, with the frame's time on System.nanoTime's clock. Anything else gets nothing. The buffer an ImageReader gets is the scene turned so that rotating it by the rotation apps compute from
  * the sensor orientation and the display's rotation makes it upright (front: (270 + display) mod 360, back: (90 -
  * display) mod 360); a preview is shown as a device's compositor shows the buffer, turned into the display's natural
  * orientation, and mirrored for the front camera.
@@ -150,9 +153,30 @@ public final class FakeCamera {
   /** A still image the camera points at; null if it cannot be decoded. */
   public static String image(String path) {
     Bitmap b = BitmapFactory.decodeFile(path);
-    if (b == null) return "error: cannot read an image from " + path;
+    if (b == null) return Answers.failed("error: cannot read an image from " + path);
     source = new Source("image", b, path);
     return null;
+  }
+
+  /**
+   * Renders one upright frame for ACTION_IMAGE_CAPTURE stand-ins: a copy of the still image at its own size when a
+   * still image is configured, else the camera's largest configured size turned to the display.
+   */
+  public static Bitmap captureFrame() {
+    Source s = source;
+    Bitmap still = s.image();
+    if (still != null) {
+      Bitmap copy = Bitmap.createBitmap(still.getWidth(), still.getHeight(), Bitmap.Config.ARGB_8888);
+      new Canvas(copy).drawBitmap(still, 0, 0, null);
+      return copy;
+    }
+    int[] base = sizes()[0];
+    boolean sideways = displayRotation() % 180 != 0;
+    int width = sideways ? base[0] : base[1];
+    int height = sideways ? base[1] : base[0];
+    Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+    new Scene().draw(new Canvas(bitmap), width, height, 0, false, frames.incrementAndGet(), System.currentTimeMillis());
+    return bitmap;
   }
 
   public static Source source() {
@@ -468,7 +492,7 @@ public final class FakeCamera {
     thread = t;
   }
 
-  private static boolean closing(CameraDevice device) {
+  static boolean closing(CameraDevice device) {
     try {
       AtomicBoolean c = ReflectionHelpers.getField(device, "mClosing");
       return c != null && c.get();
@@ -504,7 +528,7 @@ public final class FakeCamera {
   private static void tick(long gen) {
     try {
       if (stale(gen)) return;
-      long now = SystemClock.elapsedRealtimeNanos();
+      long now = SystemClock.elapsedRealtimeNanos(), monotonic = System.nanoTime();
       long wall = System.currentTimeMillis();
       WORKER.get().displayRotation = displayRotation();
       for (Map.Entry<CameraDevice, DeviceState> e : DEVICES.entrySet()) {
@@ -540,7 +564,7 @@ public final class FakeCamera {
           d.lastTimestamp = timestamp;
           seq.lastFrame = frameNumber;
         }
-        frame(gen, device, seq, request, frameNumber, timestamp, wall, lastOfSequence);
+        frame(gen, device, seq, request, frameNumber, timestamp, monotonic, wall, lastOfSequence);
         states(d);
       }
       if (DEVICES.isEmpty()) stopIfIdle(gen);
@@ -550,7 +574,7 @@ public final class FakeCamera {
   }
 
   private static void frame(long gen, CameraDevice device, Sequence seq, CaptureRequest request, long frameNumber,
-      long timestamp, long wall, boolean lastOfSequence) {
+      long timestamp, long monotonic, long wall, boolean lastOfSequence) {
     long n = WORKER.get().sceneFrame++;
     frames.incrementAndGet();
     CameraCaptureSession session = seq.session;
@@ -559,7 +583,7 @@ public final class FakeCamera {
       if (stale(gen)) return;
       try {
         Integer jpeg = request.get(CaptureRequest.JPEG_ORIENTATION);
-        deliver(target, device.getId(), n, wall, timestamp, jpeg == null ? 0 : jpeg);
+        deliver(target, device.getId(), n, wall, timestamp, monotonic, jpeg == null ? 0 : jpeg);
       } catch (RuntimeException ex) {
         System.err.println("[apksim] camera: a frame for " + target + ": " + ex);
       }
@@ -586,12 +610,21 @@ public final class FakeCamera {
     return front(cameraId) ? (sensor + displayRotation) % 360 : (sensor - displayRotation + 360) % 360;
   }
 
-  private static void deliver(Surface target, String cameraId, long n, long wall, long timestamp, int jpegOrientation) {
-    if (target instanceof dev.apksim.video.ShadowSimMediaRecorder.Input input) {
-      input.post(raw(input.width, input.height, imageRotation(cameraId), n, wall));
+  /**
+   * [timestamp]: the sensor's, on SystemClock.elapsedRealtimeNanos (SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME). An encoder gets
+   * [monotonic] instead, the same moment on System.nanoTime, as AOSP's Camera3OutputStream turns the times of a video
+   * encoder's stream into CLOCK_MONOTONIC's (mTimestampOffset): an app times its sound by that.
+   */
+  private static void deliver(Surface target, String cameraId, long n, long wall, long timestamp, long monotonic, int jpegOrientation) {
+    dev.apksim.video.InputSurface input = dev.apksim.video.InputSurface.of(target);
+    if (input != null) {
+      int w = input.width(), h = input.height();
+      outputs.put("encoder@" + Integer.toHexString(System.identityHashCode(target)), w + "x" + h);
+      if (input.room()) VideoSurfaces.publish(input.texture, raw(w, h, imageRotation(cameraId), n, wall), monotonic);
+      else dropped.incrementAndGet();
       return;
     }
-    ImageReader reader = readerOf(target);
+    ImageReader reader = ShadowSimImageReader.readerOf(target);
     if (reader != null) {
       int w = reader.getWidth(), h = reader.getHeight(), format = reader.getImageFormat();
       outputs.put("reader@" + Integer.toHexString(System.identityHashCode(reader)), ShadowSimImageReader.formatName(format) + " " + w + "x" + h);
@@ -607,8 +640,9 @@ public final class FakeCamera {
       }
       return;
     }
-    SurfaceTexture texture = VideoSurfaces.textureOf(target);
-    if (texture == null) return;
+    SurfaceTarget consumer = SurfaceTarget.of(target);
+    if (consumer == null || !consumer.open()) return;
+    SurfaceTexture texture = consumer.texture();
     // What the view shows, in the window's coordinates. A TextureView shows the buffer as the camera's transform turns
     // it (by the sensor orientation into the display's natural orientation, mirrored for a front camera), and CameraX's
     // PreviewView corrects for the display's rotation with the view's transform. A SurfaceView's buffer is composited
@@ -620,7 +654,7 @@ public final class FakeCamera {
     // The stream's size is the Surface's buffer size when the camera lists it (CameraX gives the Surface the
     // resolution it chose: setDefaultBufferSize, or the SurfaceView's own size), in the sensor's orientation; any other
     // (a view-sized surface nobody sized for the camera) gets the default, where a device picks a listed size near it.
-    int[] stream = listed(VideoSurfaces.bufferSize(texture));
+    int[] stream = listed(consumer.view() == null ? ShadowSimSurfaceTexture.defaultSize(texture) : VideoSurfaces.bufferSize(texture));
     int sw = stream != null ? stream[0] : PREVIEW_W, sh = stream != null ? stream[1] : PREVIEW_H;
     int pw = surfaceView && sideways ? sw : sh, ph = surfaceView && sideways ? sh : sw;
     int turn = surfaceView ? 0 : (sensorOrientation(cameraId) - imageRotation(cameraId) + 360) % 360;
@@ -633,7 +667,7 @@ public final class FakeCamera {
     }
     Bitmap picture = pool[i];
     w.scene.draw(new Canvas(picture), pw, ph, turn, front(cameraId), n, wall);
-    VideoSurfaces.publish(texture, picture);
+    VideoSurfaces.publish(texture, picture, timestamp);
     previews.incrementAndGet();
   }
 
@@ -662,18 +696,6 @@ public final class FakeCamera {
       return wm == null ? 0 : wm.getDefaultDisplay().getRotation() * 90;
     } catch (RuntimeException e) {
       return 0;
-    }
-  }
-
-  /** The ImageReader a Surface belongs to: Robolectric's native Surface shadow keeps it (ImageReader.getSurface). */
-  static ImageReader readerOf(Surface surface) {
-    try {
-      Object shadow = Shadow.extract(surface);
-      if (shadow == null) return null;
-      Object ref = ReflectionHelpers.getField(shadow, "containerImageReader");
-      return ref instanceof java.util.concurrent.atomic.AtomicReference<?> r && r.get() instanceof ImageReader ir ? ir : null;
-    } catch (RuntimeException e) {
-      return null;
     }
   }
 

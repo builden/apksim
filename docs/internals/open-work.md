@@ -72,7 +72,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   `CanvasContext::computeDirtyRect`: age 1, flag 0), and HwRenderer skipped re-recording its root when the windows
   had not changed. But the damage HWUI collects was the whole screen on every frame of the test app (taps, typing,
   caret, fling): Compose draws everything outside a `graphicsLayer` into the full-screen `AndroidComposeView`'s own
-  display list, so any change re-records it. Only layer-property animations would get smaller damage.
+  display list, so any change re-records it. Only layer-property animations would get smaller damage. Done since for one case
+  that does not need HWUI's damage: a TextureView's new picture (rendering.md "What HWUI's CPU pipeline drew again").
 - AGSL drawn as a paint with `uniform shader` inputs runs on Metal when every input is an image BitmapShader (CLAMP,
   linear filter, no local matrix): the bitmaps are bound as textures sampled with clamped edges (self-test
   "input shaders"). Other inputs (gradients, nested runtime shaders) stay on
@@ -80,7 +81,8 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
 - MediaCodec has H.264, HEVC, VP9 (profile 0, `apksim.vp9.decoder`, issue 340: VideoToolbox's supplemental VP9 decoder
   with a `vpcC` format description built from each key frame's header, as WebM gives no codec data; libavcodec in a Linux
   image built with `VIDEO_DECODERS=h264,vp9`; `selftest work/media/clip.ivf`; listed on the Mac without a probe, as a trial session costs ~85 ms of a cold launch: a
-  codec's configure makes it and logs when the system has none), AAC and MP3 (on Linux H.264 only for video, HEVC and VP9 as build options; AAC and MP3 are libavcodec's there, with no audio output); AV1 and VP8 video and Opus/Vorbis audio are not listed (the owner's app needs
+  codec's configure makes it and logs when the system has none), AAC and MP3 (on Linux H.264 only for video, HEVC and VP9 as build options; AAC and MP3 are libavcodec's there, with no audio output); Opus decodes and AAC-LC and H.264 encode since
+  issue 958 (media.md "Encoders"; H.264 from an input Surface too, where OpenGL draws); AV1 and VP8 video and Vorbis and FLAC audio are not listed (the owner's app needs
   none of them).
 - Layer-content RenderEffects run on Metal (`GpuRenderNode`). On the owner's app, fps with them on the CPU → on
   Metal: a camera page 49 → 130, a weather screen 23 → 86, a map screen 8.6 → 30, and panning the map 26 → 64-73 once
@@ -95,10 +97,15 @@ code comment cites as `AGENTS.md "Name"` is in one of these files: AGENTS.md's i
   skipping the copy of bodies it will not keep (video segments: the decoder would have to tell the app's thread
   which bytes of an HTTP/2 stream are DATA), and letting the engine's HTTP/2 (`EngineH2`, for clients that speak nothing else)
   serve clients that offer HTTP/1.1 too, and replays, so neither costs the mocked host its protocol.
-- Native GLES and audio (OpenSL ES/AAudio) are not implemented. A library linked against them loads with stubs (but
-  `libflutter.so` needing `libEGL.so` is refused), and `dlopen` of OpenSL ES or AAudio returns NULL, as on a device
-  without them. `dlopen` of EGL and GLES still gives a handle, where only `glGetString` and `eglGetCurrentContext`
-  answer (native.md). See the [visible GLES and native EGL plan](rendering.md#visible-gles-and-native-egl-plan).
+- Native EGL and `ANativeWindow_*` work on Apple Silicon Macs with ANGLE and in the Linux image with Mesa, which has one sample only there: jagged curves in Flutter apps
+  (native.md "Native EGL"). A release does not carry ANGLE (`apksim gles install` fetches it). OpenSL ES remains unsupported. By default, `dlopen` of OpenSL ES or AAudio returns NULL and a
+  library linked against them loads with stubs. On macOS, `APKSIM_AAUDIO=1` enables muted AAudio PCM callback output
+  (native.md). `libflutter.so` needing `libEGL.so` is refused where there is no native EGL; what is left for Flutter is in native.md "Flutter". `dlopen` of EGL and GLES still gives a handle, whose functions `dlsym` finds as
+  native.md says. See the [visible GLES and native EGL plan](rendering.md#visible-gles-and-native-egl-plan).
   Java AudioTrack plays (see "Video").
+- Vulkan: there is none (`dlopen` of `libvulkan.so` answers NULL, a linked `vk*` call fails), and no app is known that needs it: of 35 APKs looked
+  at, Flutter's engine takes GLES instead and TU Expense's llama.cpp plugin never calls its `vk*` imports. What would start the work is a named app that cannot run
+  without it, say one that computes with ggml-vulkan: MoltenVK could answer that, loaded from where its user has it. Not Flutter's Impeller, which on Android asks for
+  `VK_ANDROID_external_memory_android_hardware_buffer` and `VK_EXT_queue_family_foreign`, which Homebrew's MoltenVK does not have.
 - Real mouse and keyboard in the window were first used by the owner on 2026-11-02. Scripted input goes through
   `--control` instead.

@@ -44,12 +44,15 @@ and `so-imports.py`. The packagers run `so-imports.py --loader-tables mac|linux`
 binds (the shims' names and the census's `host-same` ones, per ABI) and the system library names, from the C sources and
 `scripts/native-census.tsv`, in `scripts/compat-loader.json`. A source checkout reads them directly.
 `.github/workflows/release.yml` builds a release candidate on every push to `main` that changes more than the docs, and
-a `v*` tag makes the *draft* release out of it ("Releases from candidates" below); publishing the draft pushes
-`packaging/homebrew/apksim.rb` (filled in) to the `aglose/homebrew-apksim` tap
-as `Casks/apksim.rb` (it pushes with the `TAP_DEPLOY_KEY` secret: a deploy key with write access to the tap only); users run `brew tap aglose/apksim`, `brew trust aglose/apksim` (Homebrew 7 refuses casks from untrusted taps:
-"Refusing to load cask ... from untrusted tap"; a local `brew tap-new` tap is trusted, so a local test does not show it), then
-`brew install apksim`
-(a third-party tap has no shorter form: Homebrew takes `user/tap/name` or a bare name from its own repos). A cask, not a formula: Homebrew installs a bottle-less formula
+a `v*` tag makes the *draft* release out of it ("Releases from candidates" below); `packaging/homebrew/apksim.rb`
+(filled in) goes to the `aglose/homebrew-apksim` tap as `Casks/apksim.rb` once the draft is published, by
+`scripts/release-local.sh tap` ("Signing on the owner's Mac" below) or, without `RELEASE_SIGNING=local`, by the `tap` job (it pushes with the `TAP_DEPLOY_KEY` secret: a deploy key with write access to the tap only); users run
+`brew install aglose/apksim/apksim`. The full name adds the tap and trusts that one cask (Homebrew's `trust_fully_qualified_items!`):
+in a terminal it asks y/n once (from 7.0.21), reading single keys, so commands to paste after it go on the same line with `&&`. Checked with Homebrew
+7.0.22 in a fresh prefix and home folder; afterwards `brew upgrade apksim` works by the short name. The bare `brew install apksim` first
+needs `brew tap aglose/apksim` and `brew trust aglose/apksim` ("Refusing to load cask ... from untrusted tap"; a local `brew tap-new`
+tap is trusted, so a local test does not show it).
+A cask, not a formula: Homebrew installs a bottle-less formula
 only with current Command Line Tools ("CLT does not support macOS 26" stopped it here). The cask leaves quarantine in place. On publication the tap job downloads
 the Mac tarball and checks its checksum and tickets before pushing the new cask.
 
@@ -73,17 +76,80 @@ The ZIP is for Apple only. The tarball has the
 same signed binaries and no stapled ticket. Check an actual quarantined install before changing the tap.
 
 The script signs the JDK and native runtime, including Conscrypt's library inside its jar, and removes
-the Intel-only sqlite4java library from the staged shadows jar. Only java gets the hardened runtime exceptions
-for JIT, executable memory and the launcher's dyld preloads. A signed 0.98.0 copy trained headlessly and
+the Intel-only sqlite4java library from the staged shadows jar. Only java and the JDK's tools beside it get the hardened runtime exceptions
+(`JAVA_ENTITLEMENTS`): JIT, executable memory, the launcher's dyld preloads and libraries signed by others.
+The last (`com.apple.security.cs.disable-library-validation`) is for libraries the user chooses: ANGLE from the Android
+SDK's emulator or `APKSIM_GLES_DIR`, which Flutter apps need, and `--jvm -agentpath:...`. Temurin's own signature has it;
+re-signing replaces that list, and releases 0.99.0 to 0.103.0 went out without it, so their java refused every ANGLE
+("different Team IDs") and Flutter apps exited with 10 (issue 1207). It is no new exposure: whoever
+can start this java can already have it run any class, which may call native functions and make memory executable, and
+the ELF loader runs an APK's own machine code.
+The check is `sign-macos.py DIR --check-java signed`: it reads the entitlements back, then has java load
+a one-line agent that `cc` just built. `--check-java ad-hoc` does so with a copy of java signed the same way but by
+nobody, which needs no key; without that entitlement the copy does not even start, as the JDK's own libraries are
+someone else's to it. The check tries that first, and warns on a Mac that lets it start: there it shows only that the list is right. Checked on 0.103.0: `signed` refuses it, and a copy whose java was re-signed ad hoc with the new
+list shows a Flutter release app.
+The tools (`jcmd`, `jfr`, `keytool`, `javac`...) start a JVM each, so they need the same list. 0.99.0 to 0.103.0 gave it to
+java alone, and each of the 13 tools tried in the published 0.103.0 crashed as it started (exit 133); apksim uses none of them,
+so nothing failed. `--check-java signed` reads every tool's list too and starts `jcmd`.
+Two rules keep signing from breaking what was tested before it:
+- **Nothing is taken unseen.** Before the first signature, `check_dropped` compares what each program came with to what it
+  will get, and stops at a difference that `NOT_KEPT` (`debugger`, for `jhsdb` on a running process, and two that only Homebrew's openjdk has) or `NEEDS_NONE`
+  (`jspawnhelper`) does not give a reason for. Libraries are left out: only the program's entitlements count.
+- **The `package` job tests a signed copy.** `sign-macos.py DIR --ad-hoc` signs the unpacked release as a real one is, but by
+  nobody (no key, no timestamp), before the training, launch, crawl and evidence checks run on it. The tarball stays
+  unsigned. An ad hoc signature has no team, so it says nothing about the certificate or Apple's tickets: `--verify` does.
+Checked on 0.98.0 signed ad hoc (it has Temurin's signatures): 12 tools start, it trains and reaches its first frame.
+A signed 0.98.0 copy trained headlessly and
 reached first frame with `--no-network`. All 24 loader and bitmap cases in the local test APK passed across
 the default, `--move-shared-data` and `--skip-library` runs. Signature verification passed after a ZIP round trip and failed on a
 copy with the client signature removed. Apple accepted the test ZIP without issues. All 86 binaries passed
 the ticket check after unpacking the local tarball. The read-only copy with quarantine set reached first frame
 through a symlink with a canonical APK path (a path containing `/../` failed adding the APK asset path).
 
+### Signing on the owner's Mac
+
+How releases are made since 0.103.0, whose signing job GitHub dropped three times for want of a Mac ("not acquired by
+Runner of type hosted"). The repository variable `RELEASE_SIGNING=local` makes release.yml skip `notarize`,
+`promoted-draft` and `tap`; the tag's run still promotes main's candidate and runs the legs on the images, all on
+Linux. From a checkout of the tag:
+- `scripts/release-local.sh draft VERSION [NOTES.md]` waits for the `promote` job, downloads its `promoted-dist`
+  artifact, signs and notarizes it (`notarize-release.sh --local`: the login keychain's one Developer ID Application
+  identity and the notary profile `apksim-notary`), runs the same `--verify` as the workflow (tickets, quarantine, a
+  read-only install's first frame, `--check-java signed`), makes the draft, then starts `release-images.yml` on the tag and waits for it.
+  `release-images.yml` (Linux, about a minute) takes the digests from the run's `promoted-images` artifact, checks
+  each image's version and tags `VERSION-amd64`, `VERSION-arm64` and `VERSION`, only while the release is a draft:
+  a published version's tags never move. The registry is written by the workflow's token, so the Mac needs none.
+- `scripts/release-local.sh tap VERSION`, after publishing, checks the public download as the `tap` job does
+  (`--tickets`) and pushes the cask, only for the latest release and with the noreply address.
+
+`draft` records how signing went as a deployment of the tag to the `mac-signing` environment (in progress, then success or
+failure), as the `notarize` job does by itself. Without that the environment kept showing GitHub's last attempt: 0.103.0
+was published while its page stayed red over jobs that GitHub had dropped. A record that cannot be made is only a message.
+Tried against a stand-in for `gh`, not yet in a release.
+
+It works in `~/.cache/apksim-release/VERSION` (`APKSIM_RELEASE_DIR`), about 1 GB to delete afterwards. A failed `draft`
+is run again: a package signed and checked for the same commit and run is kept, never one of a tag that was moved since.
+Publish only once `draft` has said that the draft is ready: `:latest` needs the version's image tags, and
+`release-images.yml` tags nothing for a published release.
+
+The credentials stay in the login keychain, never in the repository's secrets. What keeps workflows from them is that a
+self-hosted job runs in a virtual machine of its own, or as a separate user that holds no keys (docs/startup-gate.md "A
+self-hosted Mac"); that `--local` refuses
+to run in a workflow only stops an accident. Candidates and tags are still packaged on GitHub's machines. One thing is
+weaker than on GitHub: `--verify` launches the packaged app, in apksim's sandbox, and the packaged java (`--check-java`), outside it, on the Mac that has the identity, where
+the workflow removes its keychain first. Signing 0.103.0 this way took about 7 minutes from the promoted package to the checked one.
+
+Without the variable everything is signed on GitHub as below, and so is a package built from the tag because its
+promotion failed. To go back for one release: `gh variable delete RELEASE_SIGNING`, then rerun the whole tag run
+(`gh run rerun RUN`) while it has no release.
+
+`gh workflow run release-images.yml -f version=0.0.0-dryrun.SHA7 -f run=RUN -f check-only=true` checks the images of a
+manual `promote` run of release.yml and tags nothing.
+
 ### Release signing in Actions
 
-Only a push of a release tag runs `notarize` on a hosted Mac. Restrict the `mac-signing` environment
+Only a push of a release tag runs `notarize` on a hosted Mac, and not with `RELEASE_SIGNING=local` (above). Restrict the `mac-signing` environment
 to tags matching `v*`. Its four environment secrets are `MAC_CERTIFICATE` (base64 of a password-protected
 PKCS#12 export containing one Developer ID Application certificate and private key),
 `MAC_CERTIFICATE_PASSWORD`, `MAC_APPLE_ID` and `MAC_APP_PASSWORD` (a dedicated app-specific password).
@@ -96,8 +162,9 @@ chain lookup uses the search list even with an explicit identity. Only the signi
 `scripts/notarize-release.sh VERSION dist` checks both hashes, unpacks the promoted or rebuilt tarball, signs
 and submits it, then repacks it and updates SHA256SUMS. A fresh step runs the same script with `--verify` to
 check the final archive, including all tickets, and launch the test APK headlessly through a symlink with quarantine
-and a read-only installation. Only `notarized-dist` feeds either draft job. The tap uses `--tickets` on the
-published download without the test APK. PRs, main builds and manual dry runs have no signing step.
+and a read-only installation, then `--check-java signed`. Only `notarized-dist` feeds either draft job. The tap uses `--tickets` on the
+published download without the test APK. PRs, main builds and manual dry runs have no signing step;
+the `package` job signs a copy ad hoc and tests that (above), and runs `--check-java ad-hoc`, so a missing entitlement fails before a tag.
 
 ### Releases from candidates
 A tag used to build and check everything itself: ~20 min from tag to draft (20.6 min on average over 0.79-0.82, 22.9
@@ -108,8 +175,8 @@ started at the merge, let alone its legs, can be much faster; a build started *b
   `image` per architecture, pushed as `ghcr.io/aglose/apksim-candidate:ARCH` (a tag each push moves) with the digest
   in the `candidate-ARCH` artifact, and `package` (the tarball, checked as an installed copy as before; the `dist`
   artifact). Artifacts are kept 7 days. No legs on `main`: ci.yml checks every change, and the legs run on what is
-  released. `image` and `package` build the runtime while `apks` builds the test app and then wait for its artifact
-  (`scripts/ci-wait-artifact.sh`; `needs: apks` would start them ~1.5 min later), and the Mac job no longer builds a
+  released. `image` and `package` start after `apks` (beside it, they waited for its artifact on their runners, up to half
+  an hour while it was queued: scripts-docs-ci.md "How long a pull request waits"), and the Mac job no longer builds a
   test app of its own (4.7 of its 8.6 min): the tarball's `testapp.sha256` and the release's test app are `apks`'s,
   the one the images train on. A newer push to `main` cancels the older run. A push that changes only `docs/`,
   `website/`, `.claude/`, README.md, AGENTS.md or CLAUDE.md builds none (`paths-ignore`; path filters never apply to
@@ -134,7 +201,9 @@ started at the merge, let alone its legs, can be much faster; a build started *b
   same digests. Measured locally on 0.82.0's files: the tarball re-pack 11 s, byte-identical runs, and the re-packed
   0.82.1 trained and reached its first frame as an installed copy; the image steps against a fake registry seeded with
   0.82.0's manifests. `scripts/promote-release-check.py` (CI quick check) does the same on made-up data.
-- **Alongside notarization**, `check` runs the legs on the released images (pulled by digest) with the candidate's test app.
+- **Alongside notarization**, `check` runs the legs on the released images (pulled by digest) with the candidate's test app:
+  on each architecture the smoke test in six and the androidTest suite in four (a pull request runs one of the
+  x86_64 ones; scripts-docs-ci.md "How long a pull request waits").
   They no longer hold the draft back; in ~60 releases a tag's legs had never failed what a pull request's passed.
   Publishing does not wait for them either: the release skill publishes unless one has already failed, and reports
   their state.
@@ -260,7 +329,7 @@ runtime service account respectively, use:
 gcloud run deploy apksim-demo --project="$PROJECT" --region=us-central1 --image="$IMAGE" \
   --service-account="$ACCOUNT" --update-labels=cost-guard=pause --execution-environment=gen2 --no-invoker-iam-check \
   --port=8080 --startup-probe=httpGet.path=/ready,httpGet.port=8080,periodSeconds=3,timeoutSeconds=2,failureThreshold=10 \
-  --concurrency=1 --cpu=1 --memory=512Mi --min=0 --max=3 --timeout=320 --cpu-throttling --no-cpu-boost
+  --concurrency=1 --cpu=1 --memory=1Gi --min=0 --max=3 --timeout=320 --cpu-throttling --no-cpu-boost
 ```
 
 With Python 3.11+ and websockets 15, `python3 docker/playground/check.py wss://SERVICE` checks first frame,
@@ -275,3 +344,17 @@ cgroup in MiB every session. `working` is current usage less inactive file cache
 rotation over JPEG peaked at 351 MiB and VP9 rotation at 416 MiB. Restarting immediately and running the
 shader until idle expiry peaked at 480 MiB working (349 MiB anonymous). Total including file cache reached
 511 MiB. First frames took 4–8 s over the network. Test with the release sample again when changing the image.
+Over 1,538 public sessions the median peak was 511 MiB total and 340 MiB anonymous (the highest anonymous peak: 473
+MiB): no container was killed, but there was no room left, so the service has 1 GiB.
+
+**Failed starts.** In the first 154 starts the gateway was ready in 2.9 s (median), 5.0 s (95th percentile) and 17.3
+s at most. One container never listened and logged nothing, so its cause is unknown: Cloud Run held the visitor's
+request for 29 s and answered 503. The gateway now logs `boot` as soon as Python runs, `ready` with the seconds it
+took, and `start_failed` with serve's last lines when serve has not come up after 23 s, then exits. A failed start
+with no `boot` line never got as far as running `gateway.py`. `demo` has `first`, the seconds from the session's
+start to its first frame. The page's side is one retry (scripts-docs-ci.md "Live sample"), because a new request can
+get another container (it did within 0.4 s in the case above). With all three instances in use a visitor's socket
+can still open and close with nothing sent (18 of about 2,000 requests, all on the two busiest days); the retry
+helps only if a session ends meanwhile.
+To deploy without risk to visitors, add `--no-traffic --tag=candidate`, run `check.py` on the tag's URL, then
+`gcloud run services update-traffic apksim-demo --project="$PROJECT" --region=us-central1 --to-latest`.

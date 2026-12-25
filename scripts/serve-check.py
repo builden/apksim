@@ -544,6 +544,7 @@ def main():
     s.after(["touch down 720 1690", "touch up 720 1690"], 1.0)
     n0, t_sh = len(s.frames), time.time()
     s.pump(3)
+    s.pump(9, until=lambda: len(s.frames) - n0 >= 3)  # a busy CI runner's CPU draws one a second, or fewer
     shader = s.frames[n0:]
     shader_fps = len(shader) / (time.time() - t_sh)
     shader_kb = sum(f[3] for f in shader) / max(1, len(shader)) / 1024
@@ -761,6 +762,17 @@ def check_h264_pacing(url, token, app, a):
     s.ws.s.close()
 
 
+def print_drag_keys(drag, turns):
+    """What a keyframe in a drag came after, for the run that fails on one: a stream drops to a keyframe when more than six
+    frames wait at the server, so something held them up. The ages (from the app's frame to this tab) grow when it was the
+    instance or the server; this script's own longest turn, when it was this tab, its acks with it."""
+    for i in (i for i, f in enumerate(drag) if f[7]):
+        near = range(max(0, i - 8), min(len(drag), i + 3))
+        print(f"     keyframe at frame {i} of the drag; frames {near[0]}-{near[-1]}, ms since the one before was drawn / arrived, age: "
+              + ", ".join(f"{drag[j][1] - drag[j - 1][1]:.0f}/{drag[j][0] - drag[j - 1][0]:.0f} {drag[j][0] - drag[j][1]:.0f}" for j in near if j)
+              + f"; this script's longest turns {' '.join(f'{t * 1000:.0f}' for t in sorted(turns)[-3:])} ms", flush=True)
+
+
 def check_h264(url, token, app, a):
     """A second tab that asks for H.264 (as the page does when WebCodecs decodes it): keyframes, deltas, flow control."""
     print("  -- H.264 stream (codec=h264)")
@@ -780,10 +792,12 @@ def check_h264(url, token, app, a):
     # A drag, as in the JPEG session: delta frames, every one in order.
     s.ws.send("touch down 400 1300")
     s.pump(0.1)
-    n0, t_drag = len(s.frames), time.time()
+    n0, t_drag, turns = len(s.frames), time.time(), []
     for i in range(1, 91):
+        t = time.time()
         s.ws.send(f"touch move 400 {1300 - i * 8}")
         s.pump(0.008)
+        turns.append(time.time() - t)
     drag_s = time.time() - t_drag
     drag = s.frames[n0:]
     s.ws.send("touch up 400 580")
@@ -795,6 +809,8 @@ def check_h264(url, token, app, a):
     s.pump(3, until=lambda: "window" in s.stats)
     print(f"     H.264 drag: {len(drag)} frames in {drag_s:.2f} s; window {s.stats.get('window')}, pace {s.stats.get('paceMs')} ms,"
           f" key drops {s.stats.get('keyDrops')}, tab busy {s.stats.get('busyMs')} ms, {s.stats.get('tabFrameMs')} ms a frame, ack round trip {s.stats.get('ackRttMs')} ms")
+    if not ACK_DELAY_MS:
+        print_drag_keys(drag, turns)
     check(len(drag) > 10 and (ACK_DELAY_MS or not any(f[7] for f in drag)), f"delta frames while dragging ({len(drag)}, no keyframes)")
     drag_mb_s = sum(f[3] for f in drag) / drag_s / 1e6
     # A still screen still answers a keyframe request (a tab whose decoder failed asks for one).
@@ -804,6 +820,7 @@ def check_h264(url, token, app, a):
     s.after(["touch down 720 1690", "touch up 720 1690"], 1.0)
     n0, t_sh = len(s.frames), time.time()
     s.pump(3)
+    s.pump(9, until=lambda: len(s.frames) - n0 >= 3)  # a busy CI runner's CPU draws one a second, or fewer
     shader = s.frames[n0:]
     shader_s = time.time() - t_sh
     shader_mb_s = sum(f[3] for f in shader) / shader_s / 1e6
@@ -857,14 +874,18 @@ def check_vp9(url, token, app, a):
     s.pump(2)
     s.ws.send("touch down 400 1300")
     s.pump(0.1)
-    n0, t_drag = len(s.frames), time.time()
+    n0, t_drag, turns = len(s.frames), time.time(), []
     for i in range(1, 61):
+        t = time.time()
         s.ws.send(f"touch move 400 {1300 - i * 10}")
         s.pump(0.01)
+        turns.append(time.time() - t)
     drag_s = time.time() - t_drag
     drag = s.frames[n0:]
     s.ws.send("touch up 400 700")
     s.pump(0.5)
+    if not ACK_DELAY_MS:
+        print_drag_keys(drag, turns)
     check(len(drag) > 5 and (ACK_DELAY_MS or not any(f[7] for f in drag)),
           f"{s.codec}: delta frames while dragging ({len(drag)}, no keyframes)")
     s.pump(1)
@@ -954,10 +975,12 @@ def session_state(url, token, sid):
 
 
 def arm_hold(s):
-    """Sends `hold`; the server's answer (the `d {"hold": ...}` message), or None."""
+    """Sends `hold`; the server's answer (the `d {"hold": ...}` message), or None. Only what comes after it counts: an
+    earlier answer (`hold off`'s) is still in texts, and any other message that arrived first ended the wait with that one."""
+    n = len(s.texts)
     s.ws.send("hold")
-    s.pump(5, until=lambda: any(t.startswith('d {"hold"') for t in s.texts))
-    return next((json.loads(t[2:]) for t in reversed(s.texts) if t.startswith('d {"hold"')), None)
+    s.pump(5, until=lambda: any(t.startswith('d {"hold"') for t in s.texts[n:]))
+    return next((json.loads(t[2:]) for t in s.texts[n:] if t.startswith('d {"hold"')), None)
 
 
 def close_ws(s):

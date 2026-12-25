@@ -31,6 +31,7 @@ import android.os.Process;
 import android.os.RemoteException;
 import android.os.SystemClock;
 import android.os.WorkSource;
+import dev.apksim.Answers;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -294,12 +295,14 @@ public final class Ble {
   }
 
   /** BLUETOOTH_SCAN from API 31, else the legacy BLUETOOTH_ADMIN. */
-  static void enforceScan(String op, AttributionSource source) {
+  public static void enforceScan(String op, AttributionSource source) {
+    if (dev.apksim.PermissionGuards.skipBluetooth()) return;
     need(target() >= 31 ? Manifest.permission.BLUETOOTH_SCAN : Manifest.permission.BLUETOOTH_ADMIN, op, source);
   }
 
   /** BLUETOOTH_CONNECT from API 31, else the legacy BLUETOOTH. */
-  static void enforceConnect(String op, AttributionSource source) {
+  public static void enforceConnect(String op, AttributionSource source) {
+    if (dev.apksim.PermissionGuards.skipBluetooth()) return;
     need(target() >= 31 ? Manifest.permission.BLUETOOTH_CONNECT : Manifest.permission.BLUETOOTH, op, source);
   }
 
@@ -1078,13 +1081,13 @@ public final class Ble {
     String op = a.length > 1 ? a[1] : "";
     try {
       synchronized (LOCK) {
-        if (clock == null) return "error: the app has not started yet";
+        if (clock == null) return Answers.failed("error: the app has not started yet");
         switch (op) {
           case "" -> {
             return status();
           }
           case "add" -> {
-            if (a.length < 3) return "usage: ble add FILE|PRESET[:ADDRESS] (presets: " + Peripheral.PRESETS + ")";
+            if (a.length < 3) return Answers.failed("usage: ble add FILE|PRESET[:ADDRESS] (presets: " + Peripheral.PRESETS + ")");
             List<String> added = new ArrayList<>();
             for (Peripheral p : Peripheral.load(String.join(" ", Arrays.copyOfRange(a, 2, a.length)))) {
               addLocked(p);
@@ -1093,13 +1096,13 @@ public final class Ble {
             return "ok (" + String.join(", ", added) + ")";
           }
           case "remove" -> {
-            if (a.length < 3) return "usage: ble remove ADDRESS|all";
+            if (a.length < 3) return Answers.failed("usage: ble remove ADDRESS|all");
             List<Peripheral> gone = new ArrayList<>();
             if (a[2].equals("all")) {
               gone.addAll(peripherals.values());
             } else {
               Peripheral p = peripherals.get(Peripheral.normalizeAddress(a[2]));
-              if (p == null) return "error: no peripheral " + a[2];
+              if (p == null) return Answers.failed("error: no peripheral " + a[2]);
               gone.add(p);
             }
             for (Peripheral p : gone) {
@@ -1109,22 +1112,22 @@ public final class Ble {
             return "ok (" + gone.size() + " removed)";
           }
           case "rssi" -> {
-            if (a.length < 4) return "usage: ble rssi ADDRESS DBM";
+            if (a.length < 4) return Answers.failed("usage: ble rssi ADDRESS DBM");
             Peripheral p = need(a[2]);
             p.rssi = Integer.parseInt(a[3]);
             return "ok";
           }
           case "notify", "set" -> {
-            if (a.length < 5) return "usage: ble " + op + " ADDRESS CHARACTERISTIC HEX";
+            if (a.length < 5) return Answers.failed("usage: ble " + op + " ADDRESS CHARACTERISTIC HEX");
             Peripheral p = need(a[2]);
             Peripheral.Characteristic c = p.characteristic(Peripheral.uuid(a[3]));
-            if (c == null) return "error: " + a[2] + " has no characteristic " + a[3];
+            if (c == null) return Answers.failed("error: " + a[2] + " has no characteristic " + a[3]);
             setValue(c, Peripheral.hex(a[4]));
             if (op.equals("notify")) notifyLocked(p, c);
             return "ok";
           }
           case "disconnect" -> {
-            if (a.length < 3) return "usage: ble disconnect ADDRESS";
+            if (a.length < 3) return Answers.failed("usage: ble disconnect ADDRESS");
             Peripheral p = need(a[2]);
             int n = 0;
             for (Client c : clients.values()) {
@@ -1144,12 +1147,12 @@ public final class Ble {
             return "ok (" + n + " disconnected)";
           }
           default -> {
-            return "usage: ble [add FILE|PRESET[:ADDRESS] | remove ADDRESS|all | rssi ADDRESS DBM | notify|set ADDRESS CHAR HEX | disconnect ADDRESS]";
+            return Answers.failed("usage: ble [add FILE|PRESET[:ADDRESS] | remove ADDRESS|all | rssi ADDRESS DBM | notify|set ADDRESS CHAR HEX | disconnect ADDRESS]");
           }
         }
       }
     } catch (Exception e) {
-      return "error: " + e.getMessage();
+      return Answers.failed("error: " + e.getMessage());
     }
   }
 

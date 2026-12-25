@@ -7,7 +7,8 @@ import java.util.List;
 
 /**
  * `tabshell limited|full BASE64`: an `adb shell` command line a browser tab sent (`apksim serve` and `beam`, issue 397),
- * run by the adb shell (AdbShell) without an adb device. Only the server sends it: it is not a command a tab may type.
+ * run by the adb shell (AdbShell) without an adb device. The server sends it, never a tab itself, and so does the JVM client
+ * (`full`: its shell()).
  * Answered `ok STATUS BASE64` (the exit status and what the command printed, at most {@link #MAX_OUT} bytes) or
  * `error: ...`.
  *
@@ -29,23 +30,23 @@ public final class TabShell {
   private TabShell() {}
 
   static String run(String[] args) {
-    if (args.length != 3 || !(args[1].equals("limited") || args[1].equals("full"))) return "error: usage: tabshell limited|full BASE64";
+    if (args.length != 3 || !(args[1].equals("limited") || args[1].equals("full"))) return Answers.failed("error: usage: tabshell limited|full BASE64");
     String line;
     try {
       line = new String(Base64.getDecoder().decode(args[2]), StandardCharsets.UTF_8);
     } catch (IllegalArgumentException e) {
-      return "error: tabshell: bad base64";
+      return Answers.failed("error: tabshell: bad base64");
     }
-    if (TestActivities.testRun()) return "error: tabshell is for running instances";
-    if (!AdbServer.awaitFramework()) return "error: the app is still starting, retry";
+    if (TestActivities.testRun()) return Answers.failed("error: tabshell is for running instances");
+    if (!AdbServer.awaitFramework()) return Answers.failed("error: the app is still starting, retry");
     ByteArrayOutputStream out = new ByteArrayOutputStream();
     int status;
     try {
       status = AdbShell.runForTab(line, args[1].equals("full"), out);
     } catch (Crashes.AppCrash crash) {
-      return "error: app crashed: " + crash.getMessage();
+      return Answers.failed("error: app crashed: " + crash.getMessage());
     } catch (Exception e) {
-      return "error: " + e;
+      return Answers.failed("error: " + e);
     }
     byte[] b = out.toByteArray();
     if (b.length > MAX_OUT) {

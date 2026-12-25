@@ -10,6 +10,7 @@ import android.graphics.Bitmap;
 import android.os.Debug;
 import android.os.Process;
 import android.util.Size;
+import java.util.ArrayList;
 import java.util.List;
 import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
@@ -19,8 +20,8 @@ import org.robolectric.util.ReflectionHelpers;
 /**
  * What a device's ActivityManager knows and Robolectric answers with zeros or nothing: the memory (an app divided
  * availMem by totalMem 0), the GLES version and input devices of getDeviceConfigurationInfo (reqGlEsVersion 0: "OpenGL
- * ES not supported"), and the app's task ({@link AppTasks}). Each is worked out in the call; what a test set through
- * ShadowActivityManager wins.
+ * ES not supported"), the app's task ({@link AppTasks}) and how important its process is. Each is worked out in the
+ * call; what a test set through ShadowActivityManager wins.
  */
 @Implements(ActivityManager.class)
 public class ShadowSimActivityManager extends ShadowActivityManager {
@@ -40,12 +41,11 @@ public class ShadowSimActivityManager extends ShadowActivityManager {
       super.getMemoryInfoU(out);
       return;
     }
-    Runtime r = Runtime.getRuntime();
-    long available = Math.max(2 * THRESHOLD, TOTAL - OTHERS - (r.totalMemory() - r.freeMemory()));
+    long[] memory = memory();
     out.advertisedMem = ADVERTISED;
-    out.totalMem = TOTAL;
-    out.availMem = available;
-    out.freeMem = Math.max(THRESHOLD, available - CACHED);  // without what could be reclaimed
+    out.totalMem = memory[0];
+    out.availMem = memory[1];
+    out.freeMem = memory[2];  // without what could be reclaimed
     out.threshold = THRESHOLD;
     out.lowMemory = false;
   }
@@ -54,14 +54,26 @@ public class ShadowSimActivityManager extends ShadowActivityManager {
   protected Debug.MemoryInfo[] getProcessMemoryInfo(int[] pids) {
     Debug.MemoryInfo[] result = new Debug.MemoryInfo[pids.length];
     int self = Process.myPid();
-    // The simulated process has no Android heap breakdown. Approximate its total PSS using the host footprint.
+    // Charge the used heap to Dalvik and the rest of the host footprint to otherPss.
+    Runtime runtime = Runtime.getRuntime();
+    int heapKb = (int) Math.min(Integer.MAX_VALUE, (runtime.totalMemory() - runtime.freeMemory()) / 1024);
     int footprint = (int) Math.min(Integer.MAX_VALUE, Math.max(0, Footprint.bytes()) / 1024);
     for (int i = 0; i < pids.length; i++) {
       Debug.MemoryInfo info = new Debug.MemoryInfo();
-      if (pids[i] == self) info.otherPss = footprint;
+      if (pids[i] == self) {
+        info.dalvikPss = heapKb;
+        info.otherPss = Math.max(0, footprint - heapKb);
+      }
       result[i] = info;
     }
     return result;
+  }
+
+  /** The device's memory in bytes: all of it, what an app could have, and what is free. /proc/meminfo's too (DevicePaths). */
+  static long[] memory() {
+    Runtime r = Runtime.getRuntime();
+    long available = Math.max(2 * THRESHOLD, TOTAL - OTHERS - (r.totalMemory() - r.freeMemory()));
+    return new long[] {TOTAL, available, Math.max(THRESHOLD, available - CACHED)};
   }
 
   /** As ActivityTaskManagerService fills it: from the device's configuration, and the GLES version gl/ gives (3.0). */
@@ -82,6 +94,45 @@ public class ShadowSimActivityManager extends ShadowActivityManager {
     }
     info.reqGlEsVersion = SystemFeatures.GLES_VERSION;
     return info;
+  }
+
+  /**
+   * Robolectric's entry says FOREGROUND for good. In a running instance it follows the app (Host.processState): a push
+   * library asks whether the app is in front, and shows the notification itself when it is not. A new entry each
+   * time, as on a device.
+   */
+  @Implementation
+  @Override
+  protected List<ActivityManager.RunningAppProcessInfo> getRunningAppProcesses() {
+    List<ActivityManager.RunningAppProcessInfo> all = super.getRunningAppProcesses();
+    if (all == null || TestActivities.testRun()) return all;
+    List<ActivityManager.RunningAppProcessInfo> now = new ArrayList<>();
+    for (ActivityManager.RunningAppProcessInfo p : all) {
+      ActivityManager.RunningAppProcessInfo copy = new ActivityManager.RunningAppProcessInfo(p.processName, p.pid, p.pkgList);
+      copy.uid = p.uid;
+      if (p.pid == Process.myPid()) follow(copy);
+      now.add(copy);
+    }
+    return now;
+  }
+
+  @Implementation
+  protected static void getMyMemoryState(ActivityManager.RunningAppProcessInfo out) {
+    ShadowActivityManager.getMyMemoryState(out);
+    if (!TestActivities.testRun()) follow(out);
+  }
+
+  private static void follow(ActivityManager.RunningAppProcessInfo p) {
+    p.processState = Host.processState();
+    p.importance = ActivityManager.RunningAppProcessInfo.procStateToImportance(p.processState);
+  }
+
+  /** The app's process in Robolectric's own list, which the calls above answer from. */
+  static void nameProcess(String name) {
+    List<ActivityManager.RunningAppProcessInfo> all = ReflectionHelpers.getStaticField(ShadowActivityManager.class, "processes");
+    for (ActivityManager.RunningAppProcessInfo p : all) {
+      if (p.pid == Process.myPid()) p.processName = name;
+    }
   }
 
   @Implementation

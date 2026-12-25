@@ -1,12 +1,13 @@
 package dev.apksim.video;
 
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.SurfaceTexture;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.TextureView;
 import android.view.View;
-import java.lang.foreign.MemorySegment;
-import java.nio.ByteOrder;
-import java.nio.IntBuffer;
+import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import org.robolectric.util.ReflectionHelpers;
@@ -19,15 +20,24 @@ import org.robolectric.util.ReflectionHelpers;
 public final class VideoSurfaces {
   private VideoSurfaces() {}
 
-  static final class Entry {
+  private static final class Entry {
     final View view;
     volatile Bitmap picture;
+    /** The picture's {@link #turn()}. Guarded by readers. */
+    long turn;
+    // HWUI can rasterize the preceding display list while the main thread records its successor.
+    Bitmap recorded;
+    Bitmap previous;
     /** Pictures published to this surface so far (the totals below are process-wide, this one is the view's own). */
     final java.util.concurrent.atomic.AtomicLong pictures = new java.util.concurrent.atomic.AtomicLong();
     /** A codec was configured with this surface, or something published to it (camera, WebRTC). */
     volatile boolean producer;
     /** The surface's buffer size (setDefaultBufferSize; a SurfaceView's fixed size or its own), packed, or 0. */
     volatile long bufferSize;
+    /** The view is to hear of a picture: one post at a time, however fast they come. */
+    final java.util.concurrent.atomic.AtomicBoolean posted = new java.util.concurrent.atomic.AtomicBoolean();
+    /** Not the view's, which the app can clear (View.getHandler): with the post gone, [posted] would stay set for good. */
+    final Handler main = new Handler(Looper.getMainLooper());
 
     Entry(View view) {
       this.view = view;
@@ -41,6 +51,14 @@ public final class VideoSurfaces {
   public static long publishedCount() {
     return published.get();
   }
+
+  private static final java.util.concurrent.atomic.AtomicLong turns = new java.util.concurrent.atomic.AtomicLong();
+
+  /** A picture's place among those of every producer: taken when it is drawn, for one that is published later. */
+  public static long turn() {
+    return turns.incrementAndGet();
+  }
+
   /** libwebrtc frames dropped for --video blank (here: SimEglRenderer references org.webrtc, which not every app has). */
   static final java.util.concurrent.atomic.AtomicLong webrtcBlank = new java.util.concurrent.atomic.AtomicLong();
 
@@ -127,39 +145,93 @@ public final class VideoSurfaces {
 
   static void attach(SurfaceTexture surface, View view) {
     Entry e = new Entry(view);
-    ENTRIES.put(surface, e);
+    synchronized (readers) {
+      forget(ENTRIES.put(surface, e));
+    }
     watchFor(surface, e);
   }
 
   static void detach(SurfaceTexture surface) {
-    ENTRIES.remove(surface);
-  }
-
-  static Entry entry(SurfaceTexture surface) {
-    return surface == null ? null : ENTRIES.get(surface);
-  }
-
-  /** A producer holds this attachment even if the view replaces it or reuses the texture. */
-  public static final class Attachment {
-    private final SurfaceTexture texture;
-    private final Entry entry;
-
-    private Attachment(SurfaceTexture texture, Entry entry) {
-      this.texture = texture;
-      this.entry = entry;
+    synchronized (readers) {
+      forget(ENTRIES.remove(surface));
     }
-
-    public boolean active() { return entry(texture) == entry; }
-
-    public boolean publish(Bitmap picture) { return VideoSurfaces.publish(texture, entry, picture); }
   }
 
-  public static Attachment attachment(SurfaceTexture texture) {
-    Entry attached = entry(texture);
-    return attached == null ? null : new Attachment(texture, attached);
+  private static void forget(Entry e) {
+    if (e == null) return;
+    unpin(e.picture);
+    unpin(e.recorded);
+    unpin(e.previous);
   }
 
-  static Bitmap picture(SurfaceTexture surface) {
+  // One pin for the current picture, one per display list and one for each draw in progress.
+  // Only ShadowSimSurface, PicturePool's users and NativeWindows own their pictures: never recycle pictures supplied by codecs or cameras.
+  private static final class Pins {
+    int count;
+    boolean retired;
+  }
+
+  private static final Map<Bitmap, Pins> readers = new IdentityHashMap<>();
+
+  private static void pin(Bitmap frame) {
+    if (frame != null) readers.computeIfAbsent(frame, ignored -> new Pins()).count++;
+  }
+
+  private static void unpin(Bitmap frame) {
+    if (frame == null) return;
+    Pins pins = readers.get(frame);
+    if (--pins.count == 0) {
+      readers.remove(frame);
+      if (pins.retired) frame.recycle();
+    }
+  }
+
+  /** [frame]'s owner is done with it: recycled once no view shows it and no display list has it. */
+  public static void retire(Bitmap frame) {
+    synchronized (readers) {
+      Pins pins = readers.get(frame);
+      if (pins == null) frame.recycle();
+      else pins.retired = true;
+    }
+  }
+
+  static boolean inUse(Bitmap frame) {
+    synchronized (readers) {
+      return readers.containsKey(frame);
+    }
+  }
+
+  static void withPicture(SurfaceTexture surface, Canvas canvas, java.util.function.Consumer<Bitmap> draw) {
+    if (surface == null) return;
+    // PictureCanvas is a software recording canvas. Ordinary software copies finish synchronously.
+    boolean recording = canvas != null && (canvas.isHardwareAccelerated()
+        || canvas.getClass().getName().equals("android.graphics.Picture$PictureCanvas"));
+    Bitmap frame;
+    synchronized (readers) {
+      Entry e = ENTRIES.get(surface);
+      if (e == null) return;
+      frame = e.picture;
+      if (recording && frame != e.recorded) {
+        unpin(e.previous);
+        e.previous = e.recorded;
+        e.recorded = frame;
+        pin(frame);
+      }
+      if (frame == null) return;
+      pin(frame);
+    }
+    // A client Canvas can wait for the next frame. Never hold the lock through the draw.
+    try {
+      draw.accept(frame);
+    } finally {
+      synchronized (readers) {
+        unpin(frame);
+      }
+    }
+  }
+
+  /** The picture [surface]'s view shows now, or null. */
+  public static Bitmap picture(SurfaceTexture surface) {
     Entry e = surface == null ? null : ENTRIES.get(surface);
     return e == null ? null : e.picture;
   }
@@ -173,6 +245,9 @@ public final class VideoSurfaces {
     String name = ReflectionHelpers.getField(surface, "mName");
     if (name == null) return null;
     for (SurfaceTexture t : ENTRIES.keySet()) {
+      if (name.equals(t.toString())) return t;
+    }
+    for (SurfaceTexture t : InputSurface.textures()) {
       if (name.equals(t.toString())) return t;
     }
     return null;
@@ -191,55 +266,86 @@ public final class VideoSurfaces {
     e.bufferSize = width > 0 && height > 0 && width <= 16384 && height <= 16384 ? (long) width << 32 | height : 0;
   }
 
-  /** [surface]'s buffer size, {width, height}, or null when nothing set one. */
+  /** [surface]'s buffer size, {width, height}, or null when nothing set one. An encoder's is the size it encodes. */
   public static int[] bufferSize(SurfaceTexture surface) {
     Entry e = surface == null ? null : ENTRIES.get(surface);
+    InputSurface input = e == null ? InputSurface.of(surface) : null;
+    if (input != null) return new int[] {input.width(), input.height()};
     long size = e == null ? 0 : e.bufferSize;
     return size == 0 ? null : new int[] {(int) (size >>> 32), (int) size};
   }
 
-  /** The size the view showing [surface] draws at, or null. */
+  /** The size the view showing [surface] draws at, or null while it has none. */
   static int[] viewSize(SurfaceTexture surface) {
     Entry e = surface == null ? null : ENTRIES.get(surface);
-    return e == null || e.view.getWidth() <= 0 ? null : new int[] {e.view.getWidth(), e.view.getHeight()};
+    if (e == null) return null;
+    int w = e.view.getWidth(), h = e.view.getHeight();
+    return w <= 0 || h <= 0 ? null : new int[] {w, h};
   }
 
-  /** Shows [picture] (null clears) and, as SurfaceTexture would, tells the view's listener on the main thread. */
+  /** The next frame of a SurfaceTexture no view shows, which owns [frame] from now on. */
+  static void queue(SurfaceTexture surface, GraphicFrame frame, long timestamp) {
+    if (ShadowSimSurfaceTexture.offer(surface, frame, timestamp == InputSurface.NOW ? System.nanoTime() : timestamp)) published.incrementAndGet();
+  }
+
+  /** As {@link #publish(SurfaceTexture, Bitmap, long)}, drawn now. */
   public static void publish(SurfaceTexture surface, Bitmap picture) {
-    publish(surface, entry(surface), picture);
+    publish(surface, picture, InputSurface.NOW);
   }
 
-  /** Already attached producers keep their entry so they cannot publish to a later attachment of the same texture. */
-  static boolean publish(SurfaceTexture surface, Entry e, Bitmap picture) {
-    if (e == null || ENTRIES.get(surface) != e) return false;
+  /**
+   * Shows [picture] (null clears) and, as SurfaceTexture would, tells the view's listener on the main thread: once for the
+   * pictures that came since it last heard, as the view shows only the latest. An encoder ({@link InputSurface}) takes it
+   * with its time in nanoseconds, or {@link InputSurface#NOW}; any other SurfaceTexture no view shows gets a copy of it as
+   * its next frame, for the app's updateTexImage.
+   */
+  public static void publish(SurfaceTexture surface, Bitmap picture, long timeNs) {
+    publish(surface, picture, timeNs, 0);
+  }
+
+  /**
+   * The same for a picture drawn at [turn] (0: now). False, and nothing done, when the view already shows one drawn after
+   * it: a native window's picture waits for a vsync, and a Canvas, Java's EGL or a codec may draw in the meantime.
+   */
+  public static boolean publish(SurfaceTexture surface, Bitmap picture, long timeNs, long turn) {
+    Entry e = ENTRIES.get(surface);
+    if (e == null) {
+      if (picture == null) return true;
+      InputSurface input = InputSurface.of(surface);
+      if (input != null) {
+        input.picture(picture, timeNs);
+      } else if (ShadowSimSurfaceTexture.open(surface)) {
+        queue(surface, GraphicFrame.of(picture, android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE), timeNs);
+      }
+      return true;
+    }
+    synchronized (readers) {
+      if (ENTRIES.get(surface) != e) return false;
+      if (turn == 0) turn = turn();
+      if (turn < e.turn) return false;
+      e.turn = turn;
+      pin(picture);
+      Bitmap old = e.picture;
+      e.picture = picture;
+      unpin(old);
+    }
     if (picture != null) {
       published.incrementAndGet();
       e.pictures.incrementAndGet();
       e.producer = true;
     }
-    e.picture = picture;
-    e.view.post(() -> {
+    if (!e.posted.compareAndSet(false, true)) return true;
+    e.main.post(() -> {
+      e.posted.set(false);  // before the view is drawn: a picture that comes meanwhile posts again
       if (ENTRIES.get(surface) != e) return;
-      if (e.view instanceof TextureView) {
-        TextureView.SurfaceTextureListener l = ReflectionHelpers.getField(e.view, "mListener");
+      if (e.view instanceof TextureView view) {
+        TextureView.SurfaceTextureListener l = ReflectionHelpers.getField(view, "mListener");
         if (l != null) l.onSurfaceTextureUpdated(surface);
+        PictureFrames.arrived(view, e.picture);
+      } else {
+        e.view.invalidate();
       }
-      e.view.invalidate();
     });
     return true;
-  }
-
-  /** Makes an Android bitmap from tightly packed RGBA bytes, with an opaque alpha channel for RGBX sources. */
-  public static Bitmap rgbaBitmap(MemorySegment pixels, int width, int height, boolean bottomUp, boolean opaque) {
-    IntBuffer rgba = pixels.asByteBuffer().order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
-    int[] argb = new int[width * height];
-    for (int y = 0; y < height; y++) {
-      int row = (bottomUp ? height - 1 - y : y) * width;
-      for (int x = 0; x < width; x++) {
-        int p = rgba.get();
-        argb[row + x] = (opaque ? 0xff000000 : p & 0xff000000) | (p & 0x0000ff00) | ((p & 0xff) << 16) | ((p >>> 16) & 0xff);
-      }
-    }
-    return Bitmap.createBitmap(argb, width, height, Bitmap.Config.ARGB_8888);
   }
 }

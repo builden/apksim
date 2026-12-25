@@ -1,5 +1,6 @@
 package dev.apksim.net;
 
+import dev.apksim.Answers;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -106,6 +107,18 @@ public final class Net {
 
   static java.io.InputStream trustStream() throws IOException {
     return trustInline != null ? new java.io.ByteArrayInputStream(trustInline) : java.nio.file.Files.newInputStream(trust);
+  }
+
+  /** `--network-trust`'s certificates, none without it; for native code's TLS, which reads files (DevicePaths.cacerts). */
+  public static List<java.security.cert.X509Certificate> trustedCertificates() throws IOException, java.security.cert.CertificateException {
+    List<java.security.cert.X509Certificate> all = new ArrayList<>();
+    if (!hasTrust()) return all;
+    try (java.io.InputStream in = trustStream()) {
+      for (java.security.cert.Certificate c : java.security.cert.CertificateFactory.getInstance("X.509").generateCertificates(in)) {
+        all.add((java.security.cert.X509Certificate) c);
+      }
+    }
+    return all;
   }
 
   /** The option's value as the log names it. */
@@ -274,7 +287,9 @@ public final class Net {
 
   /** `atLaunch`: from Main, right after configure() and before any app code: no connection exists yet. */
   public static synchronized String capture(boolean on, boolean atLaunch) {
-    if (mode == Mode.REPLAY) return on ? "error: net: the network layer is replaying; capturing needs a live network (launch with --rec net)" : "net: off";
+    if (mode == Mode.REPLAY) {
+      return on ? Answers.failed("error: net: the network layer is replaying; capturing needs a live network (launch with --rec net)") : "net: off";
+    }
     Recording r = recording;
     if (r == null) {
       if (!on) return "net: off";
@@ -749,7 +764,7 @@ public final class Net {
       }
       case "save" -> {
         Recording r = saved();
-        if (r == null) return "error: not recording to a file";
+        if (r == null) return Answers.failed("error: not recording to a file");
         drain(500);
         dirty = true;
         flushNow();
@@ -766,7 +781,7 @@ public final class Net {
           try {
             engine();
           } catch (IOException e) {
-            return "error: the network engine did not start: " + e;
+            return Answers.failed("error: the network engine did not start: " + e);
           }
         }
         active = true;

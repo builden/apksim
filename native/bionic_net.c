@@ -10,6 +10,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -23,7 +24,9 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 #include "elfloader.h"
 
@@ -33,7 +36,8 @@ void events_closing(int fd);   // bionic_events.c: an eventfd or epoll fd being 
 // ---------------------------------------------------------------- numbers
 
 enum { A_AF_UNSPEC = 0, A_AF_UNIX = 1, A_AF_INET = 2, A_AF_INET6 = 10, A_AF_NETLINK = 16 };
-enum { A_SOCK_NONBLOCK = 04000, A_SOCK_CLOEXEC = 02000000 };
+enum { A_SOCK_NONBLOCK = 04000, A_SOCK_CLOEXEC = 02000000, A_POLLWRNORM = 0x0100 };
+enum { A_MSG_CMSG_CLOEXEC = 0x40000000, A_SCM_MAX_FD = 253 };
 
 static int af_a2m(int a) {
   switch (a) {
@@ -229,6 +233,7 @@ static ssize_t nl_recv(int slot, void *buf, size_t n) {
 
 // ---------------------------------------------------------------- calls
 
+void bionic_set_errno(int host);
 static int net_socket(int domain, int type, int proto) {
   int fd;
   if (domain == A_AF_NETLINK) {
@@ -401,13 +406,20 @@ static ssize_t net_recv(int fd, void *b, size_t n, int flags) {
   return recv(fd, b, n, msg_flags_a2m(flags));
 }
 
+// A stream read can return no sender, leaving the host buffer untouched. Only receive calls
+// use zero for this. getifaddrs asks addr_m2a to infer the size from a known family.
+static void received_address(const struct sockaddr_storage *m, socklen_t len, void *a, socklen_t *alen) {
+  if (len) addr_m2a(m, len, a, alen);
+  else if (alen) *alen = 0;
+}
+
 static ssize_t net_recvfrom(int fd, void *b, size_t n, int flags, void *a, socklen_t *alen) {
   int s = nl_slot(fd);
   if (s >= 0) return nl_recv(s, b, n);
   struct sockaddr_storage m;
   socklen_t mlen = sizeof m;
   ssize_t r = recvfrom(fd, b, n, msg_flags_a2m(flags), a ? (struct sockaddr *)&m : NULL, a ? &mlen : NULL);
-  if (r >= 0 && a) addr_m2a(&m, mlen, a, alen);
+  if (r >= 0 && a) received_address(&m, mlen, a, alen);
   return r;
 }
 
@@ -416,17 +428,53 @@ typedef struct { void *name; socklen_t namelen; struct iovec *iov; size_t iovlen
 typedef struct { size_t len; int level, type; } ACmsgHdr;
 
 static ssize_t net_sendmsg(int fd, const AMsgHdr *a, int flags) {
+  if (!a) return errno = EFAULT, -1;
   int s = nl_slot(fd);
   if (s >= 0) return a->iovlen ? nl_send(s, a->iov[0].iov_base, a->iov[0].iov_len) : 0;
   struct sockaddr_storage m;
   socklen_t mlen = 0;
   if (a->name && addr_a2m(a->name, a->namelen, &m, &mlen) < 0) return -1;
   if (a->name ? offline_dest(&m) : offline_peer(fd)) return -1;
+  _Alignas(struct cmsghdr) unsigned char control[CMSG_SPACE(A_SCM_MAX_FD * sizeof(int)) + 64];
+  memset(control, 0, sizeof control);
   struct msghdr h = {a->name ? &m : NULL, mlen, a->iov, (int)a->iovlen, NULL, 0, 0};
-  return sendmsg(fd, &h, msg_flags_a2m(flags));  // Ancillary data on send is not translated.
+  if (a->controllen > 0) {
+    if (!a->control) return errno = EFAULT, -1;
+    if (a->controllen < sizeof(ACmsgHdr)) return errno = EINVAL, -1;
+    socklen_t host_used = 0;
+    size_t off = 0;
+    while (off + sizeof(ACmsgHdr) <= a->controllen) {
+      ACmsgHdr c;
+      memcpy(&c, (const char *)a->control + off, sizeof c);
+      if (c.len < sizeof(ACmsgHdr) || c.len > a->controllen - off) return errno = EINVAL, -1;
+      if (c.level == 1 && c.type == 1) {  // SOL_SOCKET, SCM_RIGHTS
+        size_t bytes = c.len - sizeof(ACmsgHdr);
+        if ((bytes % sizeof(int)) != 0 || bytes / sizeof(int) > A_SCM_MAX_FD) return errno = EINVAL, -1;
+        if (bytes > 0) {
+          socklen_t space = (socklen_t)CMSG_SPACE(bytes);
+          if ((size_t)host_used + space > sizeof control) return errno = EINVAL, -1;
+          struct cmsghdr *out = (struct cmsghdr *)(control + host_used);
+          out->cmsg_level = SOL_SOCKET;
+          out->cmsg_type = SCM_RIGHTS;
+          out->cmsg_len = (socklen_t)CMSG_LEN(bytes);
+          memcpy(CMSG_DATA(out), (const char *)a->control + off + sizeof(ACmsgHdr), bytes);
+          host_used += space;
+        }
+      }
+      size_t step = (c.len + 7) & ~7UL;
+      if (step < c.len || step > a->controllen - off) break;
+      off += step;
+    }
+    if (host_used > 0) {
+      h.msg_control = control;
+      h.msg_controllen = host_used;
+    }
+  }
+  return sendmsg(fd, &h, msg_flags_a2m(flags));
 }
 
 static ssize_t net_recvmsg(int fd, AMsgHdr *a, int flags) {
+  if (!a) return errno = EFAULT, -1;
   int s = nl_slot(fd);
   if (s >= 0) {
     a->controllen = 0;
@@ -434,20 +482,57 @@ static ssize_t net_recvmsg(int fd, AMsgHdr *a, int flags) {
     return a->iovlen ? nl_recv(s, a->iov[0].iov_base, a->iov[0].iov_len) : 0;
   }
   struct sockaddr_storage m;
-  char control[256];
+  _Alignas(struct cmsghdr) char control[CMSG_SPACE(256 * sizeof(int)) + 256];
+  int want_ctrl = a->control && a->controllen > 0;
+  int peek = (flags & MSG_PEEK) != 0;
+  // Pass an internal control buffer on non-MSG_PEEK calls even when the caller gave none so incoming SCM_RIGHTS
+  // descriptors are received and closed instead of leaking on macOS.
+  int use_ctrl = want_ctrl || !peek;
   struct msghdr h = {a->name ? &m : NULL, a->name ? sizeof m : 0, a->iov, (int)a->iovlen,
-                     a->control ? control : NULL, a->control ? sizeof control : 0, 0};
+                     use_ctrl ? control : NULL, use_ctrl ? (socklen_t)sizeof control : 0, 0};
   ssize_t r = recvmsg(fd, &h, msg_flags_a2m(flags));
   if (r < 0) return r;
-  if (a->name) addr_m2a(&m, h.msg_namelen, a->name, &a->namelen);
-  // Only receive timestamps are passed on; libwebrtc goes without any other ancillary data.
+  if (a->name) received_address(&m, h.msg_namelen, a->name, &a->namelen);
   size_t used = 0;
-  if (a->control) {
+  if (use_ctrl) {
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c)) {
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(0)) {
+        size_t bytes = c->cmsg_len - CMSG_LEN(0);
+        size_t count = bytes / sizeof(int);
+        if (peek) {
+          // macOS fills SCM_RIGHTS with zeros on MSG_PEEK instead of duplicating descriptors; never deliver or close them.
+          if (count > 0) h.msg_flags |= MSG_CTRUNC;
+          continue;
+        }
+        int *fds = (int *)CMSG_DATA(c);
+        size_t max_fds = want_ctrl && a->controllen >= used + sizeof(ACmsgHdr)
+                             ? (a->controllen - used - sizeof(ACmsgHdr)) / sizeof(int)
+                             : 0;
+        size_t keep = count < max_fds ? count : max_fds;
+        if (flags & A_MSG_CMSG_CLOEXEC) {
+          for (size_t j = 0; j < keep; j++) {
+            if (fcntl(fds[j], F_SETFD, FD_CLOEXEC) < 0) {
+              keep = 0;
+              break;
+            }
+          }
+        }
+        for (size_t j = keep; j < count; j++) close(fds[j]);
+        if (keep < count) h.msg_flags |= MSG_CTRUNC;
+        if (keep > 0) {
+          size_t total = sizeof(ACmsgHdr) + keep * sizeof(int);
+          ACmsgHdr hdr = {total, 1, 1};
+          memcpy((char *)a->control + used, &hdr, sizeof hdr);
+          memcpy((char *)a->control + used + sizeof hdr, fds, keep * sizeof(int));
+          used += (total + 7) & ~7UL;
+          if (used > a->controllen) used = a->controllen;
+        }
+        continue;
+      }
       if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_TIMESTAMP) continue;
       size_t total = sizeof(ACmsgHdr) + sizeof(struct timeval);
-      if (used + total > a->controllen) {
-        a->flags |= 0x8;
+      if (!want_ctrl || used + total > a->controllen) {
+        h.msg_flags |= MSG_CTRUNC;
         break;
       }
       ACmsgHdr *o = (ACmsgHdr *)((char *)a->control + used);
@@ -464,6 +549,67 @@ static ssize_t net_recvmsg(int fd, AMsgHdr *a, int flags) {
   a->controllen = used;
   a->flags = msg_flags_m2a(h.msg_flags);
   return r;
+}
+
+// Several datagrams a call, as the kernel's __sys_recvmmsg and __sys_sendmmsg do it over the two calls above. The answer
+// is how many were done; an error after the first ends the call and is not told (Linux gives a receive's to the next
+// call; here it is lost). A message's msg_len is written once it is done, the others' stay.
+typedef struct { AMsgHdr h; unsigned len; } AMMsgHdr;
+_Static_assert(sizeof(AMsgHdr) == 56 && sizeof(AMMsgHdr) == 64, "bionic's layouts");
+enum { A_MSG_WAITFORONE = 0x10000, A_MSG_DONTWAIT = 0x40, A_MSG_OOB = 1, A_UIO_MAXIOV = 1024 };
+
+// The errno also where a caller in a loop keeps a pointer to it (bionic.c's set_errno).
+static int mm_fail(int e) { return bionic_set_errno(e), -1; }
+static int64_t now_ns(void) { return (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static int net_recvmmsg(int fd, AMMsgHdr *m, unsigned n, int flags, struct timespec *timeout) {
+  int64_t end = 0;
+  if (timeout) {
+    if (timeout->tv_sec < 0 || timeout->tv_nsec < 0 || timeout->tv_nsec >= 1000000000) return mm_fail(EINVAL);
+    int64_t now = now_ns(), most = (INT64_MAX - now) / 1000000000 - 1;
+    end = now + (timeout->tv_sec < most ? timeout->tv_sec : most) * 1000000000 + timeout->tv_nsec;
+  }
+  // An error the socket holds from before comes first, and is taken by being told; also EBADF and ENOTSOCK. The
+  // emulated netlink socket's descriptor holds one of its own: its other end is closed.
+  int held = 0;
+  socklen_t size = sizeof held;
+  if (nl_slot(fd) < 0 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &held, &size)) return mm_fail(errno);
+  if (held) return mm_fail(held);
+  unsigned done = 0;
+  while (done < n) {
+    ssize_t r = net_recvmsg(fd, &m[done].h, flags & ~A_MSG_WAITFORONE);
+    if (r < 0) break;
+    m[done].len = (unsigned)r;
+    int oob = m[done++].h.flags & A_MSG_OOB;
+    if (flags & A_MSG_WAITFORONE) flags |= A_MSG_DONTWAIT;
+    if (timeout) {  // looked at only after a datagram, there as here: a call that waits for the next one goes on waiting
+      int64_t left = end - now_ns();
+      if (left < 0) left = 0;
+      *timeout = (struct timespec){left / 1000000000, left % 1000000000};
+      if (!left) break;
+    }
+    // The emulated netlink socket (above) has one answer to a question, and would give empty ones without end.
+    if (oob || nl_slot(fd) >= 0) break;
+  }
+  return done || !n ? (int)done : mm_fail(errno);
+}
+
+static int net_sendmmsg(int fd, AMMsgHdr *m, unsigned n, int flags) {
+  int type;
+  socklen_t size = sizeof type;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return mm_fail(errno);
+  if (n > A_UIO_MAXIOV) n = A_UIO_MAXIOV;
+  unsigned done = 0;
+  while (done < n) {
+    ssize_t r = net_sendmsg(fd, &m[done].h, flags);
+    if (r < 0) break;
+    m[done].len = (unsigned)r;
+    size_t whole = 0;
+    for (size_t i = 0; i < m[done].h.iovlen; i++) whole += m[done].h.iov[i].iov_len;
+    done++;
+    if ((size_t)r < whole) break;  // a stream that took a part of it
+  }
+  return done || !n ? (int)done : mm_fail(errno);
 }
 
 static int net_setsockopt(int fd, int level, int name, const void *v, socklen_t len) {
@@ -494,9 +640,114 @@ static int net_getsockopt(int fd, int level, int name, void *v, socklen_t *len) 
   return r;
 }
 
+// macOS answers POLLNVAL on character devices without a poll handler (/dev/urandom, /dev/random, /dev/null, /dev/zero),
+// where Linux answers DEFAULT_POLLMASK (POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM) on /dev/null, /dev/zero and
+// /dev/urandom (urandom_fops has no .poll) and random_poll (POLLIN | POLLRDNORM) on /dev/random (OpenSSL's RAND_poll
+// polls /dev/urandom before reading entropy).
+static pthread_once_t chr_rdevs_once = PTHREAD_ONCE_INIT;
+static dev_t default_chr_rdevs[3], rand_chr_rdev;
+static int default_chr_count, has_rand_chr;
+
+static void init_chr_rdevs(void) {
+  static const char *const defaults[] = {"/dev/null", "/dev/zero", "/dev/urandom"};
+  struct stat st;
+  for (size_t i = 0; i < 3; i++) {
+    if (stat(defaults[i], &st) == 0 && S_ISCHR(st.st_mode)) default_chr_rdevs[default_chr_count++] = st.st_rdev;
+  }
+  if (stat("/dev/random", &st) == 0 && S_ISCHR(st.st_mode)) {
+    rand_chr_rdev = st.st_rdev;
+    has_rand_chr = 1;
+  }
+}
+
+static short chrdev_ready_events(int fd, short events) {
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) return -1;
+  pthread_once(&chr_rdevs_once, init_chr_rdevs);
+  short rw_mask = POLLIN | POLLOUT | POLLRDNORM | A_POLLWRNORM;
+  for (int i = 0; i < default_chr_count; i++) {
+    if (st.st_rdev == default_chr_rdevs[i]) return (short)(events & rw_mask);
+  }
+  if (has_rand_chr && st.st_rdev == rand_chr_rdev) {
+    return (short)(events & (POLLIN | POLLRDNORM));
+  }
+  return -1;
+}
+
 static int net_poll(struct pollfd *fds, nfds_t n, int timeout) {
-  for (nfds_t i = 0; i < n; i++) fds[i].events &= ~0x2000;  // POLLRDHUP
-  return poll(fds, n, timeout);
+  for (nfds_t i = 0; i < n; i++) {
+    if (fds) fds[i].events &= ~0x2000;  // POLLRDHUP
+  }
+  int r = poll(fds, n, timeout);
+  if (!fds || r <= 0 || n == 0) return r;
+  int saved = errno, chr_unready = 0;
+  for (nfds_t i = 0; i < n; i++) {
+    if (fds[i].fd < 0 || !(fds[i].revents & POLLNVAL)) continue;
+    short rev = chrdev_ready_events(fds[i].fd, fds[i].events);
+    if (rev < 0) continue;
+    fds[i].revents = rev;
+    if (rev == 0) {
+      r--;
+      chr_unready++;
+    }
+  }
+  if (timeout != 0 && r == 0 && chr_unready > 0) {
+    struct pollfd stack_copy[16];
+    struct pollfd *copy = n <= 16 ? stack_copy : calloc(n, sizeof *copy);
+    if (copy) {
+      for (nfds_t i = 0; i < n; i++) {
+        copy[i] = fds[i];
+        if (copy[i].fd >= 0 && chrdev_ready_events(copy[i].fd, copy[i].events) == 0) copy[i].fd = -1;
+      }
+      errno = saved;
+      r = poll(copy, n, timeout);
+      saved = errno;
+      if (r >= 0) {
+        for (nfds_t i = 0; i < n; i++) {
+          if (copy[i].fd >= 0) fds[i].revents = copy[i].revents;
+        }
+      }
+      if (copy != stack_copy) free(copy);
+    }
+  }
+  errno = saved;
+  return r;
+}
+
+// _FORTIFY_SOURCE's poll (libflutter.so's and a Rust library's): the array's size in bytes comes last.
+static int net_poll_chk(struct pollfd *fds, nfds_t n, int timeout, size_t size) {
+  if (size / sizeof *fds < n) {
+    fprintf(stderr, "F/libc: FORTIFY: poll: %lu-element pollfd array in a %zu-byte buffer\n", (unsigned long)n, size);
+    abort();
+  }
+  return net_poll(fds, n, timeout);
+}
+
+// macOS has no ppoll. The signal mask is the JVM's (see sigaction), as epoll_pwait's is; the time is rounded up to a
+// whole millisecond, so a short wait is not a busy one.
+static int net_ppoll(struct pollfd *fds, nfds_t n, const struct timespec *t, const void *mask) {
+  (void)mask;
+  if (t && (t->tv_sec < 0 || t->tv_nsec < 0 || t->tv_nsec > 999999999)) return errno = EINVAL, -1;
+  int64_t ms = !t ? -1 : t->tv_sec > INT_MAX / 1000 - 1 ? INT_MAX : t->tv_sec * 1000 + (t->tv_nsec + 999999) / 1000000;
+  return net_poll(fds, n, (int)ms);
+}
+// _FORTIFY_SOURCE's others, each with the size of the buffer the compiler saw last.
+static void fits(const char *fn, size_t n, size_t size) {
+  if (n <= size) return;
+  fprintf(stderr, "F/libc: FORTIFY: %s: prevented %zu-byte access past a %zu-byte buffer\n", fn, n, size);
+  abort();
+}
+static int net_ppoll_chk(struct pollfd *fds, nfds_t n, const struct timespec *t, const void *mask, size_t size) {
+  fits("ppoll", n * sizeof *fds, size);
+  return net_ppoll(fds, n, t, mask);
+}
+static ssize_t net_recvfrom_chk(int fd, void *b, size_t n, size_t size, int flags, void *a, socklen_t *alen) {
+  fits("recvfrom", n, size);
+  return net_recvfrom(fd, b, n, flags, a, alen);
+}
+static ssize_t net_sendto_chk(int fd, const void *b, size_t n, size_t size, int flags, const void *a, socklen_t alen) {
+  fits("sendto", n, size);
+  return net_sendto(fd, b, n, flags, a, alen);
 }
 
 static int net_inet_pton(int af, const char *src, void *dst) { return inet_pton(af_a2m(af), src, dst); }
@@ -605,7 +856,7 @@ static void net_freeifaddrs(struct ifaddrs *a) {
 // share offsets. Flags agree except IFF_MULTICAST.
 // The interface requests (a struct ifreq argument); anything else is ENOTTY without touching arg, which a request
 // that takes no argument leaves holding garbage (issue 829: FIOCLEX crashed in the memcpy below).
-int net_ioctl(int fd, unsigned long req, void *arg) {
+static int if_ioctl(int fd, unsigned long req, void *arg) {
   if (req != 0x8913 && req != 0x8933 && req != 0x8921) {
     errno = ENOTTY;
     return -1;
@@ -643,13 +894,51 @@ int net_ioctl(int fd, unsigned long req, void *arg) {
   }
 }
 
+int net_ioctl(int fd, unsigned long req, void *arg) {
+  int r = if_ioctl(fd, req, arg);
+  if (r < 0) bionic_set_errno(errno);  // as REPORTED does below
+  return r;
+}
+
+// A failure goes to Android code's own errno at once (bionic.c set_errno). Code that sets errno to 0 through a pointer it
+// already has (BoringSSL, before every operation) otherwise reads its own zero back, and Chromium takes EINPROGRESS for
+// connected and EAGAIN for end of stream.
+#define REPORTED(name, ret, params, args) \
+  static ret name##_r params { ret r = name args; if (r < 0) bionic_set_errno(errno); return r; }
+REPORTED(net_socket, int, (int d, int t, int p), (d, t, p))
+REPORTED(net_socketpair, int, (int d, int t, int p, int sv[2]), (d, t, p, sv))
+REPORTED(net_close, int, (int fd), (fd))
+REPORTED(net_bind, int, (int fd, const void *a, socklen_t n), (fd, a, n))
+REPORTED(net_connect, int, (int fd, const void *a, socklen_t n), (fd, a, n))
+REPORTED(net_accept, int, (int fd, void *a, socklen_t *n), (fd, a, n))
+REPORTED(net_accept4, int, (int fd, void *a, socklen_t *n, int f), (fd, a, n, f))
+REPORTED(net_getsockname, int, (int fd, void *a, socklen_t *n), (fd, a, n))
+REPORTED(net_getpeername, int, (int fd, void *a, socklen_t *n), (fd, a, n))
+REPORTED(net_send, ssize_t, (int fd, const void *b, size_t n, int f), (fd, b, n, f))
+REPORTED(net_sendto, ssize_t, (int fd, const void *b, size_t n, int f, const void *a, socklen_t l), (fd, b, n, f, a, l))
+REPORTED(net_sendmsg, ssize_t, (int fd, const AMsgHdr *m, int f), (fd, m, f))
+REPORTED(net_recv, ssize_t, (int fd, void *b, size_t n, int f), (fd, b, n, f))
+REPORTED(net_recvfrom, ssize_t, (int fd, void *b, size_t n, int f, void *a, socklen_t *l), (fd, b, n, f, a, l))
+REPORTED(net_recvmsg, ssize_t, (int fd, AMsgHdr *m, int f), (fd, m, f))
+REPORTED(net_setsockopt, int, (int fd, int l, int o, const void *v, socklen_t n), (fd, l, o, v, n))
+REPORTED(net_getsockopt, int, (int fd, int l, int o, void *v, socklen_t *n), (fd, l, o, v, n))
+REPORTED(net_poll, int, (struct pollfd *fds, nfds_t n, int t), (fds, n, t))
+REPORTED(net_poll_chk, int, (struct pollfd *fds, nfds_t n, int t, size_t size), (fds, n, t, size))
+REPORTED(net_ppoll, int, (struct pollfd *fds, nfds_t n, const struct timespec *t, const void *m), (fds, n, t, m))
+REPORTED(net_ppoll_chk, int, (struct pollfd *fds, nfds_t n, const struct timespec *t, const void *m, size_t size), (fds, n, t, m, size))
+REPORTED(net_recvfrom_chk, ssize_t, (int fd, void *b, size_t n, size_t size, int f, void *a, socklen_t *l), (fd, b, n, size, f, a, l))
+REPORTED(net_sendto_chk, ssize_t, (int fd, const void *b, size_t n, size_t size, int f, const void *a, socklen_t l), (fd, b, n, size, f, a, l))
+
 typedef struct { const char *name; void *fn; } NetEntry;
 static const NetEntry net_table[] = {
-    {"socket", net_socket}, {"socketpair", net_socketpair}, {"close", net_close}, {"bind", net_bind},
-    {"connect", net_connect}, {"accept", net_accept}, {"accept4", net_accept4}, {"getsockname", net_getsockname},
-    {"getpeername", net_getpeername}, {"send", net_send}, {"sendto", net_sendto}, {"sendmsg", net_sendmsg},
-    {"recv", net_recv}, {"recvfrom", net_recvfrom}, {"recvmsg", net_recvmsg}, {"setsockopt", net_setsockopt},
-    {"getsockopt", net_getsockopt}, {"poll", net_poll}, {"inet_pton", net_inet_pton},
+    {"socket", net_socket_r}, {"socketpair", net_socketpair_r}, {"close", net_close_r}, {"bind", net_bind_r},
+    {"connect", net_connect_r}, {"accept", net_accept_r}, {"accept4", net_accept4_r}, {"getsockname", net_getsockname_r},
+    {"getpeername", net_getpeername_r}, {"send", net_send_r}, {"sendto", net_sendto_r}, {"sendmsg", net_sendmsg_r},
+    {"recv", net_recv_r}, {"recvfrom", net_recvfrom_r}, {"recvmsg", net_recvmsg_r}, {"recvmmsg", net_recvmmsg},
+    {"sendmmsg", net_sendmmsg}, {"setsockopt", net_setsockopt_r},
+    {"getsockopt", net_getsockopt_r}, {"poll", net_poll_r}, {"__poll_chk", net_poll_chk_r},
+    {"ppoll", net_ppoll_r}, {"ppoll64", net_ppoll_r}, {"__ppoll_chk", net_ppoll_chk_r}, {"__ppoll64_chk", net_ppoll_chk_r},
+    {"__recvfrom_chk", net_recvfrom_chk_r}, {"__sendto_chk", net_sendto_chk_r}, {"inet_pton", net_inet_pton},
     {"inet_ntop", net_inet_ntop}, {"getaddrinfo", net_getaddrinfo}, {"freeaddrinfo", net_freeaddrinfo},
     {"getnameinfo", net_getnameinfo}, {"getifaddrs", net_getifaddrs}, {"freeifaddrs", net_freeifaddrs},
 };

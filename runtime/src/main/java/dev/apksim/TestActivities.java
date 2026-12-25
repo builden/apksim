@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.view.View;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -64,7 +65,7 @@ public final class TestActivities {
     List<View> views = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
     List<Activity> out = new ArrayList<>();
     for (View v : new ArrayList<>(views)) {
-      Activity a = activityOf(v);
+      Activity a = v == null ? null : activityOf(v);  // null: the main thread removed a window during the copy
       if (a != null && !a.isFinishing() && !a.isDestroyed() && !out.contains(a)) out.add(a);
     }
     return out;
@@ -123,6 +124,25 @@ public final class TestActivities {
     }
     long total = TimeUnit.MILLISECONDS.toNanos(millis);
     pumpFor(total > Long.MAX_VALUE - nanos ? Long.MAX_VALUE : total + nanos);
+  }
+
+  /** Thread.sleep(Duration) in app and test code, as above. */
+  public static void sleep(Duration duration) throws InterruptedException {
+    long nanos = TimeUnit.NANOSECONDS.convert(duration);  // saturates
+    if (nanos <= 0 || !pumpsWhileSleeping()) {
+      Thread.sleep(duration);
+      return;
+    }
+    pumpFor(nanos);
+  }
+
+  /** TimeUnit.sleep in app and test code, as above; the unit's own sleep where nothing is to be run meanwhile. */
+  public static void sleep(TimeUnit unit, long duration) throws InterruptedException {
+    if (duration <= 0 || !pumpsWhileSleeping()) {
+      unit.sleep(duration);
+      return;
+    }
+    pumpFor(unit.toNanos(duration));
   }
 
   /**
@@ -358,19 +378,137 @@ public final class TestActivities {
     return StackWalker.getInstance().walk(s -> {
       boolean junit = false;
       for (StackWalker.StackFrame f : (Iterable<StackWalker.StackFrame>) s::iterator) {
-        String c = f.getClassName();
-        String m = f.getMethodName();
-        if (m.equals("runOnMainSync")
-            || (c.equals("androidx.test.core.app.ActivityScenario") && m.equals("onActivity"))  // inline on main here
-            || (c.equals("android.app.Activity") && m.equals("runOnUiThread"))  // inline on the main thread too
-            || (c.equals("android.app.Instrumentation") && m.startsWith("call"))
-            || (c.equals("android.content.ContentProvider") && m.equals("attachInfo"))) {
-          return false;
+        if (mainThreadWork(f)) return false;
+        if (f.getClassName().equals("org.junit.runners.model.FrameworkMethod$1")
+            && f.getMethodName().equals("runReflectiveCall")) {
+          junit = true;
         }
-        if (c.equals("org.junit.runners.model.FrameworkMethod$1") && m.equals("runReflectiveCall")) junit = true;
       }
       return junit;
     });
+  }
+
+  /**
+   * A frame of work a device runs on the main thread although the test body called it: runOnMainSync,
+   * ActivityScenario.onActivity (which runs its block at once when called on the main thread, onFragment's too),
+   * Activity.runOnUiThread (the same), a lifecycle call the framework makes (Instrumentation.callApplicationOnCreate,
+   * callActivityOnCreate and the rest), a provider's attachInfo.
+   */
+  private static boolean mainThreadWork(StackWalker.StackFrame f) {
+    String c = f.getClassName();
+    String m = f.getMethodName();
+    return m.equals("runOnMainSync")
+        || (c.equals("androidx.test.core.app.ActivityScenario") && m.equals("onActivity"))
+        || (c.equals("android.app.Activity") && m.equals("runOnUiThread"))
+        || (c.equals("android.app.Instrumentation") && m.startsWith("call"))
+        || (c.equals("android.content.ContentProvider") && m.equals("attachInfo"));
+  }
+
+  /**
+   * Whether this is the main thread standing in for the instrumentation thread a device runs a test on: a test run,
+   * outside any message's dispatch and any work a device runs on the main thread ({@link #mainThreadWork}). The test
+   * body, its rules and helpers are; the app's callbacks, runOnMainSync and onActivity blocks are not. Unlike Room's
+   * {@link #inTestBody}, it does not ask for JUnit's frame: a rule's code after its statement runs on the
+   * instrumentation thread too. Instrumentation.send*Sync deliver input here where the framework would refuse it.
+   */
+  static boolean onInstrumentationThread() {
+    if (!testRun() || !canRunMainQueue()) return false;
+    return StackWalker.getInstance().walk(s -> s.noneMatch(TestActivities::mainThreadWork));
+  }
+
+  /**
+   * Runs the main queue until {@code done} holds, the thread is interrupted, or {@code nanos} pass (Long.MAX_VALUE: no
+   * limit), the clock moving on by the real time waited, as {@link #await} does for a latch: for a wait whose end the
+   * main thread brings (an activity monitor's hit). True when {@code done} holds; on interrupt it returns false with
+   * the interrupt flag kept, so JUnit's FailOnTimeout fails an untimed wait cleanly instead of hitting its halt
+   * watchdog.
+   */
+  static boolean pumpUntil(java.util.function.BooleanSupplier done, long nanos) {
+    org.robolectric.shadows.ShadowLooper main = Shadow.extract(Looper.getMainLooper());
+    long start = System.nanoTime();
+    while (true) {
+      if (done.getAsBoolean()) return true;
+      if (Thread.currentThread().isInterrupted()) return false;
+      runDue(main, done, deadline(start, nanos));
+      if (done.getAsBoolean()) return true;
+      if (Thread.currentThread().isInterrupted()) return false;
+      long left = nanos == Long.MAX_VALUE ? Long.MAX_VALUE : nanos - (System.nanoTime() - start);
+      if (left <= 0) return false;
+      long stepStart = System.nanoTime();
+      java.util.concurrent.locks.LockSupport.parkNanos(Math.min(left, 2_000_000L));
+      advanceClock(System.nanoTime() - stepStart);
+    }
+  }
+
+  /**
+   * Instrumentation.waitForMonitor and waitForMonitorWithTimeout (and ActivityMonitor's own waits) from a test body:
+   * on a device the body waits on the instrumentation thread while the main thread starts the activity the monitor
+   * looks for. Here the body is on the main thread, so the wait held the queue that would start it: waitForMonitor
+   * never returned and the timed one gave null (ActivityMonitorWaitTest, with --start-activities). On the body's
+   * stand-in for the instrumentation thread ({@link #onInstrumentationThread}) the main queue runs while it waits.
+   */
+  @Implements(value = Instrumentation.ActivityMonitor.class)
+  public static class ShadowSimActivityMonitor {
+    @org.robolectric.annotation.RealObject private Instrumentation.ActivityMonitor self;
+
+    @Implementation
+    protected Activity waitForActivity() {
+      if (!onInstrumentationThread()) {
+        return org.robolectric.util.reflector.Reflector.reflector(ActivityMonitorReflector.class, self)
+            .waitForActivity();
+      }
+      return take(Long.MAX_VALUE);
+    }
+
+    @Implementation
+    protected Activity waitForActivityWithTimeout(long timeOut) {
+      if (!onInstrumentationThread()) {
+        return org.robolectric.util.reflector.Reflector.reflector(ActivityMonitorReflector.class, self)
+            .waitForActivityWithTimeout(timeOut);
+      }
+      return take(TimeUnit.MILLISECONDS.toNanos(Math.max(0, timeOut)));
+    }
+
+    /** As the framework's waits: the activity last seen, which the monitor then forgets; null when none came. */
+    private Activity take(long nanos) {
+      pumpUntil(() -> last() != null, nanos);
+      synchronized (self) {
+        Activity a = last();
+        ReflectionHelpers.setField(self, "mLastActivity", null);
+        return a;
+      }
+    }
+
+    private Activity last() {
+      synchronized (self) {
+        return ReflectionHelpers.getField(self, "mLastActivity");
+      }
+    }
+
+    @org.robolectric.util.reflector.ForType(Instrumentation.ActivityMonitor.class)
+    interface ActivityMonitorReflector {
+      @org.robolectric.util.reflector.Direct
+      Activity waitForActivity();
+
+      @org.robolectric.util.reflector.Direct
+      Activity waitForActivityWithTimeout(long timeOut);
+    }
+  }
+
+  /**
+   * After input the test body delivered on the main thread (Instrumentation.send*Sync): runs what handling it queued
+   * on the main thread for now, up to a marker posted after it (a click a view posts on its up, a dialog's dismissal),
+   * as a device's main thread does while its test thread goes on. Bounded by the marker: work posted for later, a
+   * frame loop, stays queued, and the clock does not move. With --realtime-clock a traversal waits for the next vsync
+   * and its sync barrier holds the marker (a new dialog's first one, a layout asked for before a click), while the
+   * looper counts as idle: so there it waits for that frame, in real time.
+   */
+  static void runInputWork() {
+    org.robolectric.shadows.ShadowLooper main = Shadow.extract(Looper.getMainLooper());
+    boolean[] reached = {false};
+    new Handler(Looper.getMainLooper()).post(() -> reached[0] = true);
+    if (RealTimeClock.requested()) pumpUntil(() -> reached[0], TimeUnit.SECONDS.toNanos(5));
+    else runDue(main, () -> reached[0], System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
   }
 
   /**
@@ -424,14 +562,23 @@ public final class TestActivities {
    * back callbacks enabled (API 33+ opt-in, the default from 36) ViewRootImpl gives BACK to the window's top
    * OnBackInvokedCallback before the views see it, and Activity.onKeyUp then leaves BACK alone, so the key did
    * nothing. As ViewRootImpl: the up goes to the top callback (an app's, else the activity's own, which ends in
-   * ActivityClient.onBackPressed below); the down is consumed.
+   * ActivityClient.onBackPressed below); the down is consumed. In a test run keys and touches switch touch mode first,
+   * as ViewRootImpl's early input stage does ({@link TouchMode#atWindow}). A running instance's input has switched it in
+   * Host's dispatch, so there an app that calls its decor view's dispatchKeyEvent itself switches nothing, as on a device.
    */
   @Implements(className = "com.android.internal.policy.DecorView", isInAndroidSdk = false)
   public static class ShadowSimDecorView extends org.robolectric.shadows.ShadowViewGroup {
     @org.robolectric.annotation.RealObject private View realDecor;
 
     @Implementation
+    protected boolean dispatchTouchEvent(android.view.MotionEvent e) {
+      if (testRun()) TouchMode.atWindow(realDecor, e);
+      return org.robolectric.util.reflector.Reflector.reflector(DecorViewReflector.class, realDecor).dispatchTouchEvent(e);
+    }
+
+    @Implementation
     protected boolean dispatchKeyEvent(android.view.KeyEvent e) {
+      if (testRun() && TouchMode.atWindow(realDecor, e)) return true;  // a navigation key used up by leaving touch mode
       if (testRun() && e.getKeyCode() == android.view.KeyEvent.KEYCODE_BACK) {
         Activity a = activityOf(realDecor);
         if (a != null && android.window.WindowOnBackInvokedDispatcher.isOnBackInvokedCallbackEnabled(a)) {
@@ -457,6 +604,36 @@ public final class TestActivities {
     interface DecorViewReflector {
       @org.robolectric.util.reflector.Direct
       boolean dispatchKeyEvent(android.view.KeyEvent e);
+
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchTouchEvent(android.view.MotionEvent e);
+    }
+  }
+
+  /** A PopupWindow's root (a Spinner's list, a menu, a dropdown): input reaching it switches touch mode as a DecorView's. */
+  @Implements(className = "android.widget.PopupWindow$PopupDecorView", isInAndroidSdk = false)
+  public static class ShadowSimPopupDecorView extends org.robolectric.shadows.ShadowViewGroup {
+    @org.robolectric.annotation.RealObject private View realDecor;
+
+    @Implementation
+    protected boolean dispatchTouchEvent(android.view.MotionEvent e) {
+      if (testRun()) TouchMode.atWindow(realDecor, e);
+      return org.robolectric.util.reflector.Reflector.reflector(PopupDecorViewReflector.class, realDecor).dispatchTouchEvent(e);
+    }
+
+    @Implementation
+    protected boolean dispatchKeyEvent(android.view.KeyEvent e) {
+      if (testRun() && TouchMode.atWindow(realDecor, e)) return true;
+      return org.robolectric.util.reflector.Reflector.reflector(PopupDecorViewReflector.class, realDecor).dispatchKeyEvent(e);
+    }
+
+    @org.robolectric.util.reflector.ForType(className = "android.widget.PopupWindow$PopupDecorView")
+    interface PopupDecorViewReflector {
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchKeyEvent(android.view.KeyEvent e);
+
+      @org.robolectric.util.reflector.Direct
+      boolean dispatchTouchEvent(android.view.MotionEvent e);
     }
   }
 
@@ -497,8 +674,9 @@ public final class TestActivities {
    * The activity's side of back and finish. Robolectric's onBackPressed only calls finish(), where Android 16 runs
    * Activity.onBackInvoked: ActivityClient.onBackPressed, which moves a launcher task's root to the background (see
    * below). And its finish() only marks the activity finishing; the system would then pause, stop and destroy it and
-   * resume the one below, which Host does in its own stack and is done here for a test run. (ActivityScenario's
-   * close finishes and destroys at once, so it finds it destroyed already.)
+   * resume the one below, which Host does in its own stack and is done here for a test run (finished).
+   * ActivityScenario's close calls finish() and then pauses, stops and destroys the activity itself, so that post
+   * finds it destroyed.
    */
   @Implements(Activity.class)
   public static class ShadowSimActivity extends org.robolectric.shadows.ShadowActivity {
@@ -512,6 +690,19 @@ public final class TestActivities {
       org.robolectric.util.reflector.Reflector.reflector(ActivityReflector.class, realActivity).onBackPressed();
     }
 
+    /**
+     * The focused view of the activity's window, as Activity has it. Robolectric's is a field only a test sets, so it was
+     * always null: React Native reloaded a dev build at a second "r" typed into a text field, as with no field focused.
+     */
+    @Implementation
+    @Override
+    protected View getCurrentFocus() {
+      View set = super.getCurrentFocus();
+      if (set != null) return set;
+      android.view.Window window = realActivity.getWindow();
+      return window != null ? window.getCurrentFocus() : null;
+    }
+
     /** The app says its screen is complete, which ends the start of a Baseline Profile being recorded. */
     @Implementation
     @Override
@@ -520,9 +711,36 @@ public final class TestActivities {
       ProfileRecorder.fullyDrawn();
     }
 
+    // On a device finish sends the result through Binder before returning. Host drains finishes later,
+    // when the sender may already have changed the result or an object inside its extras.
+    private boolean sentResult;
+    private int sentCode;
+    private Intent sentData;
+
+    @Override public int getResultCode() { return sentResult ? sentCode : super.getResultCode(); }
+    @Override public Intent getResultIntent() { return sentResult ? sentData : super.getResultIntent(); }
+
+    private void snapshotResult() {
+      sentCode = super.getResultCode();
+      Intent data = super.getResultIntent();
+      if (data != null) {
+        android.os.Parcel parcel = android.os.Parcel.obtain();
+        try {
+          data.writeToParcel(parcel, 0);
+          parcel.setDataPosition(0);
+          sentData = Intent.CREATOR.createFromParcel(parcel);
+          sentData.setExtrasClassLoader(realActivity.getClassLoader());
+        } finally {
+          parcel.recycle();
+        }
+      }
+      sentResult = true;
+    }
+
     @Implementation
     @Override
     protected void finish() {
+      if (!testRun() && !sentResult) snapshotResult();
       Exits.finishing(realActivity, "finish");  // who, for the exit line if it was the last activity
       Bundles.finishing(realActivity);  // a failure bundle's tree, while this activity's windows are still there
       super.finish();
@@ -537,7 +755,8 @@ public final class TestActivities {
      * runs inside another. The relaunch is a configuration change of this activity (Host.recreate), as the `recreate`
      * command: Robolectric's ActivityController.recreate() left the new window detached and threw an NPE in
      * windowFocusChanged waiting for its focus, which ended the app (issue 410: an in-app theme switch). Running
-     * instances only; test runs keep Robolectric's.
+     * instances only; test runs keep Robolectric's posted ActivityController.recreate, held while another lifecycle
+     * transition runs and dropped once the activity is destroyed.
      */
     private volatile boolean recreatePending;
 
@@ -545,7 +764,17 @@ public final class TestActivities {
     @Override
     protected void recreate() {
       if (testRun()) {
-        super.recreate();
+        ActivityController<?> c = controller(realActivity);
+        if (c == null) {
+          super.recreate();  // Robolectric's exception for an activity no controller manages
+          return;
+        }
+        // Robolectric's: a message that recreates the controller's activity. Not inside another lifecycle transition,
+        // and not once that activity is destroyed (ActivityThread drops a relaunch whose record is gone, where
+        // Robolectric threw "destroyed already").
+        post(() -> ActivityController.whenSettled(() -> {
+          if (!c.get().isDestroyed()) c.recreate();
+        }));
         return;
       }
       if (recreatePending) return;
@@ -565,18 +794,36 @@ public final class TestActivities {
       super.finishAffinity();
     }
 
-    /** Every activity is in the one task ({@link AppTasks}); -1 once it has finished and gone, as on a device (a recreated one's token lives on). */
+    /**
+     * The task it started in ({@link AppTasks}), also while it finishes; -1 once it has finished and gone, as on a device
+     * (a recreated one's record lives on).
+     */
     @Implementation
     @Override
     protected int getTaskId() {
-      return realActivity.isDestroyed() && realActivity.isFinishing() ? -1 : AppTasks.ID;
+      return realActivity.isDestroyed() && realActivity.isFinishing() ? -1 : AppTasks.of(realActivity);
+    }
+
+    /** Every activity record is attached to its controller before onCreate: it joins the task then, or starts a new one. */
+    @Override
+    @SuppressWarnings("rawtypes")
+    public <T extends Activity> void attachController(ActivityController controller) {
+      super.attachController(controller);
+      AppTasks.attached(realActivity, controller);
     }
 
     @Implementation
     @Override
     protected void finishAndRemoveTask() {
       Exits.finishing(realActivity, "finishAndRemoveTask");
+      Bundles.finishing(realActivity);
+      AppTasks.removed(List.of(realActivity));
       super.finishAndRemoveTask();
+      // Destroyed as finish() is (Robolectric's only marks it finishing); in a running instance Host's loop does it.
+      if (testRun()) {
+        Activity a = realActivity;
+        post(() -> finished(a));
+      }
     }
 
     /**
@@ -596,6 +843,30 @@ public final class TestActivities {
       if (results == null) return;
       Activity a = realActivity;
       post(() -> permissionsResult(a, requestCode, permissions, results, deviceId));
+    }
+
+    /**
+     * With the sender's fill-in intent, which Robolectric keeps for a test to read and does not send: a widget's or a
+     * notification's list row says with it which row was tapped. As there, the flags to set and clear are not applied.
+     */
+    @Implementation
+    @Override
+    public void startIntentSenderForResult(android.content.IntentSender sender, int requestCode, Intent fillIn, int flagsMask, int flagsValues,
+        int extraFlags, Bundle options) throws android.content.IntentSender.SendIntentException {
+      if (fillIn == null || !(sender instanceof org.robolectric.fakes.RoboIntentSender robo)) {
+        super.startIntentSenderForResult(sender, requestCode, fillIn, flagsMask, flagsValues, extraFlags, options);
+        return;
+      }
+      try {
+        ReflectionHelpers.callInstanceMethod(org.robolectric.shadows.ShadowPendingIntent.class, Shadow.extract(robo.getPendingIntent()), "send",
+            ReflectionHelpers.ClassParameter.from(Context.class, realActivity), ReflectionHelpers.ClassParameter.from(int.class, 0),
+            ReflectionHelpers.ClassParameter.from(Intent.class, fillIn), ReflectionHelpers.ClassParameter.from(android.app.PendingIntent.OnFinished.class, null),
+            ReflectionHelpers.ClassParameter.from(android.os.Handler.class, null), ReflectionHelpers.ClassParameter.from(String.class, null),
+            ReflectionHelpers.ClassParameter.from(Bundle.class, options), ReflectionHelpers.ClassParameter.from(int.class, requestCode));
+      } catch (RuntimeException e) {
+        if (e.getCause() instanceof android.app.PendingIntent.CanceledException c) throw new android.content.IntentSender.SendIntentException(c);
+        throw e;
+      }
     }
 
     @org.robolectric.util.reflector.ForType(Activity.class)
@@ -638,7 +909,18 @@ public final class TestActivities {
     Host.arrange(controllers(withWindows()), false, true);
   }
 
+  /**
+   * The system's side of finishing {@code a}: paused, stopped and destroyed, then what it covered comes back. Never
+   * inside another lifecycle transition (ActivityController.whenSettled): a main-thread park in onStop runs the main
+   * queue here, and ActivityScenario.close's own finish() posted this, which then ran between the controller's stop
+   * and its destroy, so the activity was destroyed before it was stopped and then once more. Once a controller (a
+   * scenario's close, moveToState(DESTROYED)) has destroyed it, nothing is left to do.
+   */
   static void finished(Activity a) {
+    ActivityController.whenSettled(() -> finishedNow(a));
+  }
+
+  private static void finishedNow(Activity a) {
     ActivityController<?> c = controller(a);
     if (c == null || a.isDestroyed()) return;
     // One that finished while stopped (below the top, or with its task in the background) uncovers nothing; one in
@@ -646,7 +928,7 @@ public final class TestActivities {
     boolean shown = !Host.isStopped(a);
     if (a.isResumed()) c.pause();
     if (!(boolean) ReflectionHelpers.getField(a, "mStopped")) c.stop();
-    c.destroy();
+    Host.destroyActivity(c);
     // The new top is resumed, and what a see-through chain from it shows is paused and visible again (stopped ones
     // with their windows shown, Host.arrange); nothing is stopped here.
     if (shown) Host.arrange(controllers(withWindows()), false, true);
@@ -814,13 +1096,12 @@ public final class TestActivities {
       }
     }
     if (left.isEmpty()) return;  // nothing was torn down: the queue stays as the test left it, as before
-    android.view.WindowManager wm = (android.view.WindowManager)
-        RuntimeEnvironment.getApplication().getSystemService(Context.WINDOW_SERVICE);
-    List<View> roots = ReflectionHelpers.getField(android.view.WindowManagerGlobal.getInstance(), "mViews");
+    android.view.WindowManagerGlobal wm = android.view.WindowManagerGlobal.getInstance();
+    List<View> roots = ReflectionHelpers.getField(wm, "mViews");
     for (View root : new ArrayList<>(roots)) {
       try {
         Activity owner = activityOf(root);
-        if (owner != null && left.contains(owner)) wm.removeViewImmediate(root);
+        if (owner != null && left.contains(owner)) Host.removeActivityWindow(wm, root);
       } catch (Throwable e) {
         System.err.println("[apksim] removing a window left open by the test: " + e);
       }
@@ -947,6 +1228,41 @@ public final class TestActivities {
    */
   @Implements(className = "android.app.ContextImpl", isInAndroidSdk = false)
   public static class ShadowSimContextImpl extends org.robolectric.shadows.ShadowContextImpl {
+    /** Recorded as Robolectric does; a running instance then runs it (BackgroundWork), a test run does not. */
+    @Implementation
+    @Override
+    protected android.content.ComponentName startService(Intent service) {
+      android.content.ComponentName c = super.startService(service);
+      if (!testRun()) BackgroundWork.startService(service);
+      return c;
+    }
+
+    @Implementation
+    @Override
+    protected boolean stopService(Intent service) {
+      boolean recorded = super.stopService(service);
+      return testRun() ? recorded : BackgroundWork.stopService(service);
+    }
+
+    // Android 14's forms, with the flags in a BindServiceFlags. Robolectric has only those with an int, so these ran
+    // the framework's code, which asks the activity manager: false, and the service was never made.
+    @Implementation(minSdk = 34)  // UPSIDE_DOWN_CAKE
+    protected boolean bindService(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags) {
+      return bindService(intent, connection, (int) flags.getValue());
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindService(Intent intent, Context.BindServiceFlags flags, java.util.concurrent.Executor executor,
+        android.content.ServiceConnection connection) {
+      return bindService(intent, (int) flags.getValue(), executor, connection);
+    }
+
+    @Implementation(minSdk = 34)
+    protected boolean bindServiceAsUser(Intent intent, android.content.ServiceConnection connection, Context.BindServiceFlags flags,
+        android.os.UserHandle user) {
+      return bindServiceAsUser(intent, connection, (int) flags.getValue(), user);
+    }
+
     @org.robolectric.annotation.RealObject private Context self;
 
     /** The package's loader, including the one returned by its AppComponentFactory. */
@@ -1143,12 +1459,12 @@ public final class TestActivities {
       boolean fromLauncher = in != null && Intent.ACTION_MAIN.equals(in.getAction()) && in.hasCategory(Intent.CATEGORY_LAUNCHER);
       Activity a = target;
       if (fromLauncher) {
-        post(() -> {
+        post(() -> ActivityController.whenSettled(() -> {
           ActivityController<?> c = controller(a);
-          if (c == null || a.isFinishing()) return;
+          if (c == null || a.isFinishing() || a.isDestroyed()) return;
           a.moveTaskToBack(true);
           Host.arrange(controllers(withWindows()), true);  // the task's activities stopped, their windows hidden
-        });
+        }));
       } else {
         try {
           callback.requestFinish();
@@ -1164,6 +1480,89 @@ public final class TestActivities {
     @org.robolectric.annotation.RealObject private Instrumentation self;
 
     /**
+     * The display's touch mode, as the window manager sets it for Instrumentation.setInTouchMode (and resetInTouchMode,
+     * ActivityTestRule's initialTouchMode): the windows already open switch too, as on an API 36 device. Robolectric's
+     * only set the answer for windows added later.
+     */
+    @Implementation
+    protected void setInTouchMode(boolean inTouch) {
+      if (!TouchMode.on()) {
+        super.setInTouchMode(inTouch);
+      } else if (Looper.myLooper() == Looper.getMainLooper()) {
+        TouchMode.set(inTouch);
+      } else {
+        post(() -> TouchMode.set(inTouch));  // the window manager tells the windows later, on their thread
+      }
+    }
+
+    /**
+     * Instrumentation.sendKeySync, and through it sendKeyDownUpSync, sendCharacterSync and sendStringSync: the key
+     * goes to the focused window and the call returns once the app has handled it, as a device's input manager injects
+     * it (INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH). A device runs the test body on the instrumentation thread; here it
+     * is on the main thread, where the framework's validateNotAppThread threw ("This method can not be called from the
+     * main application thread"), and Robolectric's input manager drops what reaches it from any other thread. The
+     * event is the framework's own copy (its source, times and FLAG_FROM_SYSTEM), and it switches touch mode as a
+     * device's input stages do ({@link ShadowSimUiAutomation#deliver}). From the main thread's own work (runOnMainSync,
+     * an app callback) it still throws, as on a device.
+     */
+    @Implementation
+    protected void sendKeySync(android.view.KeyEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).sendKeySync(event);
+        return;
+      }
+      long eventTime = event.getEventTime() == 0 ? android.os.SystemClock.uptimeMillis() : event.getEventTime();
+      long downTime = event.getDownTime() == 0 ? eventTime : event.getDownTime();
+      int source = event.getSource() == android.view.InputDevice.SOURCE_UNKNOWN
+          ? android.view.InputDevice.SOURCE_KEYBOARD : event.getSource();
+      android.view.KeyEvent e = new android.view.KeyEvent(event);
+      e.setTime(downTime, eventTime);
+      e.setSource(source);
+      e.setFlags(event.getFlags() | android.view.KeyEvent.FLAG_FROM_SYSTEM);
+      inject(e);
+    }
+
+    /** As {@link #sendKeySync}, for a touch at screen coordinates: to the window under it; a down enters touch mode. */
+    @Implementation
+    protected void sendPointerSync(android.view.MotionEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).sendPointerSync(event);
+        return;
+      }
+      if ((event.getSource() & android.view.InputDevice.SOURCE_CLASS_POINTER) == 0) {
+        event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);  // the framework sets the caller's event so too
+      }
+      inject(event);
+    }
+
+    /** As {@link #sendKeySync}, for a trackball move: to the focused window's views (View.onTrackballEvent). */
+    @Implementation
+    protected void sendTrackballEventSync(android.view.MotionEvent event) {
+      if (!injectsHere()) {
+        org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self)
+            .sendTrackballEventSync(event);
+        return;
+      }
+      if (!event.isFromSource(android.view.InputDevice.SOURCE_CLASS_TRACKBALL)) {
+        event.setSource(android.view.InputDevice.SOURCE_TRACKBALL);
+      }
+      inject(event);
+    }
+
+    /**
+     * Off the main thread (a test's own thread; a live instrumentation's, in a running instance) or on it as the test
+     * body's stand-in for the instrumentation thread. Elsewhere on the main thread the framework's check throws.
+     */
+    private static boolean injectsHere() {
+      return Looper.myLooper() != Looper.getMainLooper() || TestActivities.onInstrumentationThread();
+    }
+
+    private static void inject(android.view.InputEvent event) {
+      ShadowSimUiAutomation.deliver(event, true);
+      if (Looper.myLooper() == Looper.getMainLooper()) TestActivities.runInputWork();
+    }
+
+    /**
      * RoboMonitoringInstrumentation.onCreate registers its monitor and then calls this, before the test's Application is
      * made: from here on the process's monitor takes its place ({@link #oneLifecycleMonitor}).
      */
@@ -1173,7 +1572,13 @@ public final class TestActivities {
         // The device's configuration, about to be given to the new process: a device says 0 (no bold text), Robolectric's
         // qualifiers leave FONT_WEIGHT_ADJUSTMENT_UNDEFINED (Integer.MAX_VALUE). Later ones leave it, so it stays 0.
         org.robolectric.android.Bootstrap.getConfiguration().fontWeightAdjustment = 0;
-        if (testRun()) oneLifecycleMonitor(self);
+        if (testRun()) {
+          oneLifecycleMonitor(self);
+          // Robolectric initialized this test's instrumentation without the watcher that am instrument supplies.
+          if (TestRunnerSetup.reporter != null) {
+            ReflectionHelpers.setField(Instrumentation.class, self, "mWatcher", TestRunnerSetup.watcher());
+          }
+        }
       }
       org.robolectric.util.reflector.Reflector.reflector(InstrumentationReflector.class, self).onCreate(arguments);
     }
@@ -1220,6 +1625,15 @@ public final class TestActivities {
     interface InstrumentationReflector {
       @org.robolectric.util.reflector.Direct
       void onCreate(Bundle arguments);
+
+      @org.robolectric.util.reflector.Direct
+      void sendKeySync(android.view.KeyEvent event);
+
+      @org.robolectric.util.reflector.Direct
+      void sendPointerSync(android.view.MotionEvent event);
+
+      @org.robolectric.util.reflector.Direct
+      void sendTrackballEventSync(android.view.MotionEvent event);
 
       @org.robolectric.util.reflector.Direct
       void callActivityOnResume(Activity activity);
@@ -1288,7 +1702,15 @@ public final class TestActivities {
       // a standby's warm-up, which has no APK.
       if (testRun() ? !RunnerApplication.probing : instance) {
         Timing.detail("device-identity");
+        if (Main.HAS_PLUGINS) ServicePlugins.install(app);
+        if (Boolean.getBoolean("apksim.experimental.gmsLocation")) {
+          SimRunner.installExperimentalPilot("dev.apksim.FusedLocationPilot", app);
+        }
+        if (Boolean.getBoolean("apksim.experimental.gmsWearable")) {
+          SimRunner.installExperimentalPilot("dev.apksim.WearablePilot", app);
+        }
         try {
+          if (NativeUptime.enabled()) NativeUptime.catchUp(0);
           InstallState.beforeApplicationOnCreate(app);
         } catch (Throwable crash) {
           // A content provider that failed with -Dapksim.providerFailures=fail (running instances log and go on by
@@ -1302,6 +1724,8 @@ public final class TestActivities {
         java.lang.reflect.Method m = Instrumentation.class.getDeclaredMethod(
             "$$robo$$android_app_Instrumentation$callApplicationOnCreate", android.app.Application.class);
         m.setAccessible(true);
+        // Deadlines posted here must start after the time spent preparing the process.
+        if (NativeUptime.enabled()) NativeUptime.catchUp(0);
         m.invoke(self, app);
       } catch (java.lang.reflect.InvocationTargetException e) {
         // A running instance's Application.onCreate threw: on a device the main thread dies with it (Crashes). Returns
@@ -1409,7 +1833,8 @@ public final class TestActivities {
     // (BoundServices), anything else as Robolectric does.
     @Override
     protected boolean bindService(Intent intent, android.content.ServiceConnection connection, int flags) {
-      if (bindHere(intent, flags, null, connection)) return true;
+      int here = bindHere(intent, flags, null, connection);
+      if (here != ExternalBinders.NOT_HANDLED) return here == ExternalBinders.BOUND;
       if (!setUpByTest(intent) && !resolves(intent, connection)) return false;
       refused.remove(connection);
       return super.bindService(intent, connection, flags);
@@ -1417,7 +1842,8 @@ public final class TestActivities {
 
     @Override
     protected boolean bindService(Intent intent, int flags, java.util.concurrent.Executor executor, android.content.ServiceConnection connection) {
-      if (bindHere(intent, flags, executor, connection)) return true;
+      int here = bindHere(intent, flags, executor, connection);
+      if (here != ExternalBinders.NOT_HANDLED) return here == ExternalBinders.BOUND;
       if (!setUpByTest(intent) && !resolves(intent, connection)) return false;
       refused.remove(connection);
       return super.bindService(intent, flags, executor, connection);
@@ -1430,7 +1856,8 @@ public final class TestActivities {
       boolean wasRefused = refused.remove(connection);
       // (Both: one connection may be bound to a service here and to another app's.)
       boolean remote = RemoteServices.unbind(connection);
-      if (!BoundServices.of(RuntimeEnvironment.getApplication()).unbind(connection) && !remote) {
+      boolean external = ExternalBinders.unbind(connection);
+      if (!BoundServices.of(RuntimeEnvironment.getApplication()).unbind(connection) && !remote && !external) {
         List<android.content.ServiceConnection> robolectric = ReflectionHelpers.getField(this, "boundServiceConnections");
         if (wasRefused && !robolectric.contains(connection)) return;  // its binds returned false: nothing to call back
         super.unbindService(connection);
@@ -1452,17 +1879,24 @@ public final class TestActivities {
           || getUnbindableActions().contains(intent.getAction()) || unbindable.contains(intent.getComponent());
     }
 
-    private boolean bindHere(Intent intent, int flags, java.util.concurrent.Executor executor, android.content.ServiceConnection connection) {
+    private int bindHere(Intent intent, int flags, java.util.concurrent.Executor executor, android.content.ServiceConnection connection) {
       // What a test set up through ShadowApplication stays Robolectric's.
-      if (setUpByTest(intent)) return false;
+      if (setUpByTest(intent)) return ExternalBinders.NOT_HANDLED;
       if (!BoundServices.of(RuntimeEnvironment.getApplication()).bind(intent, flags, executor, connection)
-          && !RemoteServices.bind(intent, flags, executor, connection)) return false;  // (another app's, under `apksim os`)
+          && !RemoteServices.bind(intent, flags, executor, connection)) {
+        int ext = ExternalBinders.bind(intent, executor, connection);
+        if (ext == ExternalBinders.REFUSED) {
+          refused.add(connection);
+          return ExternalBinders.REFUSED;
+        }
+        if (ext == ExternalBinders.NOT_HANDLED) return ExternalBinders.NOT_HANDLED;
+      }
       refused.remove(connection);
       List<android.content.ServiceConnection> bound = ReflectionHelpers.getField(this, "boundServiceConnections");
       List<android.content.ServiceConnection> unbound = ReflectionHelpers.getField(this, "unboundServiceConnections");
       bound.add(connection);
       unbound.remove(connection);
-      return true;
+      return ExternalBinders.BOUND;
     }
 
     @Implementation
@@ -1477,11 +1911,14 @@ public final class TestActivities {
           && RuntimeEnvironment.getApplication().getPackageManager().resolveActivity(intent, 0) == null) {
         throw new android.content.ActivityNotFoundException("No Activity found to handle " + intent);
       }
+      Cameras.checkCapturePermission(who, intent);
       Instrumentation.ActivityResult r = super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
       Restarts.started(intent);  // running instances: a start just before an exit is the app restarting (issue 658)
+      AppTasks.requested(intent, who);
       if (testRun() && requestCode < 0) {
         Intent copy = new Intent(intent);
-        post(() -> deliverToRunning(copy));
+        AppTasks.requested(copy, who);
+        post(() -> ActivityController.whenSettled(() -> deliverToRunning(copy)));  // not inside a pause or stop
       }
       return r;
     }
@@ -1491,8 +1928,11 @@ public final class TestActivities {
     @Override
     protected Instrumentation.ActivityResult execStartActivity(Context who, IBinder contextThread, IBinder token,
         String target, Intent intent, int requestCode, Bundle options) {
+      Cameras.checkCapturePermission(who, intent);
       Instrumentation.ActivityResult r = super.execStartActivity(who, contextThread, token, target, intent, requestCode, options);
       Restarts.started(intent);
+      AppTasks.requested(intent, who);
+      Permissions.asked(who, target, intent, requestCode);
       return r;
     }
 
@@ -1515,7 +1955,7 @@ public final class TestActivities {
       if (below != null && top.isResumed()) below.pause();
       Intent start = new Intent(intent);
       if (start.getComponent() == null) start.setComponent(new android.content.ComponentName(info.packageName, info.name));
-      org.robolectric.Robolectric.buildActivity(cls, start).setup();
+      AppTasks.start(intent, () -> org.robolectric.Robolectric.buildActivity(cls, start)).setup();
       // Those below are stopped and hidden, as ActivityThread hides a stopped activity's window (UiAutomator found the
       // views of every activity below, and screenshots and failure bundles drew them under the top one), unless the
       // new one is see-through (a dialog-themed activity): then they stay visible, paused.
@@ -1543,7 +1983,7 @@ public final class TestActivities {
       try {
         if (old.isResumed()) c.pause();
         if (!(boolean) ReflectionHelpers.getField(old, "mStopped")) c.stop();
-        c.destroy();
+        Host.destroyActivity(c);
       } catch (RuntimeException e) {
         System.err.println("[apksim] clearing " + old.getClass().getName() + ": " + e);
       }

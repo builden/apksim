@@ -15,11 +15,12 @@
 
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_WHEEL = 3, EV_BACK = 4, EV_CLOSE = 5, EV_CHAR = 6, EV_KEY = 7, EV_COMMAND = 8,
        EV_TOUCH2_CENTRE = 9, EV_TOUCH2_DOWN = 10, EV_TOUCH2_MOVE = 11, EV_TOUCH2_UP = 12, EV_RESIZE = 13 };
-typedef struct { int type; float x, y, v; } Event;
+typedef struct { int type; float x, y, v; uint64_t nanos; } Event;  // nanos: when it came, on CLOCK_UPTIME_RAW
 
 #define QUEUE_SIZE 4096
 static Event queue[QUEUE_SIZE];
 static int qHead, qTail;
+static int mouseDown, pairDown;  // releases owed, including presses already polled
 static pthread_mutex_t qLock = PTHREAD_MUTEX_INITIALIZER;
 // Counts events posted, so a Java thread can sleep until the next one (nativeWaitInput) and wake Host's idle loop.
 static pthread_cond_t qPosted = PTHREAD_COND_INITIALIZER;
@@ -42,9 +43,28 @@ static void post(int type, float x, float y, float v) {
       return;
     }
   }
+  // Host polls one event per input turn. Keep a drag current when rendering falls behind,
+  // and leave room for the release. Never coalesce across a key, a new contact or a lift.
+  // A matching scroll burst leaves three slots for CENTRE, DOWN and UP. Even a key
+  // or a direction change cannot spend a slot reserved for an accepted press.
+  int room = QUEUE_SIZE - 1 - (qTail + QUEUE_SIZE - qHead) % QUEUE_SIZE;
+  int owed = mouseDown + pairDown;
+  int press = type == EV_DOWN || type == EV_TOUCH2_DOWN;
+  int release = (type == EV_UP && mouseDown) || (type == EV_TOUCH2_UP && pairDown);
+  int crowded = room <= owed;
+  int prev = (qTail + QUEUE_SIZE - 1) % QUEUE_SIZE;
   int next = (qTail + 1) % QUEUE_SIZE;
-  if (next != qHead) {
-    queue[qTail] = (Event){type, x, y, v};
+  if (crowded && (type == EV_MOVE || type == EV_TOUCH2_MOVE) && qHead != qTail && queue[prev].type == type) {
+    queue[prev] = (Event){type, x, y, v, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)};
+  } else if (room <= 3 && type == EV_WHEEL && qHead != qTail && queue[prev].type == EV_WHEEL &&
+             queue[prev].x == x && queue[prev].y == y && (queue[prev].v > 0) == (v > 0)) {
+    // A trackpad can outrun Host and leave the next press behind a whole scroll. Wheel
+    // events carry deltas. Sum only queued ticks at the same point in the same direction.
+    queue[prev].v += v;
+  } else if (release || room > owed + press) {
+    if (type == EV_DOWN || type == EV_UP) mouseDown = type == EV_DOWN;
+    if (type == EV_TOUCH2_DOWN || type == EV_TOUCH2_UP) pairDown = type == EV_TOUCH2_DOWN;
+    queue[qTail] = (Event){type, x, y, v, clock_gettime_nsec_np(CLOCK_UPTIME_RAW)};
     qTail = next;
   }
   qSeq++;
@@ -143,8 +163,8 @@ static NSRunningApplication *launchedOver;  // the app that was frontmost when t
 // MINIMIZED in the Dock, HIDDEN not at all. The app runs the same in all of them (frames go to the window's layer;
 // with no vsync from a hidden window Host paces on its 120 Hz grid). A click on the Dock icon shows it, focused.
 enum { WIN_FRONT = 0, WIN_NOFOCUS, WIN_BACKGROUND, WIN_MINIMIZED, WIN_HIDDEN, WIN_CANVAS };
-static NSString *canvasOwner;
-static BOOL restoreCanvasWindow;
+static CanvasLaunch *canvasLaunch;
+static BOOL restoreCanvasWindow, canvasPreview, shareCanvasPreview;
 static void presentCanvasSheets(void);
 static BOOL hideWhenDeminiaturized, minimizeWhenUnhidden;
 static void applyWindowMode(int mode) {
@@ -192,7 +212,10 @@ static void applyWindowMode(int mode) {
       }
       break;
   }
-  if (launchMode == WIN_CANVAS && mode != WIN_HIDDEN && mode != WIN_MINIMIZED) presentCanvasSheets();
+  if (launchMode == WIN_CANVAS) {
+    if (mode != WIN_HIDDEN && mode != WIN_MINIMIZED) presentCanvasSheets();
+    canvasChanged();
+  }
 }
 
 // Window > Float on Top (--float-on-top, `window float`): above other apps' windows, on every Space and beside
@@ -233,10 +256,12 @@ static void setZoom(int how);
 // activated, and becomes a regular one here; should it be active anyway, it hands activation back.
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
   if (launchMode == WIN_CANVAS) {
-    NSString *label = [NSString stringWithFormat:@"%@  ·  %@  ·  pid %d", canvasOwner, simWindow.title, getpid()];
-    canvasJoin(label, ^(BOOL show) {
+    canvasJoin(canvasLaunch, simWindow, shareCanvasPreview, ^(BOOL show) {
       if (show || simWindow.visible || simWindow.miniaturized || NSApp.hidden) applyWindowMode(show ? WIN_FRONT : WIN_HIDDEN);
-    });
+    }, openFixed ? NULL : ^{ [self quit:nil]; }, canvasPreview ? ^IOSurfaceRef(long *serial) {
+      *serial = commits;
+      return (__bridge IOSurfaceRef)frameLayer.contents;
+    } : NULL);
     // Preserve a selected window across a process restart, without asking for activation on the user's behalf.
     if (restoreCanvasWindow) applyWindowMode(WIN_BACKGROUND);
     return;
@@ -248,9 +273,11 @@ static void setZoom(int how);
     [launchedOver activateWithOptions:0];
   }
 }
+- (void)applicationDidHide:(NSNotification *)n { canvasChanged(); }
 - (void)applicationDidUnhide:(NSNotification *)n {
   if (minimizeWhenUnhidden) applyWindowMode(WIN_MINIMIZED);
   else if (launchMode == WIN_CANVAS) presentCanvasSheets();
+  canvasChanged();
 }
 // A click on the Dock icon brings back a window that was hidden or minimized (--window hidden|minimized).
 - (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible {
@@ -402,6 +429,10 @@ static void buildMenus(NSMenu *bar) {
   [features addItem:[NSMenuItem separatorItem]];
   addItem(features, @"Open URL…", TAG_OPEN_URL, @"o", cmd | shift);
   NSMenu *window = submenu(bar, @"Window");
+  if (launchMode == WIN_CANVAS) {
+    NSMenuItem *park = [window addItemWithTitle:@"Return to Canvas" action:@selector(performClose:) keyEquivalent:@"w"];
+    park.keyEquivalentModifierMask = cmd;
+  }
   NSMenuItem *mini = [[NSMenuItem alloc] initWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
   mini.keyEquivalentModifierMask = cmd;
   [window addItem:mini];
@@ -495,14 +526,18 @@ static BOOL fingersParallel;
   fingerLayers[0].hidden = fingerLayers[1].hidden = YES;
   [CATransaction commit];
 }
+// The button went down on something of the window's own (a key, a banner): the app gets none of that click.
+static BOOL pressKept;
 - (void)mouseDown:(NSEvent *)e {
   NSPoint at = [self convertPoint:e.locationInWindow fromView:nil];
+  pressKept = YES;
   if (keyboardHit(at)) return;  // a key on the software keyboard: typed, not touched
   if (bannerLayer && !bannerLayer.hidden && CGRectContainsPoint(bannerLayer.frame, at)) {
     bannerLayer.hidden = YES;
     post(EV_COMMAND, TAG_NOTIFICATION, 0, 0);  // opens it, as tapping a notification does
     return;
   }
+  pressKept = NO;
   twoFingers = (e.modifierFlags & NSEventModifierFlagOption) != 0;
   if (!twoFingers) {
     [self touch:EV_DOWN event:e];
@@ -517,6 +552,7 @@ static BOOL fingersParallel;
   [self showFingers:p];
 }
 - (void)mouseDragged:(NSEvent *)e {
+  if (pressKept) return;
   if (!twoFingers) {
     [self touch:EV_MOVE event:e];
     return;
@@ -526,6 +562,7 @@ static BOOL fingersParallel;
   [self showFingers:p];
 }
 - (void)mouseUp:(NSEvent *)e {
+  if (pressKept) return;
   if (!twoFingers) {
     [self touch:EV_UP event:e];
     return;
@@ -634,9 +671,11 @@ static int androidMeta(NSEventModifierFlags f) {
   return YES;
 }
 - (void)windowWillClose:(NSNotification *)n { post(EV_CLOSE, 0, 0, 0); }
+- (void)windowDidMiniaturize:(NSNotification *)n { canvasChanged(); }
 - (void)windowDidDeminiaturize:(NSNotification *)n {
   if (hideWhenDeminiaturized) applyWindowMode(WIN_HIDDEN);
   else if (launchMode == WIN_CANVAS) presentCanvasSheets();
+  canvasChanged();
   hideWhenDeminiaturized = NO;
 }
 // Dragging the window's edges (or full screen) resizes the device's display, as a resizable emulator does: the new
@@ -746,7 +785,7 @@ static void openWindow(int w, int h, float scale, NSString *title, int xOffset, 
                                                    backing:NSBackingStoreBuffered
                                                      defer:NO];
   window.title = title;
-  if (canvasOwner) window.subtitle = canvasOwner;
+  if (canvasLaunch) window.subtitle = canvasLaunch.owner;
   window.releasedWhenClosed = NO;
   window.contentMinSize = NSMakeSize(160, 160);
   // A display bigger than the Mac's screen (desktop, TV) opens zoomed out to fit, as Fit Screen would.
@@ -781,11 +820,27 @@ static void openWindow(int w, int h, float scale, NSString *title, int xOffset, 
   if (mode == WIN_FRONT) applyWindowMode(mode);
 }
 
-JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeCanvas(JNIEnv *env, jclass c, jstring owner, jboolean shown) {
-  const jchar *u = (*env)->GetStringChars(env, owner, NULL);
-  canvasOwner = [NSString stringWithCharacters:u length:(NSUInteger)(*env)->GetStringLength(env, owner)];
-  (*env)->ReleaseStringChars(env, owner, u);
+static NSString *stringAt(JNIEnv *env, jobjectArray from, jsize i) {
+  jstring s = (*env)->GetObjectArrayElement(env, from, i);
+  const jchar *u = (*env)->GetStringChars(env, s, NULL);
+  NSString *copy = [NSString stringWithCharacters:u length:(NSUInteger)(*env)->GetStringLength(env, s)];
+  (*env)->ReleaseStringChars(env, s, u);
+  (*env)->DeleteLocalRef(env, s);
+  return copy;
+}
+
+// launch: the owner label, harness, agent, session ID and session folder (SimWindow.openWindow).
+JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeCanvas(JNIEnv *env, jclass c, jobjectArray launch, jboolean shown,
+                                                                     jboolean preview, jboolean share) {
+  canvasLaunch = [CanvasLaunch new];
+  canvasLaunch.owner = stringAt(env, launch, 0);
+  canvasLaunch.harness = stringAt(env, launch, 1);
+  canvasLaunch.agent = stringAt(env, launch, 2);
+  canvasLaunch.session = stringAt(env, launch, 3);
+  canvasLaunch.home = stringAt(env, launch, 4);
   restoreCanvasWindow = shown;
+  canvasPreview = preview;
+  shareCanvasPreview = share;
 }
 
 // Before nativeOpen: the window opens floating (--float-on-top).
@@ -845,6 +900,8 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeOpen(JNIEnv *env, jclass 
 
 JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativePresent(JNIEnv *env, jclass c, jobject buffer) {
   uint8_t *src = (*env)->GetDirectBufferAddress(env, buffer);
+  // A stale or undersized frame must never be read past its direct buffer.
+  if (!src || (*env)->GetDirectBufferCapacity(env, buffer) < (jlong)devW * devH * 4) return;
   IOSurfaceRef s = surfaces[nextSurface];
   nextSurface = (nextSurface + 1) % SURFACES;
   IOSurfaceLock(s, 0, NULL);
@@ -1054,7 +1111,7 @@ static void styleBars(void) {
 
 // statusPx/navPx: the bars' heights in device pixels (0 = not drawn). Icons dark when the app asked for light bars.
 JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetSystemBars(JNIEnv *env, jclass c, jint statusPx, jint navPx, jboolean darkStatus, jboolean darkNav,
-                                                                      jboolean navButtonsMode) {
+                                                                      jboolean navButtonsMode, jint cutoutLeftPx, jint cutoutRightPx) {
   onMain(^{
     if (!frameLayer) return;
     CGFloat sh = statusPx / deviceScale, nh = navPx / deviceScale, W = devW / deviceScale, H = devH / deviceScale;
@@ -1098,8 +1155,17 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetSystemBars(JNIEnv *env
       }
       darkHandle = -1;  // the buttons get their color below
     }
+    // The clock occupies 16..56 window points; Wi-Fi and battery occupy W-60..W-16. Zoom changes how many device pixels they cover.
+    CGFloat cutoutLeft = cutoutLeftPx / deviceScale, cutoutRight = cutoutRightPx / deviceScale;
+    CGFloat clockLeft = cutoutRightPx > cutoutLeftPx && cutoutLeft < 56 ? MAX((CGFloat)16, cutoutRight + 8) : 16;
+    CGFloat iconsRight = W - 16;
+    if (cutoutRightPx > cutoutLeftPx && cutoutLeft < iconsRight && cutoutRight > W - 60) {
+      iconsRight = MIN(iconsRight, MAX(clockLeft + 40 + 44, cutoutLeft - 8));
+    }
+    CGFloat batteryLeft = iconsRight - 24;
     // Laid out again when a bar comes or goes or the display changes size (rotation, another device, resizing).
-    if (sh != barsStatus || nh != barsNav || W != barsW || H != barsH || navButtonsMode != barsButtons) {
+    if (sh != barsStatus || nh != barsNav || W != barsW || H != barsH || navButtonsMode != barsButtons
+        || clockLayer.frame.origin.x != clockLeft || batteryLayer.frame.origin.x != batteryLeft) {
       barsButtons = navButtonsMode;
       barsStatus = sh;
       barsNav = nh;
@@ -1108,9 +1174,9 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetSystemBars(JNIEnv *env
       barsLayer.frame = frameLayer.bounds;
       statusLayer.hidden = sh == 0;
       statusLayer.frame = CGRectMake(0, 0, W, sh);
-      clockLayer.frame = CGRectMake(16, (sh - 15) / 2, 60, 16);
-      batteryLayer.frame = CGRectMake(W - 16 - 24, (sh - 12) / 2, 24, 12);
-      wifiLayer.frame = CGRectMake(W - 16 - 24 - 20, (sh - 11) / 2, 15, 11);
+      clockLayer.frame = CGRectMake(clockLeft, (sh - 15) / 2, 60, 16);
+      batteryLayer.frame = CGRectMake(batteryLeft, (sh - 12) / 2, 24, 12);
+      wifiLayer.frame = CGRectMake(batteryLeft - 20, (sh - 11) / 2, 15, 11);
       BOOL buttons = navButtonsMode;  // (the bar's height in points changes with the window's zoom: not a sign of it)
       handleLayer.hidden = nh == 0 || buttons;
       handleLayer.frame = CGRectMake((W - 108) / 2, H - nh / 2 - 2, 108, 4);
@@ -1252,7 +1318,7 @@ JNIEXPORT void JNICALL Java_dev_apksim_SimWindow_nativeSetTitle(JNIEnv *env, jcl
   const char *t = (*env)->GetStringUTFChars(env, title, NULL);
   NSString *ns = [NSString stringWithUTF8String:t];
   (*env)->ReleaseStringUTFChars(env, title, t);
-  onMain(^{ simWindow.title = ns; });
+  onMain(^{ simWindow.title = ns; canvasChanged(); });
 }
 
 // The status bar clock shows this zone (an IANA name), as the device's own clock would.
@@ -2456,8 +2522,10 @@ JNIEXPORT jint JNICALL Java_dev_apksim_SimWindow_nativePoll(JNIEnv *env, jclass 
   e = queue[qHead];
   qHead = (qHead + 1) % QUEUE_SIZE;
   pthread_mutex_unlock(&qLock);
-  jfloat vals[4] = {(float)e.type, e.x, e.y, e.v};
-  (*env)->SetFloatArrayRegion(env, out, 0, 4, vals);
+  // How long it waited, in ms: the Java side stamps a touch with the time it came, not the time it goes out.
+  float waited = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - e.nanos) / 1e6f;
+  jfloat vals[5] = {(float)e.type, e.x, e.y, e.v, waited};
+  (*env)->SetFloatArrayRegion(env, out, 0, 5, vals);
   return 1;
 }
 

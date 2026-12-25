@@ -1,11 +1,12 @@
 # Startup gate
 
 Launch time is apksim's first goal (a warm launch's first frame in ~0.22 s for the test app), and nothing else in CI
-would notice it creeping back up. The `startup-gate` job in `.github/workflows/ci.yml` times launches of pull
-requests and pushes to main on an Apple Silicon runner and fails when startup gets slower than its budget. One
+would notice it creeping back up. The `startup-gate` job, in a workflow of its own
+(`.github/workflows/startup-gate.yml`), times launches of pull requests and pushes to main on an Apple Silicon runner and
+fails when startup gets slower than its budget. One
 that changes nothing a packaged Mac launch is built from (only docs, the test app, `docker/`, `native/linux/`, CI's
-check scripts or Python tools: the `changes` job decides) skips it, which counts as passed. A newer push to main
-cancels the older run.
+check scripts or Python tools: the `gate-changes` job decides) skips it, which counts as passed. On main a run is
+finished, and the newest push meanwhile is measured after it.
 The same job then holds memory: the test app's idle footprint, and its standby's, against a second anchor ("Memory"
 below). What a test run costs in CPU has a gate of its own, on the Linux runners: [test-cpu-gate.md](test-cpu-gate.md).
 
@@ -26,8 +27,8 @@ Both headless and with `--no-network`. The two installs are:
   `APKSIM_PACKAGE_DIR_ONLY=1` so the gate skips tarring and untarring) as a release would be. If Gradle gets HTTP 429
   fetching dependencies, setup retries after 20 and 60 seconds before failing.
 
-Both are trained the same way in parallel, on the same APK (`apksim --train --headless APK`, each with its own
-`APKSIM_HOME`), and both launch the anchor's own test app (`apksim-testapp-VERSION.apk` from the same release), so the
+Both are trained the same way (the anchor while this commit builds, at a low priority), on the same APK (`apksim --train --headless APK`,
+each with its own `APKSIM_HOME`), and both launch the anchor's own test app (`apksim-testapp-VERSION.apk` from the same release), so the
 APK never changes under the numbers: only the runtime does. Fresh APFS clones (`cp -Rc`) of the two trained homes are
 saved right after training so the memory gate below runs on untouched homes without re-downloading or re-training when
 `scripts/footprint-gate.json` pins the same anchor release.
@@ -43,7 +44,9 @@ see the same machine, so the gate judges only how they compare:
   followed by the next standby booting, seconds of CPU that would otherwise slow whichever launch came next. Then the
   machine must be at least 80% idle over 0.3 s (up to 5 s of waiting); each launch's record keeps the figure
   (`cpu-idle-before` in the JSON).
-- Two launches of each kind per side first, not counted (the class cache for the APK, the first standby).
+- One launch of each kind per side first, not counted (the class cache for the APK, the first standby), both sides at
+  once. There were two, one after the other: in the logs of 64 jobs the second was already as fast as its job's median, on
+  both sides.
 - Medians, not means: one stalled launch moves a median by one place.
 - A metric is **over budget** when this commit's median exceeds `anchor median × (1 + max_slower) + slack_ms` **and** a
   one-sided Mann-Whitney test gives p < `alpha` (0.05): slower, and not by chance.
@@ -55,6 +58,16 @@ see the same machine, so the gate judges only how they compare:
   a 50 ms regression, +28-43% warm, stayed inconclusive this way. Pooling the batches or pairing each round's two
   launches did not separate it either: the machine's speed changed by 2x between batches. A hosted runner running
   only this job is far from that.)
+- A batch ends early once the answer is clear, and only when it is a pass: a metric is accepted when its launches so far
+  are within the budget with p below that of the last `accept` step whose round it has reached (the same test, the other
+  way round: this commit's launches against the anchor's raised to the budget). At three launches a side the first step
+  takes every one of this commit's below every raised one of the anchor's. Late in a batch less certainty is enough, as
+  the batch's end passes on the median alone. A kind of launch whose metrics are all accepted is not measured any more. A commit clearly over its budget is not accepted this way and gets every round of two batches.
+  Nor is anything once a launch has failed, which leaves no time to compare: one that fails now and then meets every
+  round. Resampling the launches of 64 earlier jobs, the share of runs that fail stayed within 3 points of what it was
+  with every round at each slowdown tried (+10 to +30%; at +15% warm, 42.9% of runs against 45.0). A run without one
+  needed about 11 of 20 rounds warm and 3 cold (3 of 8 for memory), and 14 to 20% of runs all 20; with one step for the
+  whole batch (from round 5, p < 0.05) about 40% did.
 - A gated metric no launch printed (a mark that needs `-Dapksim.timing=verbose`, a typo) ends the run with exit 2
   rather than passing unchecked.
 - A standby that dies while booting is started again and reported; it is a crash to look into, not a startup time.
@@ -99,6 +112,8 @@ grew to ±115 ms and the first batch was not significant, which is what the extr
   "anchor": "v0.90.0",        // the release measured against
   "runs": 20,                 // rounds per batch
   "alpha": 0.05,              // per batch; two batches must be over budget
+  // from these rounds on, a metric this surely within its budget is done
+  "accept": [{"from": 3, "p": 0.05}, {"from": 12, "p": 0.10}, {"from": 16, "p": 0.20}],
   "metrics": {"warm first frame": {"mode": "warm", "mark": "first-frame", "max_slower": 0.10, "slack_ms": 15}, ...}
 }
 ```
@@ -116,20 +131,27 @@ as `activity-resumed` can be gated too. `"gate": false` reports a metric without
 ## Memory
 
 After the startup gate, the job runs `startup-gate.py` again with `scripts/footprint-gate.json`: the same rounds,
-shuffling, batches and decision, on a third kind of launch (`memory`). Each is a warm launch held still for 6 s past
-its first frame, which is past the instance's idle trim (3 s of a still screen, `HeapTrim`), then quit. Three figures
-in MB, from macOS's `footprint PID` (dirty and compressed memory, what Activity Monitor and memory pressure count):
+batches and decision, on a third kind of launch (`memory`). Each is a warm launch held still for 6 s past its first
+frame, which is past the instance's idle trim (3 s of a still screen, `HeapTrim`), then quit. Three figures in MB, from
+macOS's `footprint PID` (dirty and compressed memory, what Activity Monitor and memory pressure count):
 
 - **idle footprint**: the instance, at the end of the 6 s (gated);
 - **standby footprint**: the standby that took the launch, read just before it did (what the next one costs while it
   waits: an instance starts it 1 s after its first frame; reported, not gated);
 - **with standby**: their sum, what one app open costs on a Mac (gated).
 
+In a round the anchor and this commit are launched at the same time, unlike the timed launches: most of a memory launch
+is holding still, a footprint does not grow because another instance idles beside it, and both see the same memory
+pressure. Two sides with one state folder (a build against itself) share a standby, so they still take turns.
+The one uncounted launch per side is held still too: what runs after the first frame fills the class cache as well, and
+when the uncounted launches quit at the first frame, round 1 read 159 MB idle for the anchor against 128 in every later round.
+
 ```jsonc
 {
   "anchor": "v0.90.0",        // the release measured against (can move independently of startup-gate.json)
   "runs": 8,                  // rounds per batch
   "alpha": 0.05,
+  "accept": [{"from": 3, "p": 0.05}],
   "metrics": {"idle footprint": {"mode": "memory", "mark": "idle footprint", "unit": "MB", "max_larger": 0.05,
                                  "slack_mb": 2}, ...}
 }
@@ -151,6 +173,23 @@ a run under pressure measures something else, and the report says how many launc
 after the first frame on purpose (the same day, the machine busier, load average 25), it failed on two batches: idle
 205 against 223 MB (+7.5% and +8.8%, p < 0.001 each), with standby +4.1% and +5.5% (the second just at its limit).
 
+To measure first opens with and without APK cache preparation, run
+`scripts/bench-prepare.py APP.apk --rounds 8 --output result.json` from a trained macOS checkout.
+Each launch gets fresh app data and a fresh APK cache and starts a new JVM. Both arms get the framework AOT and
+any class-path indexes, font maps, and resource tables available under `work/cache/framework`. The report records
+the number of framework files copied per trial. `prepared_cache_bytes` counts only the APK cache side.
+The test alternates the execution order and reports preparation, first frame, and their combined wall time separately.
+Pass `--prepare-profile startup-prof.txt` to compare direct launches with preparation of the classes in an existing
+[startup profile](baseline-profile.md#preparing-the-recorded-classes). The reported preparation time starts after recording.
+A trusted local `--journey FILE.py` can drive the control port and add timings for an app-specific readiness check.
+Keep private APKs, journeys and results in local storage.
+
+For a slow preparation, run `./apksim --prepare-startup --prepare-profile startup-prof.txt --jvm -Dapksim.timing=verbose APP.apk`.
+The detailed marks show when Java preparation begins, when it starts acquiring the per-APK cache, and when
+native-library preparation, class translation, and each cache flush finish. Existing `apkcache`, `appinfo`,
+and `appclasses` marks show the progress of APK setup. DEX initialization can run on a background thread during
+this setup. Sample the slow process to distinguish native I/O or file-lock waits from CPU scheduling delays.
+
 To compare by hand: `scripts/bench.py N APK --warm --mem` (an instance's footprint 5 s after its first frame, and the
 standby's), and `footprint -v PID` / `vmmap --summary PID` for what grew (malloc, the heap's `VM_ALLOCATE`, the AOT
 cache's written pages as `mapped file`).
@@ -159,7 +198,7 @@ cache's written pages as `mapped file`).
 
 ### One reviewed pull request job
 
-For an occasional Mac, leave `STARTUP_GATE_RUNNER` unset. Review the exact head commit's diff against `main`,
+For a same-repository PR on an occasional Mac, leave `STARTUP_GATE_RUNNER` and `PACKAGE_RUNNER` unset. Review the exact head commit's diff against `main`,
 including the workflow. GitHub runs the workflow and checks out the merge of that head with the base for the
 PR event. The reservation below is the operator's approval to run one job on the Mac. It is separate from
 GitHub's workflow approvals and PR reviews.
@@ -170,7 +209,8 @@ GitHub's workflow approvals and PR reviews.
    `MAC_STARTUP_GATE_<head SHA>_<run>_<attempt>` for `startup-gate` or `MAC_NATIVE_<head SHA>_<run>_<attempt>`
    for `mac-native`. Use the full PR head SHA. For the first attempt, use `NEW_1` after the SHA and set the
    variable **before opening the PR or pushing the reviewed update**. GitHub can route `startup-gate` within
-   seconds. For a retry, use the numeric workflow run ID and next attempt number before requesting the rerun.
+   seconds. For a retry, use the numeric workflow run ID (the `startup-gate` workflow's, or `ci`'s for `mac-native`) and
+   next attempt number before requesting the rerun.
 3. Delete the variable when the job starts or the reservation expires. The normal path filters can skip the job.
    Discard the VM after one job. If the runner disappears, remove the variable, cancel any run still waiting for
    that runner and rerun the job on GitHub.
@@ -179,12 +219,49 @@ The first attempt has no run ID when reserved. While the variable exists, anothe
 head SHA can match it, including a reopened PR. A stale variable can leave a job waiting for a runner that
 has already gone away. A new SHA or a different attempt needs its own reservation.
 
-Only same-repository pull requests qualify. Because a PR can change the routing, install a trusted job-started
+These variables only route same-repository pull requests. Because a PR can change the routing, install a trusted job-started
 hook outside the checkout. Before any step, check the PR event, both repositories, head and base branches,
 workflow, job, head SHA, attempt and expiry against the local approval. For retries also pin the run ID.
 Reject mismatches by stopping the worker as in `scripts/runner-job-started.sh`. That script alone is for the
 persistent setting and does not check an individual approval. Keep the host's files, credentials and clipboard
 out of the guest.
+
+### Reviewed fork jobs
+
+After reviewing the full head SHA against `main`, including workflows, actions and build scripts, record
+the decision on the Mac before releasing held CI runs. The Mac can also recognize the repository owner's
+current approving review of that exact commit. A push needs a new review. Permission to run workflows
+on GitHub, a familiar contributor and the `outside-approval` status alone do not authorize a Mac job.
+
+The Mac watches for the three routing jobs below. On the first attempt and on retries it can reserve
+a separate runner for each job of a reviewed head. A routing job gives it a minute to respond, in
+parallel with the build or change detection. Without a matching reservation the job uses GitHub's
+Mac. Already queued jobs keep their runner selection. A rerun uses the workflow from the original run,
+so an older workflow needs a fresh PR event to pick up these changes.
+
+The reservation is a temporary, public repository label, unattached to any issue or PR. Its name is the
+prefix below followed by `<PR number>-<run ID>-<attempt>`. Its description is the full lowercase head
+SHA, a hyphen and a unique runner label (`reviewed-` and 32 random lowercase hex digits). The Mac
+keeps the decision separately. A label only routes the job.
+
+| Workflow | Rerun this job | Mac job | Label prefix |
+| --- | --- | --- | --- |
+| `startup-gate.yml` | `route-startup-gate` | `startup-gate` | `mac-startup-gate-` |
+| `release.yml` | `route-package` | `package` | `mac-package-` |
+| `ci.yml` | `route-mac-native` | `mac-native` | `mac-native-` |
+
+A canceled Mac job that never acquired a GitHub runner retries through the routing job when it was
+the only failed non-gate job. To ask for a reservation by hand, rerun the routing job. Rerunning
+the Mac job alone ignores an old reservation.
+
+The Mac verifies the open PR, reviewed SHA, fork, branch, target, workflow, job, run and attempt
+before connecting a just-in-time runner. Install the trusted hook and expiring job approval outside
+the checkout. Reject missing data and mismatches by stopping the worker before any step. Run one
+job at a time, in a fresh non-admin guest without host mounts, credentials or clipboard. Discard
+the VM and remove its registration after the job. The persistent hook still refuses forks.
+
+If the Mac disappears after routing, deleting the label alone leaves a job waiting. Cancel the run
+and rerun failed jobs to use GitHub's Mac. The new attempt ignores the old output.
 
 ### Persistent runner
 
@@ -197,15 +274,36 @@ gh variable delete STARTUP_GATE_RUNNER                                         #
 ```
 
 GitHub has no fallback: with the variable set and the Mac asleep, off or its runner stopped, the job waits for it
-(up to a day). Delete the variable before closing the Mac, or start a waiting job again after deleting it.
+(up to a day). Delete the variable before closing the Mac, or start a waiting job again after deleting it. On `main`,
+cancel the waiting run too (`gh run cancel RUN`): the runs of later pushes wait for it to end, a new push does not cancel it.
 
-The repository is public, so a pull request's code is anyone's code, its workflow files included. `ci.yml` sends the
-job to the Mac only for pushes, manual runs and pull requests from this repository's own branches, but that is only
-routing: a fork's pull request runs the fork's `ci.yml`, which could name the runner's labels in any job. A personal
+`PACKAGE_RUNNER` (the same kind of value) does so for `release.yml`'s `package`, the other Mac job a pull request must
+pass, on pull requests from this repository's own branches only. What `main` and a tag package is what people download, so
+that is always built on GitHub's machine.
+
+```bash
+gh variable set PACKAGE_RUNNER --body '["self-hosted","macOS","ARM64"]'   # after the Mac has the current hook (below)
+gh variable delete PACKAGE_RUNNER                                         # back to macos-15
+```
+
+A Mac that starts a runner only when a job waits has to look for `package` of `release.yml` too, not for `startup-gate`
+alone, or the job waits for a runner that never comes: change that before setting the variable.
+
+Delete both variables before closing the Mac: a waiting `package` holds `release-checks`. A runner takes one job at a
+time, so with both set the two jobs wait for each other, and for other pull requests'. Do not run a second runner on the
+same Mac: it would disturb the gate's timings. There `package` takes the runtime's
+libraries from CI's cache: a Mac that is a new virtual machine for each job has none, and Maven Central answers 429 (Too
+Many Requests) after a few downloads of the 430 MB.
+
+The repository is public, so a pull request's code is anyone's code, its workflow files included. `startup-gate.yml` sends the
+job to the persistent runner only for pushes, manual runs and pull requests from this repository's own branches, but that is only
+routing: a fork's pull request runs the fork's workflows, which could name the runner's labels in any job. A personal
 account's repository has no runner groups to restrict a runner to a workflow, so the Mac enforces it itself, outside
 anything a pull request can change: `scripts/runner-job-started.sh`, installed as the runner's job-started hook, fails
-every job before its first step unless it is `ci.yml`'s `startup-gate` of this repository for a push, a manual run, or
-a pull request whose head branch is in this repository (read from GitHub's event payload, which a fork cannot change).
+every job before its first step unless it is this repository's `startup-gate` (`startup-gate.yml`'s, or `ci.yml`'s, where
+the job was before) for a push, a manual run, or
+a pull request whose head branch is in this repository (read from GitHub's event payload, which a fork cannot change), or
+`release.yml`'s `package` for such a pull request. `scripts/runner-hook-check.py`, a quick check of CI's, holds that list.
 The runner runs the hook as a step of the job, and a failed step only fails the job: a later step with `if: always()`
 or `failure()` would still run. So the hook does not just exit non-zero: it kills the job's `Runner.Worker`, and the
 runner reports the job failed before any of its steps have run. Keep "Require approval for all external
@@ -222,6 +320,9 @@ Setting the Mac up, once:
 - The job-started hook: copy `scripts/runner-job-started.sh` outside the runner's folder
   (`~/actions-runner-hooks/job-started.sh`; a job must not be able to rewrite it) and add
   `ACTIONS_RUNNER_HOOK_JOB_STARTED=/Users/USER/actions-runner-hooks/job-started.sh` to the runner's `.env`.
+  Copy it again whenever the script changes in the repository. (A copy made before `startup-gate.yml` existed knows only
+  `ci.yml` and refuses every run now; the script since takes both. One made before `PACKAGE_RUNNER` existed refuses
+  `package`: copy the script first, then set the variable.)
 - Only then `./svc.sh install` and `./svc.sh start`. A job's log starts with "self-hosted runner hook: ... allowed";
   a refused one ends right there, failed. After changing `.env` later, restart it (`./svc.sh stop`, `./svc.sh start`).
 - Check the hook once on the real runner before setting the variable: push a scratch branch with a workflow that
@@ -230,10 +331,12 @@ Setting the Mac up, once:
   `on: push` / `jobs: probe: runs-on: [self-hosted, macOS, ARM64]` / `steps: - if: always()` /
   `run: touch /tmp/hook-check-ran`. The job must end failed after "refusing this job ... ending the job", with no
   `/tmp/hook-check-ran` on the Mac, and the runner must show Idle again (Settings → Actions → Runners). Then delete
-  the branch and run `ci.yml` by hand on main (`gh workflow run ci.yml`, with the variable set for that run) to see
+  the branch and run the gate by hand on main (`gh workflow run startup-gate.yml`, with the variable set for that run) to see
   `startup-gate` allowed.
-- The job needs the Xcode command-line tools (system-wide), `python3` and `gh` on the runner's
-  `PATH` (`config.sh` records the `PATH` it was run with in `.path`: include `/opt/homebrew/bin`).
+- The job needs the Xcode command-line tools (system-wide), `python3`, `gh` and `zstd` on the runner's
+  `PATH` (`config.sh` records the `PATH` it was run with in `.path`: include `/opt/homebrew/bin`). Without `zstd` the
+  job does not find the libraries in Actions' cache and fetches them from Maven Central, which turns a Mac away that asks
+  for them job after job (HTTP 429).
 - On power, the Mac must not sleep: System Settings → Battery → Options → "Prevent automatic sleeping on power adapter
   when the display is off". The job holds it awake itself while it runs (`caffeinate`), but a sleeping Mac never
   picks a job up.

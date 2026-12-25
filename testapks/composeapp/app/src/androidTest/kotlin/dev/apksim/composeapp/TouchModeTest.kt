@@ -23,7 +23,9 @@ import org.junit.runner.RunWith
  */
 @RunWith(AndroidJUnit4::class)
 class TouchModeTest {
-  private val instrumentation = InstrumentationRegistry.getInstrumentation()
+  // The display keeps its touch mode from test to test, so an earlier test that ended after a key would leave it off.
+  // Set as the test is made, before its activity starts.
+  private val instrumentation = InstrumentationRegistry.getInstrumentation().also { it.setInTouchMode(true) }
   private val onApksim = Build.FINGERPRINT == "robolectric"
 
   private fun trips() = Intent(Intent.ACTION_VIEW, Uri.parse("apksim://composeapp/trips"))

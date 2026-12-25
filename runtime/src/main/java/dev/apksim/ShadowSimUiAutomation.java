@@ -8,6 +8,7 @@ import android.app.Activity;
 import android.app.UiAutomation;
 import android.content.Context;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
@@ -43,8 +44,9 @@ import org.robolectric.util.ReflectionHelpers;
  * {@link AccessibilityNodeInfo#setQueryFromAppProcessEnabled} (API 34), so getChild, getParent, refresh and
  * performAction go through the framework's own AccessibilityInteractionController to the views and virtual nodes
  * (Compose semantics, with testTagsAsResourceId as resource ids), exactly what a service would read. Robolectric's
- * ShadowUiAutomation keeps input injection (taps and gestures reach the windows) and takeScreenshot; rotation
- * delivers a configuration change to the activities as a device does, kept or recreated by their configChanges.
+ * ShadowUiAutomation keeps input injection (taps and gestures reach the windows); takeScreenshot answers with the
+ * screen apksim shows in a running instance; rotation delivers a configuration change to the activities as a device
+ * does, kept or recreated by their configChanges.
  *
  * Shell commands run apksim's adb shell in this process ({@link #executeShellCommand}).
  *
@@ -61,6 +63,8 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   /** Window ids for the roots, stable for as long as the root lives (UiAutomator compares them). */
   private static final java.util.Map<ViewRootImpl, Integer> WINDOW_IDS = new java.util.WeakHashMap<>();
   private static int nextWindowId = 1;
+  /** The connection and window id of {@link #awayWindow}; no real window has it. */
+  private static final int AWAY = Integer.MIN_VALUE;
 
   // --- Windows and nodes -------------------------------------------------------------------------------------------
 
@@ -134,7 +138,20 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     // equal to every other's (the same root item id, window id undefined), and UiDevice, which collects the roots in a
     // set, kept only the active window's.
     giveWindowId(w.root);
-    AccessibilityNodeInfo info = w.view.createAccessibilityNodeInfo();
+    // The root's child list is made here, not by the controller that answers every later read with the service's flags:
+    // without them its children are only the views that are important for accessibility, and every plain layout between
+    // the root and them is left out of the tree (a device's UiAutomation includes them).
+    Object attach = ReflectionHelpers.getField(w.root, "mAttachInfo");
+    int fetchFlags = ReflectionHelpers.getField(attach, "mAccessibilityFetchFlags");
+    ReflectionHelpers.setField(attach, "mAccessibilityFetchFlags", fetchFlags
+        | AccessibilityNodeInfo.FLAG_SERVICE_REQUESTS_INCLUDE_NOT_IMPORTANT_VIEWS
+        | AccessibilityNodeInfo.FLAG_SERVICE_REQUESTS_REPORT_VIEW_IDS);
+    AccessibilityNodeInfo info;
+    try {
+      info = w.view.createAccessibilityNodeInfo();
+    } finally {
+      ReflectionHelpers.setField(attach, "mAccessibilityFetchFlags", fetchFlags);
+    }
     if (info == null) return null;
     info.setQueryFromAppProcessEnabled(w.view, true);
     return info;
@@ -154,7 +171,71 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     for (int i = all.size() - 1; i >= 0; i--) {
       if (all.get(i).focusable()) return rootNode(all.get(i));
     }
-    return all.isEmpty() ? null : rootNode(all.get(all.size() - 1));
+    AccessibilityNodeInfo away = away(AccessibilityNodeInfo.ROOT_NODE_ID);
+    return away != null || all.isEmpty() ? away : rootNode(all.get(all.size() - 1));
+  }
+
+  /**
+   * What stands for the home or lock screen while one is in front of the app, whose windows are not reported then: a
+   * window of the launcher's (the system's) with a few lines that say so. A device has its launcher there; without it
+   * a tool only says that it found nothing. An overlay window of a service stays above it. Null when neither is in
+   * front, or a window that takes every touch covers it.
+   */
+  private static AccessibilityWindowInfo awayWindow() {
+    String by = Host.hiddenBy();
+    List<Win> above = windows();
+    if (by == null || above.stream().anyMatch(w -> AccessibleWindows.touchModal(w.params))) return null;
+    // Until a view's node has been linked, Robolectric's shadows answer for windows and nodes from lists of their own.
+    ReflectionHelpers.setStaticField(org.robolectric.shadows.ShadowAccessibilityNodeInfo.class, "queryFromAppProcessWasEnabled", true);
+    AccessibilityWindowInfo info = AccessibilityWindowInfo.obtain();
+    info.setId(AWAY);
+    info.setLayer(0);
+    info.setDisplayId(Display.DEFAULT_DISPLAY);
+    info.setType(by.equals("home") ? AccessibilityWindowInfo.TYPE_APPLICATION : AccessibilityWindowInfo.TYPE_SYSTEM);
+    boolean active = above.stream().noneMatch(Win::focusable);
+    info.setActive(active);
+    info.setFocused(active);
+    info.setTitle(by.equals("home") ? "Home screen" : "Lock screen");
+    android.util.DisplayMetrics size = android.content.res.Resources.getSystem().getDisplayMetrics();
+    info.setRegionInScreen(new android.graphics.Region(0, 0, size.widthPixels, size.heightPixels));
+    info.setConnectionId(AWAY);
+    return info;
+  }
+
+  /**
+   * A node of that window, or null: its root, or the line whose number is the id's virtual part. Sealed, as what a
+   * service receives is, or reading its parent or children throws (a window's root is let off that by its direct
+   * connection). Those, the window and refresh() ask {@link ShadowSimInteractionClient}, so refresh() is false once
+   * the app is back.
+   */
+  private static AccessibilityNodeInfo away(long id) {
+    AccessibilityWindowInfo window = awayWindow();
+    if (window == null) return null;
+    String[] lines = {window.getTitle().toString(), "The app is in the background.", "Start its activity again, or `resume`, to come back."};
+    boolean root = id == AccessibilityNodeInfo.ROOT_NODE_ID;
+    int line = AccessibilityNodeInfo.getVirtualDescendantId(id);
+    if (!root && (line < 0 || line >= lines.length)) return null;
+    AccessibilityNodeInfo n = AccessibilityNodeInfo.obtain();
+    n.setSourceNodeId(id, AWAY);
+    n.setConnectionId(AWAY);
+    n.setPackageName(window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION ? "com.android.launcher3" : "com.android.systemui");
+    n.setClassName(root ? "android.widget.FrameLayout" : "android.widget.TextView");
+    android.graphics.Rect at = new android.graphics.Rect();
+    window.getBoundsInScreen(at);
+    if (root) {
+      android.util.LongArray children = new android.util.LongArray();
+      for (int i = 0; i < lines.length; i++) children.add(AccessibilityNodeInfo.makeNodeId(AccessibilityNodeInfo.ROOT_ITEM_ID, i));
+      ReflectionHelpers.setField(n, "mChildNodeIds", children);
+    } else {
+      ReflectionHelpers.setField(n, "mParentNodeId", AccessibilityNodeInfo.ROOT_NODE_ID);
+      n.setText(lines[line]);
+      at.set(at.left, at.height() * line / lines.length, at.right, at.height() * (line + 1) / lines.length);
+    }
+    n.setBoundsInScreen(at);
+    n.setEnabled(true);
+    n.setVisibleToUser(true);
+    n.setSealed(true);
+    return n;
   }
 
   @Implementation
@@ -172,11 +253,12 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
 
   /**
    * Every window accessibility reports (none a touch-modal or full-screen window covers), topmost first as the system
-   * lists them, each one's root linked to its views; main thread.
+   * lists them, each one's root linked to its views, or the home or lock screen's; main thread.
    */
   static List<AccessibilityWindowInfo> windowInfos() {
     List<Win> all = windows();
     List<AccessibilityWindowInfo> out = new ArrayList<>();
+    AccessibilityWindowInfo away = awayWindow();
     int active = -1;
     for (int i = all.size() - 1; i >= 0 && active < 0; i--) if (all.get(i).focusable()) active = i;
     // Topmost first, as the system lists them.
@@ -186,7 +268,7 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
       // the real object. Its connection is the root's direct one, so getRoot() reads the window's views.
       AccessibilityWindowInfo info = AccessibilityWindowInfo.obtain();
       info.setId(windowId(w.root));
-      info.setLayer(i);
+      info.setLayer(away == null ? i : i + 1);
       info.setDisplayId(Display.DEFAULT_DISPLAY);
       info.setType(w.params.type >= WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW
           ? AccessibilityWindowInfo.TYPE_SYSTEM : AccessibilityWindowInfo.TYPE_APPLICATION);
@@ -199,6 +281,7 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
       info.setConnectionId(w.root.getDirectAccessibilityConnectionId());
       out.add(info);
     }
+    if (away != null) out.add(away);
     return out;
   }
 
@@ -505,6 +588,40 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     return new ParcelFileDescriptor[] {executeShellCommand(command), sink(), output(new byte[0])};
   }
 
+  /**
+   * A running instance answers with the screen apksim shows. Robolectric's own screenshot composes the windows itself:
+   * it draws the dialog of a stopped activity (apksim hides it), leaves out the dim behind a dialog, and its redraw
+   * clears the dirty flag so apksim can skip a frame it owed. A test run has no Host and keeps Robolectric's.
+   * Taken on the main thread, as every other call here is: Maestro's driver asks on a gRPC thread, and Robolectric
+   * reads the started activities through the activity monitor, which refuses to be asked off it.
+   */
+  @Implementation
+  @Override
+  protected Bitmap takeScreenshot() throws Exception {
+    return onMain(() -> {
+      Bitmap shown = TestActivities.testRun() ? null : Host.runningScreen();
+      return shown != null ? shown : super.takeScreenshot();
+    });
+  }
+
+  /** Robolectric grants here without going through {@code shadowOf(app)}; telephony flags follow the grant (issue 955). */
+  @Implementation
+  @Override
+  protected void grantRuntimePermission(String packageName, String permission) {
+    super.grantRuntimePermission(packageName, permission);
+    PermissionGuards.syncTelephony(permission);
+  }
+
+  /**
+   * Robolectric leaves revoke to the real method, which does not update its granted set. A device revokes; so does
+   * this, and the telephony flags follow (issue 955).
+   */
+  @Implementation
+  protected void revokeRuntimePermission(String packageName, String permission) {
+    org.robolectric.Shadows.shadowOf(RuntimeEnvironment.getApplication()).denyPermissions(permission);
+    SystemFeatures.permissionLost();
+  }
+
   private static ParcelFileDescriptor output(byte[] bytes) {
     try {
       File f = File.createTempFile("uiautomation", ".out");  // java.io.tmpdir: this instance's scratch
@@ -529,38 +646,227 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
 
   /**
    * In a running instance, injected events go through the Host's input queue, as the window's and `adb shell input`'s
-   * do, so they reach the window the Host would pick and pass its gesture tracking. One finger; keys on their down.
+   * do, so they reach the window the Host would pick and pass its gesture tracking. Any number of fingers; the first
+   * one's lift waits for the others' ({@link #held}). Keys on their down.
    */
   @Implementation
   @Override
   protected boolean injectInputEvent(android.view.InputEvent event, boolean sync) {
+    // --uia engine: a test's first use of UiAutomation turns accessibility on, as on a device
+    if (TestActivities.testRun() || Looper.myLooper() == Looper.getMainLooper()) Uia.connect(real);
+    return deliver(event, sync);
+  }
+
+  /**
+   * An event as a device's input system delivers it to the app's windows: UiAutomation.injectInputEvent, and
+   * Instrumentation.send*Sync (TestActivities.ShadowSimInstrumentation), which on a device inject through the input
+   * manager and do not connect UiAutomation. Keys and trackball moves go to the focused window, touches to the window
+   * under them. Returns once the window has handled it.
+   */
+  static boolean deliver(android.view.InputEvent event, boolean sync) {
+    if (event instanceof android.view.MotionEvent m
+        && m.isFromSource(android.view.InputDevice.SOURCE_CLASS_TRACKBALL)) {
+      // ViewRootImpl gives a trackball move to the focused window's views; Robolectric (and the Host's queue) would
+      // take it for a touch. Not turned into D-pad keys when no view takes it, as ViewRootImpl's synthetic stage does.
+      return onMainPosted(() -> {
+        View root = keyWindow();
+        return root != null && root.dispatchTrackballEvent(m);
+      });
+    }
     // On the main thread (an instrumentation's onCreate, runOnMainSync) the Host loop that would take the event is
     // this thread, so the queue would never be served: dispatch directly, as in test runs.
     if (TestActivities.testRun() || Looper.myLooper() == Looper.getMainLooper()) {
-      Uia.connect(real);  // --uia engine: a test's first use of UiAutomation turns accessibility on, as on a device
-      return super.injectInputEvent(event, sync);
+      return onMainPosted(() -> {
+        // Touch mode switches before the window gets the event, as on a device (TouchMode.atWindow). The root views
+        // that dispatch it switch too (a DecorView's, a PopupWindow's); this also covers windows apksim has no shadow
+        // for (a Compose Popup's), and for keys the window a device's input dispatcher gives them to.
+        View focused = event instanceof KeyEvent ? keyWindow() : null;
+        if (TouchMode.atWindow(focused, event)) return true;
+        // Robolectric gives a key to the topmost focusable window even when it is hidden (Dialog.hide).
+        if (focused != null) {
+          focused.dispatchKeyEvent((KeyEvent) event);
+          return true;  // as Robolectric's: injected, whether or not a view took it
+        }
+        return ShadowUiAutomation.injectInputEvent(event);  // what Robolectric's instance method does
+      });
     }
     if (event instanceof android.view.MotionEvent m) {
       int masked = m.getActionMasked();
+      if (m.getPointerCount() > 1) return fingers(m, sync);
+      if (masked == android.view.MotionEvent.ACTION_DOWN) {
+        releaseHeld(sync);  // a new touch: the one before it never ended
+        firstFinger = m.getPointerId(0);
+      } else if (firstFinger == LIFTED && masked != android.view.MotionEvent.ACTION_CANCEL) return dropped(event, ID_AGAIN);
+      else if (held != null) return lastFinger(m, sync);
+      if (masked == android.view.MotionEvent.ACTION_UP || masked == android.view.MotionEvent.ACTION_CANCEL) firstFinger = NONE;
       String action = masked == android.view.MotionEvent.ACTION_DOWN ? "down"
           : masked == android.view.MotionEvent.ACTION_MOVE ? "move"
           : masked == android.view.MotionEvent.ACTION_UP ? "up"
           : masked == android.view.MotionEvent.ACTION_CANCEL ? "cancel" : null;
-      if (action == null) return false;
+      if (action == null) return dropped(event, undelivered(masked));
       return live(sync, "touch", action, String.valueOf(m.getRawX()), String.valueOf(m.getRawY()));
     }
     if (event instanceof KeyEvent k) {
       // The Host's key command makes a whole press and release, so the down carries it and the up is done.
-      if (k.getAction() != KeyEvent.ACTION_DOWN) return true;
+      if (k.getAction() == KeyEvent.ACTION_UP) return true;
+      if (k.getAction() != KeyEvent.ACTION_DOWN) return dropped(event, "neither a press nor a release");
       if (k.getKeyCode() == KeyEvent.KEYCODE_BACK && k.getMetaState() == 0) return live(sync, "back");
       // HOME leaves the app (as `adb shell input keyevent HOME` does); the app never sees the key on a device.
       if (k.getKeyCode() == KeyEvent.KEYCODE_HOME) return live(sync, "home");
-      List<String> c = new ArrayList<>(List.of("key", KeyEvent.keyCodeToString(k.getKeyCode()).substring("KEYCODE_".length())));
-      if (k.isCtrlPressed()) c.add("ctrl");
-      if (k.isShiftPressed()) c.add("shift");
-      if (k.isAltPressed()) c.add("alt");
-      if (k.isMetaPressed()) c.add("meta");
-      return live(sync, c.toArray(new String[0]));
+      String name = KeyEvent.keyCodeToString(k.getKeyCode());
+      if (!name.startsWith("KEYCODE_")) return dropped(event, "no key has code " + k.getKeyCode());  // by its number a digit's name would do
+      List<String> c = new ArrayList<>(List.of("key", name.substring("KEYCODE_".length())));
+      // A press with only the left or right key's bit (Maestro's "!" is 1 with META_SHIFT_LEFT_ON) has the modifier too:
+      // the key map reads the state normalized, KeyEvent.isShiftPressed does not.
+      int meta = KeyEvent.normalizeMetaState(k.getMetaState());
+      if ((meta & KeyEvent.META_CTRL_ON) != 0) c.add("ctrl");
+      if ((meta & KeyEvent.META_SHIFT_ON) != 0) c.add("shift");
+      if ((meta & KeyEvent.META_ALT_ON) != 0) c.add("alt");
+      if ((meta & KeyEvent.META_META_ON) != 0) c.add("meta");
+      if ((meta & KeyEvent.META_NUM_LOCK_ON) != 0) c.add("numlock");
+      if ((meta & KeyEvent.META_CAPS_LOCK_ON) != 0) c.add("capslock");
+      return live(sync, c.toArray(new String[0])) || dropped(event, "the Host refused the key");
+    }
+    return dropped(event, "neither touch nor key");
+  }
+
+  /**
+   * The hidden overload (API 31) behind the public one, which tools call by reflection to skip the wait for window
+   * animations (Maestro 2.13; issue 1129). Without it the event went to a UiAutomationConnection that answers false.
+   * There is no such wait here, so both do the same.
+   */
+  @Implementation(minSdk = 31)
+  protected boolean injectInputEvent(android.view.InputEvent event, boolean sync, boolean waitForAnimations) {
+    return injectInputEvent(event, sync);
+  }
+
+  /** The pointer id of the first finger of the injected touch going on. NONE: there is none. LIFTED: it was cancelled. */
+  private static volatile int firstFinger = -1;
+  private static final int NONE = -1, LIFTED = -2;
+  /**
+   * Where the first finger was when it lifted with others still down, as when UiObject2.pinchOpen's two lift together;
+   * null otherwise. The Host's first contact cannot lift alone, so its lift waits for the last other finger's: the app
+   * gets that one's POINTER_UP, then the first one's UP, as if they had lifted in that order.
+   */
+  private static volatile float[] held;
+  private static final String ID_AGAIN = "a further finger took the lifted first one's pointer id: the touch was cancelled";
+
+  /** Cancels a touch whose first finger's lift is held, so that nothing stays down when the rest of it never comes. */
+  static void releaseHeld(boolean sync) {
+    float[] at = held;
+    if (at == null) return;
+    held = null;
+    firstFinger = NONE;
+    live(sync, "touch", "cancel", String.valueOf(at[0]), String.valueOf(at[1]));
+  }
+
+  /** An event of one finger while the first one's lift is held: that of the only other finger still down. */
+  private static boolean lastFinger(android.view.MotionEvent m, boolean sync) {
+    int masked = m.getActionMasked();
+    if (m.getPointerId(0) == firstFinger) return idAgain(m, sync);
+    String x = String.valueOf(held[0]), y = String.valueOf(held[1]);
+    if (masked == android.view.MotionEvent.ACTION_MOVE) {
+      return live(sync, "touch", "move", x, y, further(m, 0), String.valueOf(m.getRawX()), String.valueOf(m.getRawY()));
+    }
+    if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+      releaseHeld(sync);
+      return true;
+    }
+    if (masked != android.view.MotionEvent.ACTION_UP) return dropped(m, undelivered(masked));
+    boolean lifted = live(sync, "touch", "second-up", String.valueOf(m.getRawX()), String.valueOf(m.getRawY()), further(m, 0));
+    held = null;
+    firstFinger = NONE;
+    return live(sync, "touch", "up", x, y) && lifted;
+  }
+
+  /** The Host still has the lifted first finger down, so it cannot take another with its id. */
+  private static boolean idAgain(android.view.MotionEvent m, boolean sync) {
+    releaseHeld(sync);
+    firstFinger = LIFTED;
+    return dropped(m, ID_AGAIN);
+  }
+
+  /** An event of several fingers, as the Host's `touch` command has it: the first finger is its 0, whatever id it came with. */
+  private static boolean fingers(android.view.MotionEvent m, boolean sync) {
+    int masked = m.getActionMasked(), first = m.findPointerIndex(firstFinger);
+    float[] at = held;
+    if (firstFinger == LIFTED) return dropped(m, ID_AGAIN);
+    if (at != null && first >= 0) return idAgain(m, sync);
+    if (at == null && (firstFinger == NONE || first < 0)) return dropped(m, "a further finger with no first one down");
+    String x = String.valueOf(at != null ? at[0] : m.getRawX(first)), y = String.valueOf(at != null ? at[1] : m.getRawY(first));
+    if (masked == android.view.MotionEvent.ACTION_POINTER_DOWN || masked == android.view.MotionEvent.ACTION_POINTER_UP) {
+      int i = m.getActionIndex();
+      if (i == first) {  // its lift: the Host gets where the fingers are now, and the lift later
+        held = new float[] {m.getRawX(first), m.getRawY(first)};
+        return move(m, sync, first, x, y);
+      }
+      return live(sync, "touch", masked == android.view.MotionEvent.ACTION_POINTER_DOWN ? "second-down" : "second-up",
+          String.valueOf(m.getRawX(i)), String.valueOf(m.getRawY(i)), further(m, i));
+    }
+    if (masked == android.view.MotionEvent.ACTION_MOVE) return move(m, sync, first, x, y);
+    if (masked == android.view.MotionEvent.ACTION_CANCEL) {
+      held = null;
+      firstFinger = NONE;
+      return live(sync, "touch", "cancel", x, y);
+    }
+    return dropped(m, undelivered(masked));
+  }
+
+  /** All of an event's fingers as one `touch move`; {@code first}: the first one's index in it, -1 when it has lifted. */
+  private static boolean move(android.view.MotionEvent m, boolean sync, int first, String x, String y) {
+    List<String> c = new ArrayList<>(List.of("touch", "move", x, y));
+    for (int p = 0; p < m.getPointerCount(); p++) {
+      if (p != first) c.addAll(List.of(further(m, p), String.valueOf(m.getRawX(p)), String.valueOf(m.getRawY(p))));
+    }
+    return live(sync, c.toArray(new String[0]));
+  }
+
+  /** A further finger's id for the Host, whose first finger is 0: that id is swapped with the first one's. */
+  private static String further(android.view.MotionEvent m, int index) {
+    int id = m.getPointerId(index);
+    return String.valueOf(id == 0 ? firstFinger : id);
+  }
+
+  /** Why a motion event that is no touch is not delivered. A reason each: dropped() says each once. */
+  private static String undelivered(int action) {
+    if (action == android.view.MotionEvent.ACTION_POINTER_DOWN || action == android.view.MotionEvent.ACTION_POINTER_UP) return "a further finger with no first one down";
+    if (action == android.view.MotionEvent.ACTION_HOVER_ENTER || action == android.view.MotionEvent.ACTION_HOVER_MOVE
+        || action == android.view.MotionEvent.ACTION_HOVER_EXIT) return "hover";
+    if (action == android.view.MotionEvent.ACTION_SCROLL) return "scroll";
+    if (action == android.view.MotionEvent.ACTION_BUTTON_PRESS || action == android.view.MotionEvent.ACTION_BUTTON_RELEASE) return "a mouse button";
+    return "not a touch";
+  }
+
+  /**
+   * An event the app does not get: false, as injection fails on a device, and said once a reason (tools ignore it). A
+   * key is told without its name: it may be a password's (CommandLog). Not the event's toString(): it asks natives that
+   * have no shadow (nativeGetId, nativeGetDisplayId).
+   */
+  private static boolean dropped(android.view.InputEvent event, String why) {
+    if (DROPPED.add(why)) {
+      System.err.println("[apksim] UiAutomation.injectInputEvent: not delivered (" + why + ")" + (event instanceof android.view.MotionEvent m ? ": " + android.view.MotionEvent.actionToString(m.getAction()) : ""));
+    }
+    return false;
+  }
+
+  private static final java.util.Set<String> DROPPED = java.util.concurrent.ConcurrentHashMap.newKeySet();
+
+  /**
+   * The window a key or trackball move goes to ({@link Host#keyTarget}), null for none; main thread. A
+   * window just added (a dialog shown right before the key) has no size until its first traversal, so keyTarget passes
+   * over it to the one below. On a device the main thread runs that traversal before it gets the key, so from the test
+   * body it runs here first, and with it the window focus change show() posted: one that came between a key's down and
+   * up would lose the press.
+   */
+  private static View keyWindow() {
+    if (windowPending() && TestActivities.onInstrumentationThread()) TestActivities.runInputWork();
+    return Host.keyTarget(Host.rootViews());
+  }
+
+  /** Whether a window that is shown has not had its first traversal, which attaches its views and gives it a size. */
+  private static boolean windowPending() {
+    for (View r : Host.rootViews()) {
+      if (r.getVisibility() == View.VISIBLE && !r.isAttachedToWindow()) return true;
     }
     return false;
   }
@@ -658,6 +964,54 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
 
   // ------------------------------------------------------------------------------------------------------------------
 
+  /**
+   * As {@link #onMain}, but from another thread of a test run the work is posted to the main looper, which the test
+   * body runs while it waits for that thread (a latch, a sleep), and this waits for it. onMain's runOnMainSyncNoIdle
+   * runs it on the calling thread in a test run's looper mode, where window lookups that must be on the main thread
+   * (ActivityLifecycleMonitor's) threw: input a test sent from its own thread (Instrumentation.sendKeyDownUpSync).
+   *
+   * <p>A body that waits for that thread with a call that does not run the main queue (Thread.join, Future.get) would
+   * hold both for good, where a device's main thread is free. So after 30 s (a device's own limit for injected input;
+   * -Dapksim.inputTimeout=MS) this throws, naming what the main thread waits in. Only when the work has not started
+   * and the main thread is in a wait with no end of its own: a handler that takes long, a busy main thread and a wait
+   * with a timeout are waited for.
+   */
+  private static <T> T onMainPosted(Callable<T> work) {
+    if (Looper.myLooper() == Looper.getMainLooper() || !TestActivities.testRun()) return onMain(work);
+    // Taken by whoever comes first: the main thread starting the work, or this one giving up on it.
+    java.util.concurrent.atomic.AtomicBoolean taken = new java.util.concurrent.atomic.AtomicBoolean();
+    java.util.concurrent.FutureTask<T> task =
+        new java.util.concurrent.FutureTask<>(() -> taken.compareAndSet(false, true) ? work.call() : null);
+    new android.os.Handler(Looper.getMainLooper()).post(task);
+    long limit = Math.max(1, Long.getLong("apksim.inputTimeout", 30_000));
+    try {
+      while (true) {
+        try {
+          return task.get(limit, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+          Thread main = Looper.getMainLooper().getThread();
+          Thread.State state = main.getState();
+          StackTraceElement[] at = main.getStackTrace();
+          if (state != Thread.State.WAITING && state != Thread.State.BLOCKED) continue;
+          if (!taken.compareAndSet(false, true)) continue;  // started: its handler may take as long as it needs
+          Throwable where = new Throwable("the main thread (" + state + ")");
+          where.setStackTrace(at);
+          throw new IllegalStateException("Input from " + Thread.currentThread() + " was not delivered in " + limit
+              + " ms: the main thread, which also runs the test body here, is blocked in "
+              + (at.length == 0 ? "an unknown call" : at[0]) + ". Wait for this thread with CountDownLatch.await, "
+              + "which lets the main thread go on, not with Thread.join or Future.get.", where);
+        }
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(e);
+    } catch (java.util.concurrent.ExecutionException e) {
+      if (e.getCause() instanceof RuntimeException r) throw r;
+      if (e.getCause() instanceof Error r) throw r;
+      throw new IllegalStateException(e.getCause());
+    }
+  }
+
   /** Runs on the main thread: the test's own thread here (Instrument), or posted there from another one. */
   private static <T> T onMain(Callable<T> work) {
     if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -696,6 +1050,47 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
   }
 
   /**
+   * A window's direct connection prefetches nothing, whatever a read asks for: DirectAccessibilityConnection passes
+   * flags of its own on (384), so the window answers with the one node. With FLAG_PREFETCH_UNINTERRUPTIBLE the client
+   * takes the node out of the list of prefetched ones instead, which nothing fills here: getChild and getParent answered
+   * null, and a tool that asks for it (depth first, uninterruptible) saw the root node alone. So a read over such a
+   * connection, which is one without a cache, goes without that flag. The others stay: the client throws for two
+   * descendant strategies at once.
+   */
+  @Implements(value = android.view.accessibility.AccessibilityInteractionClient.class, isInAndroidSdk = false)
+  public static class ShadowSimInteractionClient extends org.robolectric.shadows.ShadowBinder {
+    @org.robolectric.annotation.RealObject private android.view.accessibility.AccessibilityInteractionClient real;
+
+    @Implementation(minSdk = 33)
+    protected AccessibilityNodeInfo findAccessibilityNodeInfoByAccessibilityId(int connectionId, int windowId, long nodeId,
+        boolean bypassCache, int prefetchFlags, android.os.Bundle arguments) {
+      if (connectionId == AWAY) return onMain(() -> away(nodeId));
+      if (android.view.accessibility.AccessibilityInteractionClient.getCache(connectionId) == null) {
+        prefetchFlags &= ~AccessibilityNodeInfo.FLAG_PREFETCH_UNINTERRUPTIBLE;
+      }
+      return org.robolectric.util.reflector.Reflector.reflector(ClientReflector.class, real)
+          .findAccessibilityNodeInfoByAccessibilityId(connectionId, windowId, nodeId, bypassCache, prefetchFlags, arguments);
+    }
+
+    @Implementation(minSdk = 33)
+    protected AccessibilityWindowInfo getWindow(int connectionId, int windowId, boolean bypassCache) {
+      if (connectionId == AWAY) return onMain(ShadowSimUiAutomation::awayWindow);
+      return org.robolectric.util.reflector.Reflector.reflector(ClientReflector.class, real)
+          .getWindow(connectionId, windowId, bypassCache);
+    }
+  }
+
+  @org.robolectric.util.reflector.ForType(android.view.accessibility.AccessibilityInteractionClient.class)
+  interface ClientReflector {
+    @org.robolectric.util.reflector.Direct
+    AccessibilityNodeInfo findAccessibilityNodeInfoByAccessibilityId(int connectionId, int windowId, long nodeId,
+        boolean bypassCache, int prefetchFlags, android.os.Bundle arguments);
+
+    @org.robolectric.util.reflector.Direct
+    AccessibilityWindowInfo getWindow(int connectionId, int windowId, boolean bypassCache);
+  }
+
+  /**
    * The transform from a window to the screen, as the accessibility service hands it to a window's direct connection:
    * AccessibilityInteractionController takes the window's position (AttachInfo's mWindowLeft/mWindowTop) off each node's
    * boundsInScreen and applies this matrix, which on a device moves it back by the window's frame. Robolectric's is the
@@ -708,9 +1103,10 @@ public class ShadowSimUiAutomation extends ShadowUiAutomation {
     @Implementation
     @Override
     protected void sendAccessibilityEvent(AccessibilityEvent event) {
-      super.sendAccessibilityEvent(event);
+      if (TestActivities.testRun()) super.sendAccessibilityEvent(event);  // keeps every event for a test to read
       Uia.onEvent(event);
       ScreenReader.onEvent(event);
+      Inspect.bump();  // a view's own tree changes without a frame of its window
     }
 
     /**

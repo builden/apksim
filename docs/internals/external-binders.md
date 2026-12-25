@@ -1,0 +1,73 @@
+# External Bound Services (`dev.apksim.ExternalBinders`)
+
+`ExternalBinders` is a small, zero-overhead seam for registering external bound services and
+synthetic package/service visibility on `PackageManager`:
+
+- **Lazy binding (`ExternalBinders.register`):** records a `ComponentName`, an `Intent` matcher,
+  and a `Function<Intent, IBinder>` factory. The factory is invoked only when `Context.bindService`
+  matches — never at registration or during `PackageManager.resolveService` / `queryIntentServices`.
+  Returning `null` from the factory causes `bindService` to return `false` cleanly without invoking
+  `onServiceConnected(null, null)`.
+- **Synthetic package merging (`ExternalBinders.registerPackage`):** installs or merges synthetic
+  `PackageInfo` (preserving signing certificates in both `signatures` and `signingInfo` and the
+  higher `longVersionCode`) plus activities and services on `ShadowPackageManager`, so independent
+  subsystems targeting the same external package (for example `com.google.android.gms` or
+  `com.android.vending`) do not clobber each other.
+- **Fast path & lazy allocation:** `ExternalBinders.hasEntries()` is a single volatile boolean
+  (`false` on ordinary launches and standby JVMs), and all internal registry collections remain
+  `null` until the first registration, so `TestActivities` and `ShadowSimPackageManager` allocate
+  nothing and do no extra work unless an external binder is registered.
+- **Per-binding delivery:** `activeBindings` reuses a connection's token across concurrent
+  multi-service binds (binding A then B on one `ServiceConnection` without unbinding delivers both),
+  while `unbindService` removes the token so a later rebind gets a fresh token and stale queued
+  callbacks never fire.
+- **Reset & instrumentation teardown:** `SimRunner.SimTestEnvironment.resetState()` calls
+  `ExternalBinders.clear()` (only if `ExternalBinders` was loaded), clearing registrations,
+  synthetic package tracking, and active bindings between tests in the same JVM.
+- **Services that outlast a test (`ExternalBinders.registerLasting`):** the reset also discards an `onServiceConnected` still
+  queued on the main looper. A client the app keeps in a static (Play services' library does) then waited for it in every later
+  test of the run, when the first one ended while it connected. Such a bind is made again when the service is registered for the next
+  test, and so is one made between the two. Both Play services pilots and Health Services use it (`EndsAtOnceTest`,
+  `ExternalBindersIsolationTest`).
+
+## Opt-in Fused Location pilot (`--experimental-gms-location`, #1011)
+
+Built from `experimental/gms-location/` into `work/experimental/gms-location.jar` by
+`scripts/build.sh` (kept outside `work/apksim.jar` and not staged in Docker/release packages).
+Added to `-cp` only when `--experimental-gms-location` is passed (cold launches only) and
+installed reflectively from `ShadowSimInstrumentation.callApplicationOnCreate` before
+`InstallState.beforeApplicationOnCreate` so startup providers and `Application.onCreate` see GMS
+in both live launches and `--instrument` runs.
+
+- **Scope & limits:** implements `FusedLocationProviderClient.getLastLocation()`, `getCurrentLocation()` and
+  `requestLocationUpdates()` with a `LocationCallback` or a `LocationListener`, backed by `LocationSim`. A request gets the
+  fix there is at once and then each one `LocationSim` sends, a second apart or as `location` sets it (`setMaxUpdates` counts
+  them), whatever interval, smallest distance or batching it asked for. `setDurationMillis` ends a request: at the first fix
+  after it, on the device clock. The client's `getCurrentLocation()` (without the newer service features it falls back to
+  an update request whose listener id starts `GetCurrentLocation@`, without `setMaxUpdates`, and forgets its listener
+  without telling the service) is answered once and not kept: with the fix there is, or else at once with null
+  (`ILocationCallback` transaction 3), without waiting out its duration as a device may. No updates to a `PendingIntent` (the task
+  fails and a log line says so), `LocationAvailability`, settings check or geofences. With only `ACCESS_COARSE_LOCATION`,
+  coordinates are coarsened to a ~2000 m grid (accuracy `>= 2000 m`, latitude clamped to
+  `[-90, 90]`, longitude wrapped to `[-180, 180]`, fine-only fields stripped).
+- **Verification:** `scripts/fused-location-pilot-check.sh` is a manual source-checkout check
+  (not wired into `ci-smoke.sh`, since the Docker image does not stage `work/experimental/`). It
+  verifies out-of-JAR packaging, disabled zero-classload baseline, fine/coarse-only/date-line/
+  revoked/cleared/fresh-launch cases, location updates, `getCurrentLocation()` with and without a fix (and, by a class
+  histogram, that none is kept), `setDurationMillis`, and an `--instrument` journey (`FusedLocationInstrumentTest`).
+
+## Local service plugins
+
+The [two client traces](external-service-trace-note.md) share package discovery and lazy service binding.
+`ServicePlugins` exposes those through `dev.apksim.plugin.PluginContext`. The two existing pilot flags
+still use their own implementations. Plugins use ordinary `ExternalBinders.register`, with no reconnection
+of unfinished binds across tests. A client keeping its service in a static across tests needs separate work.
+
+`Main` checks the selected JARs' descriptors before app code. `TestActivities` installs them at the same
+point as the pilots, skipping the runner probe. Each JAR gets its own loader with the platform loader as
+parent. Android and API types come from the runtime. `SimRunner.resetState` clears bindings, then closes
+plugins and their loaders in reverse order. `Standby.onHalt` covers the process exit paths that skip JVM
+shutdown hooks. Trusted plugins must stop their own work and avoid putting state in shared classes.
+
+`scripts/build.sh` writes the three API interfaces to `work/plugin-api.jar` for plugin authors. See the
+[example](../../examples/service-plugin/) for the format, build and `scripts/service-plugin-check.sh`.

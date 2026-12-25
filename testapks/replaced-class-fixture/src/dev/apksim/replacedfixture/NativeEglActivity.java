@@ -31,6 +31,11 @@ public final class NativeEglActivity extends Activity implements SurfaceHolder.C
     drawn = true;
     String result = render(holder.getSurface());
     if (!"ok".equals(result)) throw new AssertionError(result);
+    // The window keeps its last frame for the next vsync even after EGL teardown.
+    view.postOnAnimation(this::checkFrame);
+  }
+
+  private void checkFrame() {
     Bitmap pixels = Bitmap.createBitmap(1, view.getHeight(), Bitmap.Config.ARGB_8888);
     try {
       Canvas canvas = new Canvas(pixels);
@@ -45,7 +50,7 @@ public final class NativeEglActivity extends Activity implements SurfaceHolder.C
       pixels.recycle();
     }
     Say.line("native EGL presented an ES3 frame to the view");
-    view.postOnAnimation(() -> view.postOnAnimation(this::finishAndRemoveTask));
+    view.postOnAnimation(this::finishAndRemoveTask);
   }
 
   private static native String render(Surface surface);

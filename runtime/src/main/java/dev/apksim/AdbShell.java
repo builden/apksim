@@ -68,6 +68,17 @@ final class AdbShell {
   private InputStream keys;
   /** Whether the client closed the stream, for commands that wait (`am instrument -w`). */
   private final java.util.function.BooleanSupplier gone;
+  /** The adb stream this shell answers, or null (a tab's shell, the app's own process). */
+  private AdbServer.Stream stream;
+  /** The command being run: its line, its place in it, and whether its output goes to a file. */
+  private String line;
+  private int index;
+  private boolean redirected;
+  /** The file the command's output goes to, or null. */
+  private java.nio.channels.FileChannel file;
+  private Path filePath;
+  /** Set for a `logcat` the last instance began (Updates): only what is logged from this process's start on. */
+  private boolean goingOn;
 
   AdbShell(OutputStream out) {
     this(out, InputStream.nullInputStream(), () -> false);
@@ -81,13 +92,37 @@ final class AdbShell {
 
   // ---------------------------------------------------------------- entry points
 
+  AdbShell on(AdbServer.Stream stream) {
+    this.stream = stream;
+    return this;
+  }
+
   /** Runs one command line, as `adb shell CMD` does. */
   int run(String line) throws Exception {
+    return run(line, 0);
+  }
+
+  /** {@link #run(String)}, or the rest of the line the last instance began when [at] is not null (Updates). */
+  int run(String line, AdbServer.At at) throws Exception {
+    if (at == null) return run(line, 0);
+    cwd = at.cwd();
+    goingOn = at.answer() == null;
+    return run(at.line(), at.index());
+  }
+
+  private int run(String line, int from) throws Exception {
     int status = 0;
-    for (Command c : parse(line)) {
+    List<Command> commands = parse(line);
+    for (int i = from; i < commands.size(); i++, goingOn = false) {
+      Command c = commands.get(i);
+      this.line = line;
+      index = i;
+      redirected = c.redirect != null;
+      file = null;
+      if (stream != null) stream.at = null;
       if (c.after.equals("&&") && status != 0 || c.after.equals("||") && status == 0) continue;
       if (c.args.isEmpty()) continue;
-      if (c.args.contains("|")) {
+      if (c.piped) {
         print("apksim shell: pipes are not supported; pipe on the Mac instead (adb shell CMD | grep ...)\n");
         status = 1;
         continue;
@@ -102,8 +137,10 @@ final class AdbShell {
           status = 1;
           continue;
         } else {
-          out = Files.newOutputStream(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
-              c.append ? StandardOpenOption.APPEND : StandardOpenOption.TRUNCATE_EXISTING);
+          filePath = p;
+          file = java.nio.channels.FileChannel.open(p, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+              c.append || goingOn ? StandardOpenOption.APPEND : StandardOpenOption.TRUNCATE_EXISTING);
+          out = java.nio.channels.Channels.newOutputStream(file);
         }
       }
       try {
@@ -163,7 +200,7 @@ final class AdbShell {
     cmds.removeIf(c -> c.args.isEmpty() && c.redirect == null);
     String why;
     if (cmds.isEmpty()) why = "empty command";
-    else if (cmds.size() > 1 || cmds.get(0).redirect != null || cmds.get(0).args.contains("|")) {
+    else if (cmds.size() > 1 || cmds.get(0).redirect != null || cmds.get(0).piped) {
       why = "one command, without ; && || | or >";
     } else why = TabShell.refusal(cmds.get(0).args, pkg());
     if (why != null) {
@@ -225,7 +262,7 @@ final class AdbShell {
   }
 
   /** `adb shell` with no command: a prompt that echoes, as a terminal would, since the client sends raw keys. */
-  void interactive(InputStream in) throws Exception {
+  void interactive(InputStream in, AdbServer.At at) throws Exception {
     interactive = true;
     keys = in;
     OutputStream terminal = out;
@@ -237,7 +274,13 @@ final class AdbShell {
       }
     };
     StringBuilder line = new StringBuilder();
-    prompt();
+    if (at != null && at.line() == null) {
+      cwd = at.cwd();  // the last instance's shell, waiting at the prompt it printed
+      stream.at = at;
+    } else {
+      if (at != null) run(at.line(), at);
+      prompt();
+    }
     int b;
     while ((b = in.read()) != -1) {
       if (b == '\r' || b == '\n') {
@@ -276,6 +319,7 @@ final class AdbShell {
   private void prompt() throws IOException {
     print("apksim:" + cwd + " # ");
     out.flush();
+    stream.at = new AdbServer.At(null, 0, cwd, null);
   }
 
   // ---------------------------------------------------------------- parsing
@@ -285,6 +329,7 @@ final class AdbShell {
     String after = ";";  // the operator before this command
     String redirect;
     boolean append;
+    boolean piped;  // an unquoted | is among the words
   }
 
   /** Splits a line into commands at unquoted ; & && ||, with '' "" and \ quoting, and > / >> redirections. */
@@ -292,6 +337,7 @@ final class AdbShell {
     List<Command> cmds = new ArrayList<>();
     Command c = new Command();
     StringBuilder word = null;
+    boolean quoted = false;  // some of the word was: a quoted | is an argument
     boolean redirectNext = false;
     boolean discardNext = false;  // the target of 2>
     for (int i = 0; i <= line.length(); i++) {
@@ -311,6 +357,8 @@ final class AdbShell {
           if (discardNext) discardNext = false;
           else if (redirectNext) c.redirect = w;
           else c.args.add(w);
+          if (!quoted && w.equals("|")) c.piped = true;
+          quoted = false;
           redirectNext = false;
           word = null;
         }
@@ -340,6 +388,7 @@ final class AdbShell {
         continue;
       }
       if (word == null) word = new StringBuilder();
+      if (ch == '\'' || ch == '"' || ch == '\\') quoted = true;
       if (ch == '\'') {
         int close = line.indexOf('\'', i + 1);
         if (close < 0) close = line.length();
@@ -486,7 +535,7 @@ final class AdbShell {
         }
       }
       case "pidof" -> {
-        if (args.contains(pkg())) {
+        if (args.contains(pkg()) && !stopped()) {
           print(ProcessHandle.current().pid() + "\n");
           return 0;
         }
@@ -494,6 +543,7 @@ final class AdbShell {
       }
       case "ps" -> {
         print("USER            PID   PPID     VSZ    RSS WCHAN            ADDR S NAME\n");
+        if (stopped()) return 0;
         long rss = Runtime.getRuntime().totalMemory() >> 10;
         print(String.format("u0_a100      %6d      1       0 %6d 0                   0 S %s%n", ProcessHandle.current().pid(), rss, pkg()));
         return 0;
@@ -694,17 +744,8 @@ final class AdbShell {
 
   private int key(String k) throws Exception {
     String name = k.toUpperCase(Locale.ROOT);
-    // A key code (`input keyevent 66`), as adb tools send them, by its name: the control command takes names, and
-    // KeyEvent.keyCodeToString has no native table here (it answers the number).
-    if (name.matches("\\d+")) {
-      int code = Integer.parseInt(name);
-      for (java.lang.reflect.Field f : KeyEvent.class.getFields()) {
-        if (f.getType() == int.class && f.getName().startsWith("KEYCODE_") && f.getInt(null) == code) {
-          name = f.getName();
-          break;
-        }
-      }
-    }
+    // A key code (`input keyevent 66`), as adb tools send them, by its name: the control command takes names.
+    if (name.matches("\\d+")) name = KeyEvent.keyCodeToString(Integer.parseInt(name));
     if (name.startsWith("KEYCODE_")) name = name.substring(8);
     // KEYCODE_0..9 (codes 7..16) are the digit keys, not key codes 0..9 nor Back and Home below.
     if (name.matches("\\d")) return reply(control("key", name), false);
@@ -713,7 +754,8 @@ final class AdbShell {
         return reply(control("back"), false);
       }
       case "HOME" -> {
-        return reply(control("home"), false);
+        String r = control("home");
+        return reply(r.equals("no activity") ? "ok" : r, false);  // the home screen shows already
       }
       case "SLEEP" -> {
         return reply(quiet(control("lock")), false);
@@ -772,8 +814,48 @@ final class AdbShell {
   private static final Map<Integer, Path> SESSIONS = new ConcurrentHashMap<>();
   private static final AtomicInteger SESSION_IDS = new AtomicInteger(1000);
 
-  /** The sessions made with -g (`adb install -g`). */
-  private static final java.util.Set<Integer> GRANTING = java.util.concurrent.ConcurrentHashMap.newKeySet();
+  /** What each was made with (`-g`, `-d`, `-p PKG`). */
+  private static final Map<Integer, List<String>> SESSION_OPTIONS = new ConcurrentHashMap<>();
+  /** This command's own copy of the APKs, or null: deleted here when the install restarts the process. */
+  private Path received;
+
+  /**
+   * Installs a package's APKs with pm's options [a], and returns pm's answer. Another build of the running app restarts
+   * the instance (Updates), which answers for this one and goes on with the command line after it.
+   */
+  private String install(List<Path> apks, List<String> a) throws Exception {
+    String r = Packages.install(apks, a.contains("-p"), stream != null && Updates.startsOver());
+    if (r != null) return r;
+    if (stream == null) return Updates.failure("only adb puts another build in place, not a shell in the app or a page");
+    return restart("Success\n", leaving -> Updates.install(apks, a, leaving));
+  }
+
+  private interface Restart {
+    String by(java.util.concurrent.Callable<?> leaving) throws Exception;
+  }
+
+  /** Restarts the instance by [how], whose next one prints [answer] and goes on with the command line. Returns why it failed. */
+  private String restart(String answer, Restart how) throws Exception {
+    boolean told = redirected;
+    long before = file == null ? 0 : file.size();
+    String failure = how.by(() -> {
+      if (told) print(answer);  // into its file, which this process has open
+      out.flush();
+      if (received != null) Storage.deleteTree(received);
+      boolean last = index + 1 >= parse(line).size();
+      stream.at = new AdbServer.At(last ? "" : line, index + 1, cwd, told ? "" : answer);
+      return null;
+    });
+    stream.at = null;
+    if (file != null) {
+      // No restart: the answer is not true. Opened again, as /data/local/tmp may have been copied away and back (Updates.move).
+      out.close();
+      file = java.nio.channels.FileChannel.open(filePath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+      file.truncate(before).position(file.size());
+      out = java.nio.channels.Channels.newOutputStream(file);
+    }
+    return failure;
+  }
 
   /** -g, alone or as adb passes it on: `pm install -r -t -g`. */
   private static boolean grantsAll(List<String> args) {
@@ -851,6 +933,7 @@ final class AdbShell {
         Parsed p = intent(a.subList(1, a.size()));
         if (p == null) return 1;
         Intent in = p.intent;
+        Updates.stopAsked = false;
         print("Starting: " + describe(in) + "\n");
         long t0 = System.nanoTime();
         String r;
@@ -877,6 +960,7 @@ final class AdbShell {
         Parsed p = intent(a.subList(1, a.size()));
         if (p == null) return 1;
         Intent in = p.intent;
+        Updates.stopAsked = false;
         print("Starting service: " + describe(in) + "\n");
         ComponentName c = onMain(() -> app().startService(in));
         if (c == null) {
@@ -928,12 +1012,32 @@ final class AdbShell {
         return 0;
       }
       case "instrument" -> {
+        Updates.stopAsked = false;
         return instrument(a.subList(1, a.size()));
       }
       case "force-stop", "kill", "kill-all", "stop-app" -> {
-        // The app is this process, so stopping it would end the device too.
-        print("apksim: " + op + " is not supported: the app is this process (quit it with `adb shell apksim quit`)\n");
-        return 0;
+        // Another package is stopped, without a word, as on a device, where `kill` ends only what is in the background and
+        // an instrumentation is not. The app is this process and the device too: a new one without an activity takes over.
+        boolean app = a.contains(pkg());
+        if (!op.equals("kill-all") && a.size() > 1 && !app) {
+          if (!op.equals("kill")) LiveInstrumentation.kill(a.get(a.size() - 1));
+          return 0;
+        }
+        boolean stop = op.equals("force-stop") && app;
+        if (stop && stopped()) return 0;
+        // Maestro's driver runs in this process and would end with it, and a status fails its stopApp: told, and left alone.
+        boolean maestro = LiveInstrumentation.running(Packages.MAESTRO_TEST) != null;
+        String why = !stop ? null : maestro ? "Maestro's driver runs in it" : stream == null ? "only adb restarts it" : Updates.cannotStop();
+        if (stop && why == null) {
+          // On a device these run on, in processes of their own. Ended here, their clients hear of it at once.
+          for (Packages.Installed p : Packages.all()) LiveInstrumentation.kill(p.pkg());
+          why = "could not restart: " + restart("", Updates::stop);
+        }
+        if (stop) Updates.stopAsked = true;
+        print("apksim: " + op + " is not supported" + (why == null ? "" : " here (" + why + ")")
+            + ": the app is this process (quit it with `adb shell apksim quit`"
+            + (stream != null && Updates.startsOver() ? "; installing it now starts it over" : "") + ")\n");
+        return stop && !maestro ? 1 : 0;
       }
       case "get-current-user" -> {
         print("0\n");
@@ -944,6 +1048,11 @@ final class AdbShell {
         return 1;
       }
     }
+  }
+
+  /** Whether the app was force-stopped and nothing has started it since: a device has no process of it. */
+  private static boolean stopped() throws InterruptedException {
+    return Updates.stopAsked && control("stack").equals("none");
   }
 
   /**
@@ -983,27 +1092,37 @@ final class AdbShell {
   /** Starts an activity of the app (bringing it back from home or lock first), as `am start` does. */
   private String start(Intent in) throws Exception {
     String pkg = pkg();
-    if (in.getComponent() != null && !in.getComponent().getPackageName().equals(pkg)) {
-      return "Error: Activity class {" + in.getComponent().flattenToShortString() + "} does not exist.";
-    }
+    // As a device says it, for a class the app lacks (below) too.
+    String missing = in.getComponent() == null ? null
+        : "Error type 3\nError: Activity class " + in.getComponent().toShortString() + " does not exist.";
+    if (missing != null && !in.getComponent().getPackageName().equals(pkg)) return missing;
     if (in.getComponent() == null && in.getPackage() == null) in.setPackage(pkg);
     ResolveInfo ri = onMain(() -> app().getPackageManager().resolveActivity(in, 0));
-    if (ri == null || ri.activityInfo == null) return "Error: Activity not started, unable to resolve " + describe(in);
+    if (ri == null || ri.activityInfo == null) {
+      return missing != null ? missing : "Error: Activity not started, unable to resolve " + describe(in);
+    }
     control("resume");
     String target = ri.activityInfo.packageName + "/" + ri.activityInfo.name;
     // (An alias counts as its targetActivity, as a device's ActivityRecord.mActivityComponent does.)
-    if (AppInfo.activityClass(ri.activityInfo.name).equals(control("activity")) && in.getData() == null && in.getExtras() == null
+    String cls = AppInfo.activityClass(ri.activityInfo.name), top = control("activity");
+    if (cls.equals(top) && in.getData() == null && in.getExtras() == null
         && (in.getFlags() & ~Intent.FLAG_ACTIVITY_NEW_TASK) == 0) {
       // As on a device, launching what is already running brings it to the front instead of stacking a copy.
       print("Warning: Activity not started, its current task has been brought to the front\n");
       return target;
     }
     in.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-    onMain(() -> {
+    // As Host.deliverToRunning, which starts it: a singleTop activity that is on top gets the intent.
+    boolean delivered = cls.equals(top) && (ri.activityInfo.launchMode == android.content.pm.ActivityInfo.LAUNCH_SINGLE_TOP
+        || (in.getFlags() & Intent.FLAG_ACTIVITY_SINGLE_TOP) != 0);
+    boolean front = onMain(() -> {
       app().startActivity(in);
-      return null;
+      return !delivered && !TestActivities.testRun() && AppTasks.bringsToFront(in, cls, ri.activityInfo);
     });
-    return target;
+    if (!front) return target;
+    // The task stays as it is, and the intent's extras are lost.
+    print("Warning: Activity not started, its current task has been brought to the front\n");
+    return ri.activityInfo.packageName + "/" + top;
   }
 
   private static final class Parsed {
@@ -1018,12 +1137,13 @@ final class AdbShell {
     }
   }
 
-  /** am's intent arguments: -a -d -t -c -n -p -f, --es/--ez/--ei/--el/--ef/--eu/--esn extras, a few flags, a trailing URI or package. */
+  /** am's intent arguments: -a -d -t -c -n -p -f, --es/--ez/--ei/--el/--ef/--eu/--esn extras, a few flags, a trailing URI, component or package. */
   private Parsed intent(List<String> a) throws IOException {
     Parsed p = new Parsed();
     Intent in = p.intent;
     String data = null;
     String type = null;
+    boolean launcher = false;
     for (int i = 0; i < a.size(); i++) {
       String o = a.get(i);
       String v = i + 1 < a.size() ? a.get(i + 1) : null;
@@ -1120,8 +1240,17 @@ final class AdbShell {
             } else if (o.contains(":")) {
               data = o;
             } else {
-              in.setPackage(o);
-              p.other = true;
+              // A component (flutter run's `am start ... PKG/PKG.MainActivity`) or a package, to launch as its icon does,
+              // but for what the options name (Intent.parseCommandArgs).
+              if (o.contains("/")) {
+                ComponentName c = ComponentName.unflattenFromString(o);
+                if (c == null) throw new IllegalArgumentException("Bad component name: " + o);
+                in.setComponent(c);
+              } else {
+                in.setPackage(o);
+                p.other = true;
+              }
+              launcher = true;
             }
           }
         }
@@ -1129,6 +1258,10 @@ final class AdbShell {
         print("Error: bad argument for " + o + ": " + e.getMessage() + "\n");
         return null;
       }
+    }
+    if (launcher && in.getAction() == null) {
+      in.setAction(Intent.ACTION_MAIN);
+      if (in.getCategories() == null) in.addCategory(Intent.CATEGORY_LAUNCHER);
     }
     if (data != null && type != null) in.setDataAndType(Uri.parse(data), type);
     else if (data != null) in.setData(Uri.parse(data));
@@ -1222,6 +1355,7 @@ final class AdbShell {
         if (size >= 0) {
           file = Files.createTempFile("adb-install", ".apk");
           temp = true;
+          received = file;
           receive(file, size);
         } else {
           file = path == null ? null : Paths.host(path, cwd);
@@ -1231,7 +1365,7 @@ final class AdbShell {
           }
         }
         try {
-          String r = Packages.install(file);
+          String r = install(List.of(file), a);
           if (grant && r.equals("Success")) grantRuntime(file);
           print(r + "\n");
           return r.equals("Success") ? 0 : 1;
@@ -1243,7 +1377,7 @@ final class AdbShell {
         int id = SESSION_IDS.incrementAndGet();
         Path dir = Files.createTempDirectory("adb-session");
         SESSIONS.put(id, dir);
-        if (grantsAll(a)) GRANTING.add(id);
+        SESSION_OPTIONS.put(id, List.copyOf(a));
         print("Success: created install session [" + id + "]\n");
         return 0;
       }
@@ -1284,8 +1418,10 @@ final class AdbShell {
         }
         try (Stream<Path> files = Files.list(dir)) {
           List<Path> apks = files.sorted().toList();
-          String r = apks.size() == 1 ? Packages.install(apks.get(0)) : Packages.installSplits(apks);
-          if (GRANTING.remove(Integer.valueOf(a.get(1))) && r.equals("Success")) grantRuntime(apks.get(0));
+          List<String> options = SESSION_OPTIONS.remove(Integer.valueOf(a.get(1)));
+          received = dir;
+          String r = install(apks, options);
+          if (grantsAll(options) && r.equals("Success")) grantRuntime(apks.get(0));
           print(r + "\n");
           return r.equals("Success") ? 0 : 1;
         } finally {
@@ -1296,7 +1432,7 @@ final class AdbShell {
         Path dir = a.size() > 1 ? SESSIONS.remove(Integer.parseInt(a.get(1))) : null;
         if (dir != null) {
           Storage.deleteTree(dir);
-          GRANTING.remove(Integer.valueOf(a.get(1)));
+          SESSION_OPTIONS.remove(Integer.valueOf(a.get(1)));
         }
         print("Success\n");
         return 0;
@@ -1312,6 +1448,7 @@ final class AdbShell {
           return 1;
         }
         boolean removed = Packages.uninstall(which);
+        if (removed) AppLinks.forget(which);
         print(removed ? "Success\n" : "Failure [DELETE_FAILED_INTERNAL_ERROR]\n");
         return removed ? 0 : 1;
       }
@@ -1337,10 +1474,10 @@ final class AdbShell {
           // An intent (-a ACTION, -d URI, -c CATEGORY): what the package manager resolves for it, the stand-in browser
           // included (issue 236). A browser's filter needs BROWSABLE, which `am start` adds for a web link.
           Intent q = parsed.intent;
-          // A package restriction (-p PKG, or a trailing PKG) keeps its meaning: none but the app's own package can
-          // match, and the app's is searched alone.
+          // A package restriction (-p PKG, or a trailing PKG) keeps its meaning: none but the app's own package and the
+          // stand-in browser's can match, and that one is searched alone.
           String only = q.getPackage();
-          if (only != null && !only.equals(pkg)) {
+          if (only != null && !only.equals(pkg) && !only.equals(InstallState.BROWSER)) {
             print("No activity found\n");
             return 1;
           }
@@ -1386,10 +1523,15 @@ final class AdbShell {
           }
         }
         if (apks.isEmpty()) return usage("pm install-multiple APK...");
-        String r = apks.size() == 1 ? Packages.install(apks.get(0)) : Packages.installSplits(apks);
+        String r = install(apks, a);
         if (grantsAll(a) && r.equals("Success")) grantRuntime(apks.get(0));
         print(r + "\n");
         return r.equals("Success") ? 0 : 1;
+      }
+      case "get-app-links", "set-app-links", "set-app-links-user-selection", "set-app-links-allowed", "reset-app-links" -> {
+        AppLinks.Result r = onMain(() -> AppLinks.command(a));
+        print(r.output());
+        return r.status();
       }
       default -> {
         print("Unknown command: " + a.get(0) + "\n");
@@ -1581,6 +1723,7 @@ final class AdbShell {
       print("** No activities found to run, monkey aborted.\n");
       return 1;
     }
+    Updates.stopAsked = false;
     String r = start(in);
     if (r.startsWith("Error")) {
       print(r + "\n");
@@ -1638,8 +1781,9 @@ final class AdbShell {
         print(onMain(() -> {
           android.bluetooth.BluetoothAdapter ad = android.bluetooth.BluetoothAdapter.getDefaultAdapter();
           if (ad == null) return "Bluetooth Status\n  enabled: false\n  state: none (no android.hardware.bluetooth)\n";
-          return "Bluetooth Status\n  enabled: " + ad.isEnabled() + "\n  state: " + Bluetooth.stateName(ad.getState())
-              .substring("STATE_".length()) + "\n  address: " + ad.getAddress() + "\n  name: " + ad.getName() + "\n";
+          return PermissionGuards.withoutBluetoothCheck(() ->
+              "Bluetooth Status\n  enabled: " + ad.isEnabled() + "\n  state: " + Bluetooth.stateName(ad.getState())
+                  .substring("STATE_".length()) + "\n  address: " + ad.getAddress() + "\n  name: " + ad.getName() + "\n");
         }));
         return 0;
       }
@@ -1732,6 +1876,11 @@ final class AdbShell {
         return 1;
       }
     }
+    if (goingOn) {
+      tail = -1;
+      sinceNanos = Long.MIN_VALUE;
+    }
+    if (!dump && stream != null) stream.at = new AdbServer.At(line, index, cwd, null);
     long pid = AdbLog.pid();
     int uid = appUid();
     long from = tail >= 0 ? Math.max(0, AdbLog.next() - tail) : 0;
@@ -2266,6 +2415,9 @@ final class AdbShell {
       else if (!o.startsWith("-")) file = o;
     }
     if (!TestActivities.testRun() && !Looper.getMainLooper().isCurrentThread()) ShadowSimUiAutomation.liveSettle(1000);
+    if (!Looper.getMainLooper().isCurrentThread()) {
+      while (onMain(() -> LateTrees.waking(Host.rootViews()))) Thread.sleep(10);
+    }
     boolean c = compressed;
     boolean w = windows;
     String xml = onMain(() -> UiDump.xml(c, w));
@@ -2480,13 +2632,19 @@ final class AdbShell {
         return Thermal.command(a);
       }
       case "touchmode" -> {
-        return TouchMode.command(a);  // until the next test's setup
+        return TouchMode.command(a);  // carries over to later tests in the process, as on a device
       }
       case "fold" -> {
         return Fold.testRunCommand(a);  // until the next test's setup
       }
       case "sensor" -> {
         return Sensors.command(a);  // until the next test's setup
+      }
+      case "whs" -> {
+        return Device.current().watch() ? dev.apksim.wear.HealthServices.command(a) : "error: whs: the device is not a watch";
+      }
+      case "watch" -> {
+        return dev.apksim.wear.WatchState.command(a);  // until the next test's setup
       }
       case "compat" -> {
         return CompatTable.report(a.length > 1 && a[1].equals("all"));
@@ -2500,6 +2658,9 @@ final class AdbShell {
       case "camera" -> {
         return Cameras.command(a);  // until the next test's setup
       }
+      case "mic" -> {
+        return Microphone.command(a);  // until the next test's setup
+      }
       case "permission" -> {
         // `pm grant|revoke PKG NAME` in a test run: Robolectric's granted set, which the next test's setup resets.
         if (a.length < 3 || !a[1].matches("grant|revoke")) return "error: permission grant|revoke NAME... in a test run";
@@ -2511,6 +2672,7 @@ final class AdbShell {
             org.robolectric.Shadows.shadowOf(app()).denyPermissions(p);
           }
         }
+        if (a[1].equals("revoke")) SystemFeatures.permissionLost();
         return "ok";
       }
       default -> {

@@ -7,6 +7,7 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.Enumeration;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -16,15 +17,9 @@ import org.robolectric.RuntimeEnvironment;
 final class ElfLoader {
   private static final String ABI_DIR = "lib/" + HostOs.apkAbi() + "/";
   private static Path libDir;
+  private static final StackWalker CALLER = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
 
   private ElfLoader() {}
-
-  // Called by the JNI bridges. ART looks up loaded types by descriptor, so native callers also
-  // pass slashed names and array descriptors. Leave a custom loader's dispatch and arguments alone.
-  private static Class<?> loadFromNative(ClassLoader loader, String name) throws ClassNotFoundException {
-    Class<?> translated = findSlashedFromNative(loader, name);
-    return translated != null ? translated : loader.loadClass(name);
-  }
 
   // The JNI findClass call goes to its original method if we don't translate the argument.
   private static Class<?> findSlashedFromNative(ClassLoader loader, String name) throws ClassNotFoundException {
@@ -33,13 +28,47 @@ final class ElfLoader {
         ? Class.forName(name.replace('/', '.'), false, ElfLoader.class.getClassLoader()) : null;
   }
 
-  // FindClass in the JNI_OnLoad of a library loaded for a class loader the app made: by JNI name, in that loader.
-  private static Class<?> findFromNative(ClassLoader loader, String name) throws ClassNotFoundException {
-    return Class.forName(name.replace('/', '.'), false, loader);
+  /**
+   * JNI's FindClass for all but java/... names (native/jniclasses.h), as ART has it: the class, not initialized, from the
+   * loader of the class whose native method calls. While a library's JNI_OnLoad runs that method is nativeOnLoad, and
+   * {@code onLoad} the loader the library is loaded for; it is ignored for a native method JNI_OnLoad's Java code calls,
+   * and null at any other time. A thread the library attached runs no Java method and gets the app's loader, as from
+   * HotSpot (ART: the system's, which has none of the app). Null, for HotSpot's FindClass, when a class of the boot loader
+   * calls (nearly all of the JDK's natives) and when there is no such class: HotSpot's then throws what native code gets.
+   */
+  private static Class<?> findFromNative(ClassLoader onLoad, String name) {
+    Class<?> caller;
+    try {
+      caller = CALLER.getCallerClass();
+    } catch (IllegalCallerException e) {
+      caller = ElfLoader.class;
+    }
+    ClassLoader loader = caller == ElfLoader.class && onLoad != null ? onLoad : caller.getClassLoader();
+    try {
+      return loader == null ? null : Class.forName(name.replace('/', '.'), false, loader);
+    } catch (Throwable e) {  // caught here: an ExceptionClear in native code would also drop one the caller had pending
+      return null;
+    }
   }
 
   /** The folder the APK's libraries were extracted to, once per process. */
   private static Path filesDir;
+
+  private static Path apkLibraryDir() {
+    return Path.of(System.getProperty("apksim.cache"), "lib");
+  }
+
+  static void extractAhead() {
+    if (Files.exists(apkLibraryDir().resolve(EXTRACTED))) return;
+    Timing.detail("native-extract-ahead");
+    Thread.ofPlatform().daemon().name("apksim-native-ahead").start(() -> {
+      try {
+        libraryDir();
+      } catch (IOException ignored) {
+        // Package parsing retries extraction and reports any remaining error.
+      }
+    });
+  }
 
   /**
    * The app's native library folder, its libraries extracted into it now: ApplicationInfo.nativeLibraryDir
@@ -49,7 +78,7 @@ final class ElfLoader {
    */
   static synchronized Path libraryDir() throws IOException {
     if (filesDir != null) return filesDir;
-    Path dir = Path.of(System.getProperty("apksim.cache"), "lib");
+    Path dir = apkLibraryDir();
     // The cache folder is named for the APK's (or the set's) contents (ApkCache.key: its central directory, every
     // entry's CRC), so once a launch has extracted every library the marker says the folder is complete: a launch then
     // costs one stat, not opening the APK (2-4 ms on the main thread of the test app's cold launch).
@@ -59,7 +88,160 @@ final class ElfLoader {
   }
 
   private static final String EXTRACTED = ".extracted";
+  private static final String SYSLIB_READY = ".ready.v2";
+  private static final java.util.Set<String> IMPLEMENTED_SYSTEM_LIBS = java.util.Set.of(
+      "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+      "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so",
+      "libjnigraphics.so", "libz.so", "libstdc++.so", "libnativewindow.so", "libnativehelper.so");
+  private static final java.util.List<String> SYSTEM_LIBS = java.util.List.of(
+      "libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so",
+      "libEGL.so", "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so",
+      "libOpenSLES.so", "libjnigraphics.so", "libz.so", "libstdc++.so",
+      "libmediandk.so", "libaaudio.so", "libnativewindow.so", "libnativehelper.so",
+      "libvulkan.so", "libOpenMAXAL.so", "libamidi.so", "libbinder_ndk.so",
+      "libcamera2ndk.so", "libicu.so", "libneuralnetworks.so", "libsync.so");
+  private static Path syslib;
   private static boolean reextracted;
+
+  /**
+   * Minimal 64-bit ET_DYN ELF placeholders for implemented NDK system libraries, appended to {@code java.library.path}
+   * so loaders walking {@code DexPathList.systemNativeLibraryDirectories} find regular ELF files with zero DT_NEEDED
+   * entries, while {@code dlopen}, {@code System.load} and {@code System.loadLibrary} resolve them to the bionic shim.
+   */
+  static synchronized Path syslibDir() {
+    if (syslib != null) return syslib;
+    String abi = HostOs.apkAbi();
+    String cacheRoot = BeamSandbox.ON ? null : System.getProperty("apksim.cacheRoot");
+    if (cacheRoot != null) {
+      try {
+        syslib = ensureSyslib(Path.of(cacheRoot, "syslib-" + abi), abi);
+        return syslib;
+      } catch (IOException ignored) {
+        // Read-only cache folder: fall back to this process's scratch directory.
+      }
+    }
+    try {
+      syslib = ensureSyslib(Storage.scratch().resolve("syslib-" + abi), abi);
+      return syslib;
+    } catch (IOException e) {
+      return null;
+    }
+  }
+
+  static void installSystemLibraryPath() {
+    Path dir = syslibDir();
+    if (dir == null) return;
+    String target = dir.toString();
+    String cur = System.getProperty("java.library.path", "");
+    java.util.List<String> kept = new java.util.ArrayList<>();
+    // Place placeholders ahead of host directories so Linux's own libz.so/libc.so are not found first.
+    kept.add(target);
+    for (String entry : cur.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+      // HotSpot's default java.library.path ends with ".", which resolves to the checkout root and makes loaders
+      // checking startsWith(systemDir) treat work/cache/<apk>/lib/* as system libraries.
+      if (entry.isEmpty() || ".".equals(entry) || target.equals(entry)) continue;
+      kept.add(entry);
+    }
+    String joined = String.join(java.io.File.pathSeparator, kept);
+    if (!joined.equals(cur)) System.setProperty("java.library.path", joined);
+  }
+
+  static boolean inSyslibDir(Path file) {
+    Path dir = syslibDir();
+    Path parent = file == null ? null : file.getParent();
+    if (dir == null || parent == null) return false;
+    if (parent.equals(dir)) return true;
+    try {
+      return Files.isDirectory(parent) && Files.isSameFile(parent, dir);
+    } catch (IOException e) {
+      return false;
+    }
+  }
+
+  /** Whether {@code file} lies in apksim's placeholder directory or an Android system library folder. */
+  static boolean isSystemLibPath(Path file) {
+    if (file == null) return false;
+    if (inSyslibDir(file)) return true;
+    String s = file.toString();
+    return s.startsWith("/system/lib/") || s.startsWith("/system/lib64/")
+        || s.startsWith("/vendor/lib/") || s.startsWith("/vendor/lib64/")
+        || s.startsWith("/apex/");
+  }
+
+  private static Path ensureSyslib(Path dir, String abi) throws IOException {
+    if (Files.exists(dir.resolve(SYSLIB_READY))) return dir;
+    Files.createDirectories(dir);
+    short machine = (short) ("x86_64".equals(abi) ? 62 : 183);
+    String tag = Storage.tmpTag();
+    for (String name : SYSTEM_LIBS) {
+      Path out = dir.resolve(name);
+      if (Files.isRegularFile(out)) continue;
+      Path tmp = dir.resolve(name + tag);
+      Files.write(tmp, systemStubElf(name, machine));
+      Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+    Path readyTmp = dir.resolve(SYSLIB_READY + tag);
+    Files.writeString(readyTmp, "");
+    Files.move(readyTmp, dir.resolve(SYSLIB_READY), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    return dir;
+  }
+
+  private static byte[] systemStubElf(String soName, short machine) {
+    byte[] soname = soName.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    byte[] shstr = "\0.dynamic\0.dynstr\0.shstrtab\0".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    int dynstrSize = 1 + soname.length + 1;
+    byte[] b = new byte[560];
+    java.nio.ByteBuffer buf = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+    // Elf64_Ehdr (0x00..0x40)
+    b[0] = 0x7f; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
+    b[4] = 2; b[5] = 1; b[6] = 1;
+    buf.putShort(0x10, (short) 3);        // ET_DYN
+    buf.putShort(0x12, machine);
+    buf.putInt(0x14, 1);                  // EV_CURRENT
+    buf.putLong(0x20, 0x40L);             // e_phoff
+    buf.putLong(0x28, 0x130L);            // e_shoff
+    buf.putShort(0x34, (short) 64);       // e_ehsize
+    buf.putShort(0x36, (short) 56);       // e_phentsize
+    buf.putShort(0x38, (short) 2);        // e_phnum
+    buf.putShort(0x3a, (short) 64);       // e_shentsize
+    buf.putShort(0x3c, (short) 4);        // e_shnum
+    buf.putShort(0x3e, (short) 3);        // e_shstrndx
+    // Phdr[0]: PT_LOAD covering the stub file (0x40..0x78)
+    buf.putInt(0x40, 1);                  // PT_LOAD
+    buf.putInt(0x44, 4);                  // PF_R
+    buf.putLong(0x60, b.length);          // p_filesz
+    buf.putLong(0x68, b.length);          // p_memsz
+    buf.putLong(0x70, 0x1000L);           // p_align
+    // Phdr[1]: PT_DYNAMIC (0x78..0xb0)
+    buf.putInt(0x78, 2);                  // PT_DYNAMIC
+    buf.putInt(0x7c, 6);                  // PF_R | PF_W
+    buf.putLong(0x80, 0xb0L);             // p_offset
+    buf.putLong(0x88, 0xb0L);             // p_vaddr
+    buf.putLong(0x90, 0xb0L);             // p_paddr
+    buf.putLong(0x98, 64L);               // p_filesz
+    buf.putLong(0xa0, 64L);               // p_memsz
+    buf.putLong(0xa8, 8L);                // p_align
+    // .dynamic (0xb0..0xf0): DT_STRTAB, DT_STRSZ, DT_SONAME, DT_NULL (no DT_NEEDED)
+    buf.putLong(0xb0, 5L);  buf.putLong(0xb8, 0xf0L);
+    buf.putLong(0xc0, 10L); buf.putLong(0xc8, dynstrSize);
+    buf.putLong(0xd0, 14L); buf.putLong(0xd8, 1L);
+    // .dynstr (0xf0..0x110) and .shstrtab (0x110..0x130)
+    System.arraycopy(soname, 0, b, 0xf1, soname.length);
+    System.arraycopy(shstr, 0, b, 0x110, shstr.length);
+    // Shdr[1]: .dynamic (0x170..0x1b0)
+    buf.putInt(0x170, 1); buf.putInt(0x174, 6); buf.putLong(0x178, 3L);
+    buf.putLong(0x180, 0xb0L); buf.putLong(0x188, 0xb0L); buf.putLong(0x190, 64L);
+    buf.putInt(0x198, 2); buf.putLong(0x1a0, 8L); buf.putLong(0x1a8, 16L);
+    // Shdr[2]: .dynstr (0x1b0..0x1f0)
+    buf.putInt(0x1b0, 10); buf.putInt(0x1b4, 3); buf.putLong(0x1b8, 2L);
+    buf.putLong(0x1c0, 0xf0L); buf.putLong(0x1c8, 0xf0L); buf.putLong(0x1d0, dynstrSize);
+    buf.putLong(0x1e0, 1L);
+    // Shdr[3]: .shstrtab (0x1f0..0x230)
+    buf.putInt(0x1f0, 18); buf.putInt(0x1f4, 3);
+    buf.putLong(0x208, 0x110L); buf.putLong(0x210, shstr.length);
+    buf.putLong(0x220, 1L);
+    return b;
+  }
 
   private static void extractAll(Path dir) throws IOException {
     Files.createDirectories(dir);
@@ -79,11 +261,15 @@ final class ElfLoader {
     System.load(HostOs.runtimeLib("libelfloader").toString());
     nativeSetConstructorProgramName(System.getProperty("apksim.package", "apksim"));
     nativeSetDeviceProperties(SystemFeatures.GLES_VERSION, RuntimeEnvironment.getApiLevel(), DeviceIdentity.release());
+    nativeSetScratch(Storage.scratch().toString());
+    Path sys = syslibDir();
+    if (sys != null) nativeSetSyslibDir(sys.toString());
     if (HostOs.MAC) {
       // Natives follow `network offline` too (native/bionic_net.c). Linux's shim has no network layer of its own.
       nativeSetOffline(dev.apksim.net.Net.offline());
       dev.apksim.net.Net.onOfflineChange(ElfLoader::nativeSetOffline);
     }
+    AdbLog.nativeLog();
     libDir = dir;
     return dir;
   }
@@ -91,10 +277,12 @@ final class ElfLoader {
   /** The APK's libraries for this machine's ABI, into dir (each once: a file whose CRC matches is kept). */
   private static void extract(Path apk, Path dir) throws IOException {
     try (ZipFile zip = new ZipFile(apk.toFile())) {
+      byte[] buffer = null;
       Enumeration<? extends ZipEntry> entries = zip.entries();
       while (entries.hasMoreElements()) {
         ZipEntry e = entries.nextElement();
-        if (!e.getName().startsWith(ABI_DIR) || !e.getName().endsWith(".so")) continue;
+        if (!e.getName().startsWith(ABI_DIR) || !e.getName().endsWith(".so")
+            || e.getName().indexOf('/', ABI_DIR.length()) >= 0) continue;
         Path out = dir.resolve(e.getName().substring(ABI_DIR.length()));
         Path crc = dir.resolve(out.getFileName() + ".crc");
         String want = Long.toHexString(e.getCrc());
@@ -104,8 +292,11 @@ final class ElfLoader {
         // The CRC, not the size, says whether the file is this APK's (a rebuilt library can keep its size).
         String tag = Storage.tmpTag();
         Path tmp = dir.resolve(out.getFileName() + tag);
-        try (InputStream in = zip.getInputStream(e)) {
-          Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+        if (buffer == null) buffer = new byte[128 * 1024];
+        // Fill the buffer before each write even when the inflater returns short reads.
+        try (InputStream in = zip.getInputStream(e);
+             var output = Files.newOutputStream(tmp, StandardOpenOption.CREATE_NEW)) {
+          for (int n; (n = in.readNBytes(buffer, 0, buffer.length)) > 0; ) output.write(buffer, 0, n);
         }
         Files.move(tmp, out, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         Path crcTmp = dir.resolve(crc.getFileName() + tag);
@@ -113,15 +304,19 @@ final class ElfLoader {
         Files.move(crcTmp, crc, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
       }
     }
-
   }
 
-  static synchronized void load(String soName) {
+  /** Loads an APK library of the app's own and returns the native loader's module handle. */
+  static synchronized long load(String soName) {
+    return load(soName, true);
+  }
+
+  static synchronized long load(String soName, boolean allowSystemFallback) {
     // --skip-library NAME: the app's System.loadLibrary throws as for a library the APK lacks, which an SDK that
     // treats its native part as optional catches (a debug-only one that cannot load here, say). Only the app's own
     // loads: a library another one needs, or dlopens, still loads.
     if (skipped(soName)) {
-      throw new UnsatisfiedLinkError(ABI_DIR + soName + " is skipped (--skip-library)");
+      throw refused(soName, new UnsatisfiedLinkError(ABI_DIR + soName + " is skipped (--skip-library)"));
     }
     try {
       Path dir = extracted();
@@ -130,8 +325,14 @@ final class ElfLoader {
         reextracted = true;
         extractAll(dir);
       }
-      if (!Files.exists(so)) throw new UnsatisfiedLinkError(ABI_DIR + soName + " is not in the APK");
-      open(so.toString(), so, dir, null, true);
+      if (!Files.exists(so)) {
+        if (allowSystemFallback) {
+          Path sys = syslibDir();
+          if (sys != null && IMPLEMENTED_SYSTEM_LIBS.contains(soName) && Files.isRegularFile(sys.resolve(soName))) return 0;
+        }
+        throw new UnsatisfiedLinkError(ABI_DIR + soName + " is not in the APK");
+      }
+      return open(so.toString(), so, dir, null, true);
     } catch (IOException e) {
       throw new UnsatisfiedLinkError(e.toString());
     }
@@ -156,17 +357,18 @@ final class ElfLoader {
    * its own: it may have one of the name of the app's, or of another loader's, and its classes' natives are bound to
    * its copy. As ART has it, a file one loader has open cannot be opened by another while that one lives.
    */
-  static synchronized void loadFile(String file, ClassLoader loader) {
-    loadFile(file, loader, true);
+  static synchronized long loadFile(String file, ClassLoader loader) {
+    return loadFile(file, loader, true);
   }
 
   static synchronized long loadFile(String file, ClassLoader loader, boolean javaLoad) {
     Path at = Path.of(file);
     String name = at.getFileName().toString();
-    if (skipped(name)) throw new UnsatisfiedLinkError(file + " is skipped (--skip-library)");
+    if (skipped(name)) throw refused(name, new UnsatisfiedLinkError(file + " is skipped (--skip-library)"));
     try {
       Path dir = extracted();
       int zip = file.indexOf("!/");
+      if (zip < 0 && inSyslibDir(at)) return 0;
       return open(file, zip < 0 ? at : fromZip(file.substring(0, zip), file.substring(zip + 2)), dir, loader, javaLoad);
     } catch (IOException e) {
       throw new UnsatisfiedLinkError("dlopen failed: " + e);
@@ -177,6 +379,8 @@ final class ElfLoader {
   private static final java.util.Map<String, java.lang.ref.WeakReference<ClassLoader>> OPENED_BY = new java.util.HashMap<>();
   /** The number the native loader knows each loader's libraries by ({@code Module.space}); the app's own is 0. */
   private static final java.util.Map<ClassLoader, Long> SPACES = new java.util.WeakHashMap<>();
+  /** Modules whose exported Java_* symbols have already been bound in each class loader. */
+  private static final java.util.Map<ClassLoader, java.util.Set<Long>> BOUND = new java.util.WeakHashMap<>();
   private static long spaces;
 
   private static long open(String name, Path so, Path dir, ClassLoader loader, boolean javaLoad) {
@@ -187,25 +391,70 @@ final class ElfLoader {
       throw new UnsatisfiedLinkError("Shared library \"" + name + "\" already opened by ClassLoader " + id(had)
           + "; can't open in ClassLoader " + id(of));
     }
+    DevicePaths.fonts();
     // --move-shared-data, read at each load (a warm launch's properties arrive after the standby booted).
-    if (HostOs.MAC) nativeSetMoveSharedData(Boolean.getBoolean("apksim.moveSharedData"));
+    if (HostOs.MAC) {
+      nativeSetMoveSharedData(Boolean.getBoolean("apksim.moveSharedData"));
+      nativeSetAAudio(Boolean.getBoolean("apksim.aaudio"));
+    }
     // An import the native census does not know is a missing one (native.md "The native census"); for one release this
     // takes it from the host's libraries again.
     nativeSetFallthrough(Boolean.getBoolean("apksim.nativeFallthrough"));
     long space = loader == null ? 0 : SPACES.computeIfAbsent(loader, l -> ++spaces);
     String previous = Watchdog.beginNativeLoad(so);
-    long handle;
     try {
-      handle = nativeLoad(so.toString(), dir.toString(), space, loader, javaLoad);
+      long handle = nativeLoad(so.toString(), dir.toString(), space);
+      if (javaLoad) {
+        OPENED_BY.put(name, new java.lang.ref.WeakReference<>(of));
+        bindJavaSymbols(handle, of);
+        nativeOnLoad(handle, of);
+        StartupTrace.javaLibraryLoaded(so);
+      }
+      return handle;
+    } catch (UnsatisfiedLinkError e) {
+      throw refused(so.getFileName().toString(), e);
     } finally {
       Watchdog.endNativeLoad(previous);
     }
-    if (javaLoad) {
-      OPENED_BY.put(name, new java.lang.ref.WeakReference<>(of));
-      bindJavaSymbols(handle, of);
-      StartupTrace.javaLibraryLoaded(so);
+  }
+
+  /** The last library of the app's that would not load here, and why. */
+  private static volatile String[] refused;
+
+  private static UnsatisfiedLinkError refused(String soName, UnsatisfiedLinkError why) {
+    if (why.getMessage() != null) refused = new String[] {soName, why.getMessage()};
+    return why;
+  }
+
+  /**
+   * For the exit line after a crash with {@code t}: why the library it names did not load, or null when it names none, or
+   * says so itself. A loader helper (ReLinker, SoLoader) catches the UnsatisfiedLinkError with the reason and
+   * throws its own exception later, which guesses at another: Flutter's "Could not find 'libflutter.so'. Looked for:
+   * [armeabi-v7a]" stood last in the log of an app that only lacked a GLES library. For that one the reason is said again
+   * whatever {@code t} says, as it is what to do about it.
+   */
+  static String refusal(Throwable t) {
+    String[] last = refused;
+    if (last == null) return null;
+    String name = last[0], why = last[1];
+    boolean about = false;
+    int depth = 0;
+    for (Throwable x = t; x != null && depth++ < 20; x = x.getCause()) {
+      String m = x.getMessage();
+      if (m == null) continue;
+      if (m.contains(why) && !why.contains(GLES)) return null;
+      about |= m.contains(name);
     }
-    return handle;
+    return !about ? null : why.contains(name) ? why : name + ": " + why;
+  }
+
+  /** native/elfloader.c's words where a library needs the OpenGL ES library that this Mac lacks or cannot load. */
+  private static final String GLES = " draws with OpenGL ES";
+
+  /** Whether the crash with {@code t} is an app's that found no OpenGL ES library: what is missing is on this Mac, not in apksim. */
+  static boolean lacksGles(Throwable t) {
+    String why = refusal(t);
+    return why != null && why.contains(GLES);
   }
 
   private static String id(ClassLoader l) {
@@ -258,8 +507,26 @@ final class ElfLoader {
     return false;
   }
 
-  /** JNI's by-name lookup cannot see ELF symbols, so register each exported Java_* function explicitly. */
+  /**
+   * JNI's by-name lookup cannot see ELF symbols, so register exported Java_* functions explicitly. Walk the loaded
+   * library's transitive DT_NEEDED local group in reverse breadth-first order so the library itself takes precedence
+   * over its dependencies, matching ART's FindNativeMethod (which calls bionic dlsym(handle) on each loaded library).
+   * Skip modules already bound for this loader so a later dependent load neither repeats reflection nor overwrites
+   * bindings registered via RegisterNatives in an already-loaded dependency's JNI_OnLoad.
+   */
   private static void bindJavaSymbols(long handle, ClassLoader loader) {
+    long[] group = nativeLocalGroup(handle);
+    if (group == null) return;
+    java.util.Set<Long> bound = BOUND.computeIfAbsent(loader, l -> new java.util.HashSet<>());
+    for (int i = group.length - 1; i >= 0; i--) {
+      if (!bound.contains(group[i])) {
+        bindModuleSymbols(group[i], loader);
+        bound.add(group[i]);
+      }
+    }
+  }
+
+  private static void bindModuleSymbols(long handle, ClassLoader loader) {
     String all = nativeJavaSymbols(handle);
     if (all.isEmpty()) return;
     for (String sym : all.split("\n")) {
@@ -382,8 +649,14 @@ final class ElfLoader {
     return b.append(')').append(m.getReturnType().descriptorString()).toString();
   }
 
-  /** For {@code space} 0 {@code loader} is null: the app's own libraries. */
-  private static native long nativeLoad(String path, String searchDir, long space, ClassLoader loader, boolean javaLoad);
+  /** Space 0 marks the app's own libraries. */
+  private static native long nativeLoad(String path, String searchDir, long space);
+
+  /** Runs JNI_OnLoad (the library's, else the first among those it needs) once for this library, resolving classes in {@code loader}. */
+  private static native void nativeOnLoad(long handle, ClassLoader loader);
+
+  /** This library and its transitive DT_NEEDED dependencies, breadth first. */
+  private static native long[] nativeLocalGroup(long handle);
 
   static native String nativeActiveInitializer();
 
@@ -393,11 +666,22 @@ final class ElfLoader {
 
   private static native void nativeSetOffline(boolean offline);
 
+  /** The lines native code logged since the last call (AdbLog.nativeLines reads them), or null. */
+  static native byte[] nativeTakeLog();
+
+  /** Returns once native code has logged a line nobody took. */
+  static native void nativeAwaitLog();
+
+  private static native void nativeSetScratch(String folder);
+
   /** macOS only (native/jnibridge.c): move writable data off pages it shares with code instead of refusing. */
   private static native void nativeSetMoveSharedData(boolean on);
 
+  private static native void nativeSetAAudio(boolean on);
+
   private static native void nativeSetFallthrough(boolean on);
 
+  private static native void nativeSetSyslibDir(String folder);
   private static native String nativeJavaSymbols(long handle);
 
   private static native void nativeBind(long handle, Class<?> target, String name, String signature, String symbol);

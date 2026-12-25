@@ -36,8 +36,9 @@ public final class Natives {
   }
 
   /**
-   * The file at {@code path}, for the code that asks. For the app's own: a library already loaded of that name is that
-   * one, and a path that is no library of this machine's (one built from a device's folders) means the APK's of the name.
+   * The file at {@code path}, for the code that asks. For the app's own: a library already loaded for that file
+   * (matched by device/inode or load path) is that one, and a path that is no library of this machine's (one built
+   * from a device's folders) means the APK's of the name.
    */
   public static void load(String path) {
     if (path.toLowerCase(java.util.Locale.ROOT).contains("sqlite")) ownSqlite = true;
@@ -52,7 +53,7 @@ public final class Natives {
       throw new UnsatisfiedLinkError("dlopen failed: library \"" + path + "\" not found");
     }
     if (!AppLoader.inLibraryDir(file) && ElfLoader.loadable(file)) ElfLoader.loadFile(path, null);
-    else ElfLoader.load(file.getFileName().toString());
+    else ElfLoader.load(file.getFileName().toString(), ElfLoader.isSystemLibPath(file));
   }
 
   /** The class loader of the code calling System.load or loadLibrary when it is one the app made, else null. */

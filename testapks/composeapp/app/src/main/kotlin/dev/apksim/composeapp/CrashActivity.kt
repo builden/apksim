@@ -39,6 +39,9 @@ import kotlinx.coroutines.launch
  *   `coroutine`: the app keeps running and the screen says what its handler got.
  * - `chained`: the app installs a handler that records the crash and passes it on to the one before it, as crash
  *   reporters do, then crashes as `coroutine`: the process ends as without it.
+ * - `library`: catches the error of a library that does not load (with `--skip-library loaderfixture`), then crashes
+ *   with a guess at the reason, as loader helpers do; `library-unrelated` crashes over something else after it.
+ * - `memory`: thrown on a thread of the app's own ("crash-memory") with the heap full, until its handler returns.
  */
 class CrashActivity : androidx.activity.ComponentActivity() {
   class CrashModel : ViewModel() {
@@ -60,7 +63,6 @@ class CrashActivity : androidx.activity.ComponentActivity() {
 
   override fun onCreate(savedInstanceState: android.os.Bundle?) {
     super.onCreate(savedInstanceState)
-    val kind = intent.data?.getQueryParameter("kind") ?: "coroutine"
     status = "crash: $kind armed"
     val handler = Handler(Looper.getMainLooper())
     when (kind) {
@@ -70,6 +72,9 @@ class CrashActivity : androidx.activity.ComponentActivity() {
         Thread({ throw IllegalStateException("thrown on a worker thread") }, "crash-worker").start()
       }, 300)
       "bare" -> handler.postDelayed({ Thread({ throw Bare() }, "crash-bare").start() }, 300)
+      "memory" -> handler.postDelayed({
+        Thread({ throw FullHeap() }, "crash-memory").apply { start() }.join()  // the main thread needs no memory meanwhile
+      }, 300)
       "handled" -> {
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
           Log.e(TAG, "crash: app handler got ${e.javaClass.name} on ${t.name}")
@@ -85,6 +90,14 @@ class CrashActivity : androidx.activity.ComponentActivity() {
         }
         model.crashSoon(0)
       }
+      "library", "library-unrelated" -> handler.postDelayed({
+        try {
+          System.loadLibrary("loaderfixture")
+        } catch (e: UnsatisfiedLinkError) {
+          Log.w(TAG, "crash: ${e.message}")
+        }
+        throw IllegalStateException(if (kind == "library") "Could not find 'libloaderfixture.so'. Looked for: [armeabi-v7a]" else "something else")
+      }, 300)
       "resume", "config", "destroy" -> {}
       else -> status = "crash: unknown kind $kind"
     }
@@ -100,7 +113,9 @@ class CrashActivity : androidx.activity.ComponentActivity() {
     }
   }
 
-  private val kind: String get() = intent.data?.getQueryParameter("kind") ?: "coroutine"
+  // `--activity .CrashActivity --jvm -Ddev.apksim.testapp.crash_kind=KIND` for a launch of its own.
+  private val kind: String
+    get() = intent.data?.getQueryParameter("kind") ?: System.getProperty("dev.apksim.testapp.crash_kind") ?: "coroutine"
 
   override fun onResume() {
     super.onResume()
@@ -119,6 +134,22 @@ class CrashActivity : androidx.activity.ComponentActivity() {
 
   /** An exception with no stack trace (writableStackTrace false). */
   class Bare : RuntimeException("thrown without a stack trace", null, false, false)
+
+  /** Holds the free heap: a few small objects still fit, a class that has not been loaded does not. */
+  class FullHeap : RuntimeException("thrown with the heap full", null, false, false) {
+    private var held: Array<Any?>? = null
+
+    init {
+      var size = 64 shl 20
+      while (size >= 4096) {
+        try {
+          while (true) held = arrayOf(held, ByteArray(size))
+        } catch (e: OutOfMemoryError) {
+          size /= 2
+        }
+      }
+    }
+  }
 
   private companion object {
     const val TAG = "CrashActivity"

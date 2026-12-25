@@ -59,6 +59,7 @@ final class AppClasses {
   /** Background disk writer for freshly inflated DEX files so startup never blocks on APFS writes. */
   private static final ConcurrentLinkedQueue<DexWrite> DEX_WRITES = new ConcurrentLinkedQueue<>();
   private static final AtomicInteger DEX_PENDING = new AtomicInteger();
+  private static volatile boolean dexWriteFailed;
   private static volatile Thread dexWriterThread;
   private static final Object DEX_WRITER_LOCK = new Object();
 
@@ -101,6 +102,11 @@ final class AppClasses {
   private final String root;
   /** Classes of the APK this one is tested against (a test APK calls the app's classes), or null. */
   private final AppClasses target;
+  /**
+   * Whether these classes are a test process's (an {@code --instrument} run, or {@link ApkAot}'s cache for a pair of
+   * APKs, which such a process loads): they keep Kotlin's metadata ({@link #shouldStripKotlinMetadata}).
+   */
+  private final boolean forTests;
   private final String hintName;
   private final CountDownLatch ready = new CountDownLatch(1);
   private volatile IOException initError;
@@ -132,6 +138,12 @@ final class AppClasses {
   private final ThreadLocal<DexFile[]> threadViews = new ThreadLocal<>();
 
   private AppClasses(Path apk, String root, AppClasses target, String hintName, boolean async) throws IOException {
+    this(apk, root, target, hintName, async, target != null || System.getProperty("apksim.instrument") != null);
+  }
+
+  private AppClasses(Path apk, String root, AppClasses target, String hintName, boolean async, boolean forTests)
+      throws IOException {
+    this.forTests = forTests;
     this.apkPath = apk;
     List<Path> all = new ArrayList<>();
     all.add(apk);
@@ -161,6 +173,7 @@ final class AppClasses {
     this.apks = List.of();
     this.root = "/isolated/";
     this.target = null;
+    this.forTests = false;  // (the app's choice decides, below)
     this.hintName = null;
     this.resolver = new java.lang.ref.WeakReference<>(resolver);
     for (ByteBuffer data : dexData) {
@@ -220,14 +233,19 @@ final class AppClasses {
 
   /** The cached translation of a class, if what it was made from still holds. */
   private byte[] cached(int[] at, String name) {
-    if (resolver == null) return cache.get(at[0], name, this::answer, hashOf(at, name));
+    return (byte[]) cached(at, name, false);
+  }
+
+  /** A byte[], or a ByteBuffer when {@code mapped} and a pack has the class ({@link ClassCache#get}). */
+  private Object cached(int[] at, String name, boolean mapped) {
+    if (resolver == null) return cache.get(at[0], name, this::answer, hashOf(at, name), mapped);
     // Answered before the cache is asked, not under its lock: an answer here can load a class of a parent loader's,
     // with that loader's lock, which another thread may hold while it waits for the cache.
     String[] owners = cache.owners(slot(at[0]), name);
     if (owners == null) return null;
     Map<String, Integer> now = new java.util.HashMap<>();
     for (String o : owners) now.put(o, answer(o));
-    byte[] hit = cache.get(slot(at[0]), name, o -> now.getOrDefault(o, -1), () -> null);
+    Object hit = cache.get(slot(at[0]), name, o -> now.getOrDefault(o, -1), () -> null, mapped);
     if (hit != null) RUN_TIME_CACHED.incrementAndGet();
     return hit;
   }
@@ -323,17 +341,20 @@ final class AppClasses {
     ClassCache.trimRunTime();
   }
 
-  /** Waits briefly for any in-flight background DEX cache writes before the process halts. */
-  static void flushDexCache() {
+  /** Waits briefly before halt. Only an explicit prepare needs the error, or null if all writes finished. */
+  static String flushDexCache() {
     long deadline = System.nanoTime() + 1_500_000_000L;
     while (DEX_PENDING.get() > 0 && System.nanoTime() < deadline) {
       try {
         Thread.sleep(5);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
-        return;
+        return "interrupted while waiting for DEX cache writes";
       }
     }
+    boolean pending = DEX_PENDING.get() > 0;
+    if (dexWriteFailed) return "could not save the DEX cache";
+    return pending ? "timed out waiting for DEX cache writes" : null;
   }
 
   private static void enqueueDexWrite(Path file, ByteBuffer buf) {
@@ -363,7 +384,7 @@ final class AppClasses {
               }
               Files.move(tmp, w.file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException ignored) {
-              // Next launch inflates again.
+              dexWriteFailed = true;  // Ordinary launches just inflate again.
             } finally {
               DEX_PENDING.decrementAndGet();
             }
@@ -477,7 +498,8 @@ final class AppClasses {
     ready.countDown();
     // Kick off background acceleration immediately (while the main thread is still booting the framework).
     // Skip when a per-APK AOT cache already provides startup classes on -cp, or when opened offline by ApkAot.
-    if (cache != null && !Boolean.getBoolean("apksim.apkAot") && !"/isolated/".equals(root)) {
+    if (cache != null && !Boolean.getBoolean("apksim.apkAot") && !"/isolated/".equals(root)
+        && !Boolean.getBoolean("apksim.prepareStartup")) {
       if (!hints().isEmpty()) {
         startTranslateAhead();
         startLoadAhead();
@@ -621,18 +643,44 @@ final class AppClasses {
     return false;
   }
 
-  private boolean usesKotlinReflect() {
-    if (hasClassInDexes("kotlin/reflect/jvm/internal/ReflectionFactoryImpl")
-        || hasClassInDexes("com/squareup/moshi/kotlin/reflect/KotlinJsonAdapterFactory")
-        || hasClassInDexes("com/fasterxml/jackson/module/kotlin/KotlinModule")) {
-      return true;
+  /** Whether one of the DEX files has a string that starts with {@code prefix} (ASCII). */
+  private boolean hasStringInDexes(String prefix) {
+    for (DexFile dex : dexes) {
+      if (dex.hasStringStarting(prefix)) return true;
     }
-    return target != null && target.usesKotlinReflect();
+    return false;
   }
 
+  /**
+   * Whether the app may read the {@code @kotlin.Metadata} of its classes at run time. A minified app's library classes
+   * have other names (issue 1162: kotlin-reflect's ReflectionFactoryImpl was "kx"), so by what R8 leaves:
+   * <ul>
+   * <li>The annotation's name as a string: kotlin-reflect compares each annotation of a class with it, Moshi looks the
+   *     class up by it.
+   * <li>R8's marker. R8 removes the annotation from every class but those the app's rules keep it on, so what is there
+   *     was asked for, and code that names the annotation's class (kotlin-metadata-jvm, the app's own) leaves nothing
+   *     else to go by. An app that keeps none has nothing to leave out.
+   * </ul>
+   */
+  private boolean readsKotlinMetadata() {
+    return hasClassInDexes("kotlin/reflect/jvm/internal/ReflectionFactoryImpl")
+        || hasClassInDexes("com/squareup/moshi/kotlin/reflect/KotlinJsonAdapterFactory")
+        || hasClassInDexes("com/fasterxml/jackson/module/kotlin/KotlinModule")
+        || hasClassInDexes("kotlin/metadata/jvm/KotlinClassMetadata")
+        || hasClassInDexes("kotlinx/metadata/jvm/KotlinClassMetadata")
+        || hasStringInDexes("kotlin.Metadata")
+        || hasStringInDexes("~~R8{");
+  }
+
+  /**
+   * Whether to leave out the classes' {@code @kotlin.Metadata} (it is read only through reflection, and is 15-20% of a
+   * Kotlin class's annotations): in a launch, when nothing in the APK shows that it reads it. A test process keeps it
+   * whatever the APKs bring, as a device does: its test APK reflects on the app's classes with libraries the app does
+   * not have (MockK brings kotlin-reflect and tells a suspend function by it), and a test may ask for it itself.
+   */
   private boolean shouldStripKotlinMetadata() {
     if ("false".equals(System.getProperty("apksim.stripKotlinMetadata"))) return false;
-    return !usesKotlinReflect();
+    return !forTests && !readsKotlinMetadata();
   }
 
   /** Single-pass scan of the APK's ZIP central directory for all classes*.dex entries, or null for zip64. */
@@ -797,7 +845,7 @@ final class AppClasses {
       return sibling != null ? sibling.shape(cls, name, desc) : installedShape(cls, name, desc);
     }
     DexFile d = dexView(at[0]);
-    return new dev.apksim.dex.Hierarchy.Shape(d.superclassOf(at[1]), d.interfacesOf(at[1]), d.declaresMethod(at[1], name, desc));
+    return new dev.apksim.dex.Hierarchy.Shape(d.superclassOf(at[1]), d.interfacesOf(at[1]), d.methodAccess(at[1], name, desc));
   }
 
   /**
@@ -822,16 +870,34 @@ final class AppClasses {
   /** Each hierarchy question's {@link #shapeHash}: its two keys are checked together, for every class read from a pack. */
   private final ConcurrentHashMap<String, Long> shapeHashes = new ConcurrentHashMap<>();
 
+  private String enumName(String cls, String field) {
+    int[] at = find(cls);
+    if (at != null) return dexView(at[0]).enumName(at[1], field);
+    if (target != null) return target.enumName(cls, field);
+    if (resolver == null) return field;
+    AppClasses sibling = sibling(cls);
+    if (sibling != null) return sibling.enumName(cls, field);
+    for (AppClasses app : INSTALLED) {
+      if (app.find(cls) != null) return app.enumName(cls, field);
+    }
+    return field;
+  }
+
   /** A hash (32 bits) of the answer to a hierarchy question ({@code NUL class NUL method descriptor}), or -1 for none. */
   private long shapeHash(String question) {
     int sep = question.indexOf(HIERARCHY, 1);
     String cls = question.substring(1, sep);
     String rest = question.substring(sep + 1);
+    if (rest.startsWith("<enum>")) {
+      var crc = new java.util.zip.CRC32();
+      crc.update(enumName(cls, rest.substring(6)).getBytes(StandardCharsets.UTF_8));
+      return crc.getValue();
+    }
     int paren = rest.indexOf('(');
     var sh = shape(cls, rest.substring(0, paren), rest.substring(paren));
     if (sh == null) return -1;
     java.util.zip.CRC32 crc = new java.util.zip.CRC32();
-    crc.update((sh.superclass() + "\n" + String.join("\n", sh.interfaces()) + "\n" + sh.declares()).getBytes(StandardCharsets.UTF_8));
+    crc.update((sh.superclass() + "\n" + String.join("\n", sh.interfaces()) + "\n" + sh.access()).getBytes(StandardCharsets.UTF_8));
     return crc.getValue();
   }
 
@@ -884,6 +950,18 @@ final class AppClasses {
     return a == null ? null : a.bytes;
   }
 
+  /** Populate a partial pack without copying a cache hit or recording new load hints. */
+  boolean prepareClass(String name) {
+    if (cache == null) throw new IllegalStateException("the class cache is off");
+    int[] at = find(name);
+    if (at == null) return false;  // A hint from an older build.
+    if (!cache.has(at[0], name, this::answer, hashOf(at, name))
+        && translateOne(dexView(at[0]), at, name, false, true) == null) {
+      throw new IllegalStateException("cannot translate " + name);
+    }
+    return true;
+  }
+
   private void commitAhead(String internalName, int[] at, Ahead a) {
     if (a == null) return;
     if (cache != null && a.answers != null) {
@@ -907,7 +985,7 @@ final class AppClasses {
     if (whole) return new int[2];
     int[] out = new int[2];
     try (FileChannel lock = beside ? cache.fillLock(5_000, false) : cache.fillLock(60_000, true)) {
-      int threads = Integer.getInteger("apksim.prepareThreads", Math.max(1, Runtime.getRuntime().availableProcessors() * 2 / 3));
+      int threads = Math.max(1, Integer.getInteger("apksim.prepareThreads", Runtime.getRuntime().availableProcessors() * 2 / 3));
       for (int d = 0; d < dexes.size(); d++) {
         if (cache.whole(d)) continue;  // (again under the lock: another process may have filled it)
         int dex = d, defs = dexes.get(d).classDefsSize;
@@ -944,6 +1022,11 @@ final class AppClasses {
   }
 
   byte[] translate(String internalName) {
+    return (byte[]) translate(internalName, false);
+  }
+
+  /** The class's bytes: a byte[], or with {@code mapped} the class cache's own as a ByteBuffer when it has them. */
+  private Object translate(String internalName, boolean mapped) {
     int[] at = find(internalName);
     if (at == null) return null;
     if (MethodCounts.ON && "/app/".equals(root)) MethodCounts.loaded(internalName);
@@ -960,7 +1043,7 @@ final class AppClasses {
         commitAhead(internalName, at, done);
         return done.bytes;
       }
-      byte[] hit = cached(at, internalName);
+      Object hit = cached(at, internalName, mapped);
       if (hit != null) return hit;
     }
     // Per-class coordination: if a worker is already translating this class, wait only for it.
@@ -1020,7 +1103,12 @@ final class AppClasses {
         answers.computeIfAbsent(question, o -> (byte) answer(o));
         answers.computeIfAbsent(question + HIERARCHY, o -> (byte) answer(o));
         return shape(cls, name, desc);
-      }, sink, stripKotlinMetadata).translate();
+      }, sink, stripKotlinMetadata).enumNames((cls, field) -> {
+        String question = HIERARCHY + cls + HIERARCHY + "<enum>" + field;
+        answers.computeIfAbsent(question, o -> (byte) answer(o));
+        answers.computeIfAbsent(question + HIERARCHY, o -> (byte) answer(o));
+        return enumName(cls, field);
+      }).translate();
     } catch (RuntimeException e) {
       // The class loader would report this only as "class not found".
       System.err.println("[apksim] cannot translate " + internalName);
@@ -1436,7 +1524,7 @@ final class AppClasses {
   }
 
   int cached() {
-    return cache == null ? 0 : cache.hits;
+    return cache == null ? 0 : cache.hits();
   }
 
   private InputStream open(String path) throws IOException {
@@ -1446,7 +1534,11 @@ final class AppClasses {
       // Files the app put on its own path while it runs (AppLoader): nearly always none.
       AppLoader.Added added = "/app/".equals(root) ? AppLoader.added() : null;
       byte[] b = added == null ? null : added.first(name);
-      if (b == null && find(name) != null) b = translate(name);
+      if (b == null && find(name) != null) {
+        Object own = translate(name, MappedClass.ON);
+        if (own instanceof java.nio.ByteBuffer mapped) return MappedClass.stream(mapped);
+        b = (byte[]) own;
+      }
       if (b == null && added != null && !installedHas(name)) b = added.last(name);
       if (b != null) return new ByteArrayInputStream(b);
     } else {
@@ -1506,6 +1598,14 @@ final class AppClasses {
     return new AppClasses(apk, "/isolated/", null, hintName, false);
   }
 
+  /**
+   * The app's classes for {@link ApkAot}'s cache for a pair of APKs: as a test process translates them (Kotlin's
+   * metadata kept), since that process loads them from the cache.
+   */
+  static AppClasses forTestHints(Path apk, String hintName) throws IOException {
+    return new AppClasses(apk, "/isolated/", null, hintName, false, true);
+  }
+
   /** The same for a test APK, whose classes call {@code app}'s ({@link ApkAot}'s cache for a pair of APKs). */
   static AppClasses forHints(Path apk, AppClasses app, String hintName) throws IOException {
     return new AppClasses(apk, "/isolated/", app, hintName, false);
@@ -1552,7 +1652,7 @@ final class AppClasses {
 
           @Override
           public void connect() throws IOException {
-            if (in == null) in = classes.open(u.getPath());
+            if (in == null) in = classes.open(MappedClassPath.decodePercent(u.getPath()));
           }
 
           @Override
@@ -1570,7 +1670,11 @@ final class AppClasses {
             } catch (IOException e) {
               return -1;
             }
-            return in instanceof ByteArrayInputStream b ? b.available() : -1;
+            try {
+              return in instanceof ByteArrayInputStream || MappedClass.is(in) ? in.available() : -1;
+            } catch (IOException e) {
+              return -1;
+            }
           }
         };
       }

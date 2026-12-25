@@ -20,28 +20,28 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A real GLES 2/3 and EGL 1.4 implementation behind android.opengl's Java API (ShadowSimGLES20/30, ShadowSimEGL14),
  * for code that renders offscreen through it: a scene drawn into a pbuffer and read back, as a 3D viewer's device
- * test does. The library is ANGLE (GLES on Metal) on a Mac, from work/runtime/gles or the Android SDK's emulator
- * (emulator/lib64/gles_angle), and the system's libEGL/libGLESv2 (Mesa) on Linux. Calls go through the JDK's
- * foreign function API.
+ * test does. The library is ANGLE (GLES on Metal) on a Mac ({@link #libraryDir}), and the system's libEGL/libGLESv2
+ * (Mesa) on Linux. Calls go through the JDK's foreign function API.
  *
- * <p>Used in test runs (Instrument), or with {@code -Dapksim.gles=true}; otherwise, and where no library is found, the
- * shadows fall back to Robolectric's stand-ins. A window surface is backed by a pbuffer, with pixels read back for
- * Android views by {@link EglWindowFrame}.
+ * <p>Used in test runs (Instrument), with {@code -Dapksim.gles=true}, or when native code already needs GL.
+ * Otherwise or without a library the shadows use Robolectric's stand-ins. A Mac window has no GLES surface to present to: a window surface is a
+ * pbuffer, read back for the view that shows it (dev.apksim.video.EglWindow).
  */
 public final class Gl {
   private Gl() {}
 
   private static final Linker LINKER = Linker.nativeLinker();
   private static volatile Boolean on;
+  private static volatile boolean nativeGl;
+  private static boolean watching;
+  private static boolean vulkan;
   private static SymbolLookup egl;
   private static SymbolLookup gles;
-  private static boolean vulkan;
   private static final ConcurrentHashMap<String, MethodHandle> HANDLES = new ConcurrentHashMap<>();
 
   /** Whether calls go to a real GLES/EGL. */
@@ -56,41 +56,70 @@ public final class Gl {
     return o;
   }
 
-  private static boolean load() {
-    boolean wanted = System.getProperty("apksim.instrument") != null || Boolean.getBoolean("apksim.gles");
-    if (!wanted || "false".equals(System.getProperty("apksim.gles"))) return false;
+  /**
+   * The folder with a GLES library's two files (ANGLE's libEGL and libGLESv2 on a Mac), or null: {@code
+   * -Dapksim.gles.dir} or APKSIM_GLES_DIR, the runtime's own {@code gles} folder, what {@code apksim gles install}
+   * fetched, then the Android SDK emulator's: scripts/gles.sh has the same list for its status and `apksim compat`. Also
+   * what native code's EGL binds to (dev.apksim.NativeWindows); {@code --gles off} leaves both without one. On Linux both
+   * take the system's libraries when there is none.
+   */
+  public static Path libraryDir() {
+    if ("false".equals(System.getProperty("apksim.gles"))) return null;
     boolean mac = System.getProperty("os.name", "").toLowerCase().contains("mac");
     List<Path> dirs = new ArrayList<>();
+    // The launcher passes these on every launch (empty when unset): a standby's own environment is an earlier launch's.
     String explicit = System.getProperty("apksim.gles.dir", System.getenv("APKSIM_GLES_DIR"));
-    if (explicit != null) dirs.add(Path.of(explicit));
+    if (explicit != null && !explicit.isEmpty()) dirs.add(Path.of(explicit));
     if (System.getProperty("apksim.runtime") != null) dirs.add(Path.of(System.getProperty("apksim.runtime"), "gles"));
-    for (String sdk : new String[] {System.getenv("ANDROID_HOME"), System.getenv("ANDROID_SDK_ROOT"),
+    String installed = System.getProperty("apksim.gles.installed");
+    if (mac && installed != null && !installed.isEmpty()) dirs.add(Path.of(installed));
+    for (String sdk : new String[] {System.getProperty("apksim.gles.sdk", System.getenv("ANDROID_HOME")),
         System.getProperty("user.home") + (mac ? "/Library/Android/sdk" : "/Android/Sdk")}) {
-      if (sdk != null) dirs.add(Path.of(sdk, "emulator", "lib64", "gles_angle"));
+      if (sdk != null && !sdk.isEmpty()) dirs.add(Path.of(sdk, "emulator", "lib64", "gles_angle"));
     }
+    for (Path d : dirs) {
+      if (Files.isRegularFile(d.resolve(mac ? "libEGL.dylib" : "libEGL.so"))
+          && Files.isRegularFile(d.resolve(mac ? "libGLESv2.dylib" : "libGLESv2.so"))) {
+        return d;
+      }
+    }
+    return null;
+  }
+
+  /** A native import needs EGL. If Java has yet to choose, its handles must work in that same library.
+   * Never switch after returning stand-in handles, and leave loading the driver to the first call. */
+  public static Path nativeLibraryDir() {
+    nativeGl = true;
+    return libraryDir();
+  }
+
+  private static boolean load() {
+    boolean wanted = nativeGl || System.getProperty("apksim.instrument") != null || Boolean.getBoolean("apksim.gles");
+    if (!wanted || "false".equals(System.getProperty("apksim.gles"))) return false;
+    boolean mac = System.getProperty("os.name", "").toLowerCase().contains("mac");
     String eglName = mac ? "libEGL.dylib" : "libEGL.so";
     String glesName = mac ? "libGLESv2.dylib" : "libGLESv2.so";
     Arena global = Arena.global();
-    String vulkanLoader = mac ? System.getProperty("apksim.gles.vulkanLoader") : null;
-    if (vulkanLoader != null) {
-      try {
-        SymbolLookup.libraryLookup(Path.of(vulkanLoader), global);
-        vulkan = true;
-      } catch (RuntimeException e) {
-        System.err.println("[apksim] GLES: could not load Vulkan loader " + vulkanLoader + ": " + e);
-        return false;
-      }
-    }
-    for (Path d : dirs) {
-      if (Files.isRegularFile(d.resolve(eglName)) && Files.isRegularFile(d.resolve(glesName))) {
+    Path d = libraryDir();
+    if (d != null) {
+      if (mac) Native.beforeAngle();
+      String loader = mac ? System.getProperty("apksim.gles.vulkanLoader") : null;
+      if (loader != null) {
         try {
-          egl = SymbolLookup.libraryLookup(d.resolve(eglName), global);
-          gles = SymbolLookup.libraryLookup(d.resolve(glesName), global);
-          System.err.println("[apksim] GLES: " + d);
-          return true;
+          SymbolLookup.libraryLookup(Path.of(loader), global);
+          vulkan = true;
         } catch (RuntimeException e) {
-          System.err.println("[apksim] GLES: could not load " + d + ": " + e);
+          System.err.println("[apksim] GLES: could not load Vulkan loader " + loader + ": " + e);
+          return false;
         }
+      }
+      try {
+        egl = SymbolLookup.libraryLookup(d.resolve(eglName), global);
+        gles = SymbolLookup.libraryLookup(d.resolve(glesName), global);
+        System.err.println("[apksim] GLES: " + d);
+        return true;
+      } catch (RuntimeException e) {
+        System.err.println("[apksim] GLES: could not load " + d + ": " + e);
       }
     }
     if (!mac) {
@@ -103,25 +132,53 @@ public final class Gl {
         // not installed
       }
     }
-    System.err.println("[apksim] GLES: no GLES library found (set -Dapksim.gles.dir); GL calls do nothing");
+    System.err.println("[apksim] GLES: no OpenGL ES library "
+        + (!mac ? "(Mesa's libEGL.so.1 and libGLESv2.so.2)" : d == null ? "on this Mac (ANGLE). To get it, run: apksim gles install" : "that loads")
+        + "; GL calls do nothing");
     return false;
   }
 
   static boolean usesVulkan() { return vulkan; }
 
-  // The APK can query a Java-bound context from JNI, even if the library was loaded before eglMakeCurrent.
+  /** The first Java window gives native EGL the callbacks for handles passed to it by the app. */
+  static synchronized void watchWindows() {
+    if (watching) return;
+    Native.windows(dev.apksim.video.EglWindow.class);
+    watching = true;
+  }
+
+  // The APK's native code calls GL in a Java-bound context, even if its library was loaded before eglMakeCurrent.
   // Keep the address alive with the same global arena as the Java bindings.
   private static class Native {
     static {
       System.load(dev.apksim.HostOs.runtimeLib("libelfloader").toString());
     }
-    static native void bind(long getString, int stubVersion);
+    /** Loads the library, whose pthread key must be older than ANGLE's (jnigraphics.c, thread_ended). */
+    static void beforeAngle() {}
+    static native void bind(long getString, long getProcAddress, int stubVersion);
+    /** The function native/externaltex.c or native/msaaresolve.c has in the place of the library's [name], or 0. */
+    static native long replacement(String name, long getString, long getProcAddress);
+    static native void windows(Class<?> windows);
+    static native void lock();
+    static native void unlock();
+    static native boolean initialize(long eglInitialize, long display, int[] version);
+    static native int terminate(long eglTerminate, long display);
+  }
+
+  /** eglInitialize, counted with native code's (jnigraphics.c): the display ends with the last {@link #terminate}. [version]: major, minor. */
+  static boolean initialize(long display, int[] version) {
+    return Native.initialize(egl.find("eglInitialize").orElseThrow().address(), display, version);
+  }
+
+  /** 0: failed, 1: others still use the display, 2: it ended, and its contexts and surfaces with it. */
+  static int terminate(long display) {
+    return Native.terminate(egl.find("eglTerminate").orElseThrow().address(), display);
   }
 
   static void current(long context) {
-    if (context == 0) Native.bind(0, 0);
-    else if (on()) Native.bind(gles.find("glGetString").orElseThrow().address(), 0);
-    else Native.bind(0, (int) context); // ShadowEGL14 uses the requested client version as the handle.
+    if (context == 0) Native.bind(0, 0, 0);
+    else if (on()) Native.bind(gles.find("glGetString").orElseThrow().address(), egl.find("eglGetProcAddress").orElseThrow().address(), 0);
+    else Native.bind(0, 0, (int) context); // ShadowEGL14 uses the requested client version as the handle.
   }
 
   // ---------------------------------------------------------------- calls
@@ -130,6 +187,12 @@ public final class Gl {
    * Calls a GLES (or, for names starting with "egl", EGL) function. [sig] is the C signature as letters, the return
    * first: V void, I int, F float, J long (64-bit integers, pointers passed as numbers), B byte (GLboolean), P
    * pointer (a MemorySegment).
+   *
+   * <p>One call at a time is made on a Mac, also of those an app's native code makes (jnigraphics.c, which has the lock and does
+   * the same; only its glGetString goes past it). ANGLE's Metal display keeps its sampler states in a map that all of its contexts
+   * fill without a lock: two threads whose contexts cleared for the first time at once each grew the map, and the process
+   * died (freeing a pointer that was not allocated, or a segmentation fault). Only glClear and that map were seen to
+   * fail; the lock is on every call because others (draws, say) may well reach it or its like.
    */
   public static Object call(String name, String sig, Object... args) {
     if (!dev.apksim.HostOs.MAC) return invoke(name, sig, args);
@@ -141,18 +204,13 @@ public final class Gl {
       if (!finish) args[1] = (int) args[1] & ~1;  // (flushed: the wait itself is to touch nothing shared)
       return invoke(name, sig, args);
     }
-    synchronized (CALLS) {
+    Native.lock();
+    try {
       return invoke(name, sig, args);
+    } finally {
+      Native.unlock();
     }
   }
-
-  /**
-   * Held by every call made here on a Mac (native glGetString, jnigraphics.c, goes past it). ANGLE's Metal display keeps its sampler states in a map that all of its contexts fill
-   * without a lock: two threads whose contexts cleared for the first time at once each grew the map, and the process
-   * died (freeing a pointer that was not allocated, or a segmentation fault). Only glClear and that map were seen to
-   * fail; the lock is on every call because others (draws, say) may well reach it or its like.
-   */
-  private static final Object CALLS = new Object();
 
   private static Object invoke(String name, String sig, Object[] args) {
     MethodHandle h = HANDLES.computeIfAbsent(name + sig, k -> handle(name, sig));
@@ -166,37 +224,14 @@ public final class Gl {
   }
 
   private static MethodHandle handle(String name, String sig) {
-    MemorySegment fn = symbol(name);
-    if (fn.address() == 0) throw new UnsupportedOperationException("GLES has no " + name);
-    return LINKER.downcallHandle(fn, descriptor(sig));
-  }
-
-  private static final Set<String> TEXTURE_BUFFER_COMMANDS = Set.of(
-      "glTexBuffer", "glTexBufferRange", "glTexBufferEXT", "glTexBufferRangeEXT", "glTexBufferOES", "glTexBufferRangeOES");
-
-  private static MemorySegment symbol(String name) {
-    SymbolLookup library = name.startsWith("egl") ? egl : gles;
-    MemorySegment exported = library.find(name).orElse(MemorySegment.NULL);
-    if (exported.address() != 0 || !TEXTURE_BUFFER_COMMANDS.contains(name)) return exported;
-    // Drivers can expose extensions through EGL without exporting separate symbols from libGLES.
-    MemorySegment eglGetProcAddress = egl.find("eglGetProcAddress").orElse(MemorySegment.NULL);
-    if (eglGetProcAddress.address() == 0) return MemorySegment.NULL;
-    MethodHandle lookup = LINKER.downcallHandle(eglGetProcAddress, descriptor("PP"));
-    try (Arena arena = Arena.ofConfined()) {
-      return (MemorySegment) lookup.invokeExact(arena.allocateFrom(name));
-    } catch (RuntimeException | Error e) {
-      throw e;
-    } catch (Throwable e) {
-      throw new IllegalStateException(e);
-    }
-  }
-
-  static boolean has(String name) { return on() && symbol(name).address() != 0; }
-
-  static FunctionDescriptor descriptor(String sig) {
+    SymbolLookup lib = name.startsWith("egl") ? egl : gles;
+    MemorySegment fn = lib.find(name).orElseThrow(() -> new UnsupportedOperationException("GLES has no " + name));
+    long ours = Native.replacement(name, gles.find("glGetString").orElseThrow().address(), egl.find("eglGetProcAddress").orElseThrow().address());
+    if (ours != 0) fn = MemorySegment.ofAddress(ours);
     MemoryLayout[] params = new MemoryLayout[sig.length() - 1];
     for (int i = 1; i < sig.length(); i++) params[i - 1] = layout(sig.charAt(i));
-    return sig.charAt(0) == 'V' ? FunctionDescriptor.ofVoid(params) : FunctionDescriptor.of(layout(sig.charAt(0)), params);
+    FunctionDescriptor d = sig.charAt(0) == 'V' ? FunctionDescriptor.ofVoid(params) : FunctionDescriptor.of(layout(sig.charAt(0)), params);
+    return LINKER.downcallHandle(fn, d);
   }
 
   private static MemoryLayout layout(char c) {

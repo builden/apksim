@@ -1,4 +1,4 @@
-# [![apksim — Run and test Android apps without an emulator. The sample app in dark and light mode.](website/assets/showcase/apksim.webp)](https://apksim.dev/latest/)
+# [![apksim — Run and test Android apps without an emulator. Supports Jetpack Compose, React Native and Flutter. The Compose sample is shown in dark and light mode.](website/assets/showcase/apksim.webp)](https://apksim.dev/latest/)
 
 <p align="center">
   <a href="https://github.com/aglose/apksim/releases"><img src="https://img.shields.io/github/v/release/aglose/apksim" alt="Latest release"></a>
@@ -6,11 +6,13 @@
   <a href="https://apksim.dev/latest/"><img src="https://img.shields.io/badge/docs-apksim.dev-6750a4" alt="Documentation"></a>
 </p>
 
-**Open an APK on your Apple Silicon Mac, run device tests in Linux CI, and send a teammate a link to try the same build in a browser.**
+**Run Android apps built with Jetpack Compose, React Native or Flutter on your Apple Silicon Mac.** Test your app in Linux CI or share a live browser preview with a teammate.
 
-apksim is an open-source Android simulator (Apache 2.0). It runs unmodified APKs in one process, with no emulator, VM or install step. On a warm launch, your app appears in a resizable Mac window in ~0.2–0.5 s and renders at up to 120 fps. Drive it by hand, from scripts or with `adb`. Run Compose, Espresso and UiAutomator suites on macOS or headless in Docker on Linux (x86_64 and arm64, no KVM).
+apksim is an open-source Android simulator (Apache 2.0). It runs unmodified APKs in one process, with no emulator, VM or install step. On a warm launch, your app appears in a resizable Mac window in ~0.2–0.5 s and renders at up to 120 fps.
 
-[Try the playground](https://apksim.dev/latest/site-assets/playground/) · [Quick start](#quick-start) · [Features](#features) · [App compatibility](https://apksim.dev/compatibility/) · [Roadmap](docs/public-roadmap.md) · [Claim a task](https://apksim.dev/contribute/) · [Benchmarks](#benchmarks) · [Limitations](#limitations) · [Full documentation](https://apksim.dev/latest/)
+**React Native** release APKs run their bundled JavaScript without a Metro server. Early **Flutter** support includes hot reload for debug builds on Mac. If you don’t have the Android SDK emulator installed, [set up Flutter graphics](https://apksim.dev/latest/installation/#flutter-apps-on-a-mac) once with `apksim gles install`.
+
+[Try the playground](https://apksim.dev/latest/site-assets/playground/) · [Quick start](#quick-start) · [Features](#features) · [App compatibility](https://apksim.dev/compatibility/) · [Roadmap](https://apksim.dev/roadmap/) · [Claim a task](https://apksim.dev/contribute/) · [Benchmarks](#benchmarks) · [Limitations](#limitations) · [Full documentation](https://apksim.dev/latest/)
 
 ## Quick start
 
@@ -19,17 +21,18 @@ apksim is an open-source Android simulator (Apache 2.0). It runs unmodified APKs
 Install with Homebrew, then point apksim at your APK.
 
 ```bash
-brew tap aglose/apksim
-brew trust aglose/apksim
-brew install apksim
+brew install aglose/apksim/apksim
+```
+
+```bash
 apksim app-debug.apk
 ```
 
-On a Mac, click the **stack icon** in the menu bar and choose your app. New instances wait there without taking keyboard focus. Each row names the launcher and APK. Use `APKSIM_OWNER="checkout tests" apksim app-debug.apk` to label a run or `apksim --window front app-debug.apk` to open a standalone window immediately.
+On a Mac, click the **stack icon** in the menu bar to see running simulators. Only the simulator hosting the menu shows a live preview by default. Set `APKSIM_CANVAS_PREVIEW=1` on a launch to let it share its preview with the menu host. Choose **Show** to open a simulator or **Hide** (⌘W in its window) to put it back while it keeps running. **Close** quits it. New instances wait there without taking keyboard focus. Each row names the APK and the coding agent, model and session that launched it. Use `APKSIM_OWNER="checkout tests" apksim app-debug.apk` to label a run or `apksim --window front app-debug.apk` to open a standalone window immediately.
 
 To check an APK before launching it, run `apksim compat app-debug.apk` (requires Python 3). Add `--json` for per-library results and missing imports.
 
-Run your instrumented tests with the same build.
+Drive the app by hand, from scripts or with `adb`. Run Compose, Espresso and UiAutomator tests on macOS or headless in Docker on Linux without KVM. If your APK contains native libraries, choose a [Linux runner](https://apksim.dev/latest/linux-and-docker/) that matches their architecture (arm64 or x86_64).
 
 ```bash
 apksim --instrument app-debug-androidTest.apk app-debug.apk
@@ -46,6 +49,7 @@ Give your coding agent this prompt from the app repository:
 > to our CI. Benchmark our APKs, verify the same tests and outcomes, and keep the fastest reliable setup.
 
 [CI quick start](https://github.com/aglose/apksim/blob/main/docs/ci-quickstart.md) ·
+[Framework &amp; platform CI recipes](https://github.com/aglose/apksim/blob/main/docs/recipes/README.md) ·
 [Single suite on Linux](https://github.com/aglose/apksim/blob/main/docs/examples/device-tests.yml) ·
 [Multiple suites on Mac or Linux](https://github.com/aglose/apksim/blob/main/docs/examples/parallel-tests.yml)
 
@@ -68,16 +72,16 @@ Share an interactive build with <code>apksim serve</code>, compare two versions 
 </tr>
 <tr>
 <td valign="top">
-<a href="website/assets/showcase/automation.webp"><img src="website/assets/showcase/automation.webp" alt="An adb shell taps Trips by label and opens the trip list"></a>
+<a href="website/assets/showcase/automation.webp"><img src="website/assets/showcase/automation.webp" alt="An agent uses the apksim MCP tap tool to open Trips. Three trip names appear in the response and on the phone."></a>
 <h3>Scripts and agents</h3>
 Drive the app from a script, connect Android Studio with <code>apksim avd install</code> or give an agent control through <code>apksim mcp</code>.
 <p><a href="https://apksim.dev/latest/automation/">Control port</a> · <a href="https://apksim.dev/latest/adb-device/">adb device</a> · <a href="https://apksim.dev/latest/mcp/">MCP server</a></p>
 </td>
 <td valign="top">
-<a href="website/assets/showcase/tests.webp"><img src="website/assets/showcase/tests.webp" alt="All four HomeScreenTest tests passed in the sample Compose app"></a>
-<h3>Device tests and CI</h3>
-Run Compose, Espresso and UiAutomator suites on macOS or headless Linux. Split tests across workers and export JUnit XML.
-<p><a href="https://apksim.dev/latest/instrumented-tests/">Test runner</a> · <a href="https://apksim.dev/latest/affected-tests/">Sharding</a> · <a href="https://apksim.dev/latest/coverage/">Coverage</a></p>
+<a href="website/assets/showcase/tests.webp"><img src="website/assets/showcase/tests.webp" alt="M4 Pro benchmark of 4,134 tests. One suite at a time took 152 seconds. Four at once with the longest split in two took 59 seconds, 2.6× faster."></a>
+<h3>Faster UI tests in CI</h3>
+Run Compose, Espresso and UiAutomator suites in parallel across simulators. On an M4 Pro, we cut the time for 4,134 tests from 2 minutes 32 seconds to 59 seconds.
+<p><a href="https://apksim.dev/latest/instrumented-tests/">Test runner</a> · <a href="https://apksim.dev/latest/parallel/#measured">Parallel runs</a> · <a href="https://apksim.dev/latest/coverage/">Coverage</a></p>
 </td>
 </tr>
 <tr>
@@ -152,7 +156,7 @@ Read [system design](https://apksim.dev/latest/system-design/) and [how it was b
 
 Use a real device for release verification. Check the [compatibility guide](https://apksim.dev/latest/limitations/) before relying on device-specific behavior.
 
-- All apps run on Android 17. Play Services are absent, and apksim simulates the camera and sensors. Flutter apps are currently unsupported.
+- All apps run on Android 17. Play Services are absent, and apksim simulates the camera and sensors. Flutter apps run on Apple Silicon Macs as an early version, once `apksim gles install` has fetched the OpenGL ES library they draw with (or with the Android SDK's emulator installed) and in the Linux image.
 - Each app has [one process](https://apksim.dev/latest/limitations/#one-process-per-app). Activities, services and receivers share statics and native libraries even when declared with `android:process`. Providers declared in a separate process are skipped.
 - Native libraries must match the host ABI. On Apple Silicon, use `arm64-v8a` and generally 16 KB page alignment.
 - Split APKs can run from a `.apks`, `.xapk` or `.apkm` archive or a folder of APKs. Isolated splits and on-demand delivery are unsupported.

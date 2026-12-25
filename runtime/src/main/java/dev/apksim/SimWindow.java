@@ -28,6 +28,13 @@ final class SimWindow {
   static final int CANCEL = 14;
   /** The crown turned (`rotary N`, or the wheel on a watch): value is AXIS_SCROLL, negative clockwise; x, y the window point. */
   static final int ROTARY = 15;
+  /**
+   * Further fingers in the window of an ongoing touch: value is the pointer id, 0 for 1. A SECOND_MOVE only says where a
+   * finger is now: the app gets it with the MOVE of the first finger that follows, as one event.
+   */
+  static final int SECOND_DOWN = 16;
+  static final int SECOND_UP = 17;
+  static final int SECOND_MOVE = 18;
 
   /**
    * A CHAR event's y when the character comes from the clipboard (Cmd+V, `paste`), not the keyboard: the flight
@@ -38,7 +45,7 @@ final class SimWindow {
   /** Raw input in device pixels. */
   record Event(int type, float x, float y, float value) {}
 
-  private static final float[] SLOT = new float[4];
+  private static final float[] SLOT = new float[5];
   /** Until {@link #open}, as headless: a standby renders its warm-up with no window (Standby). */
   private static boolean headless = true;
 
@@ -152,9 +159,35 @@ final class SimWindow {
     if (MjpegRecorder.recording()) MjpegRecorder.frame(rgba);
   }
 
+  /** Read from the native queue by {@link #peek}, not yet taken by {@link #poll}. Host's thread only, as both are. */
+  private static Event ahead;
+  private static long aheadNanos;
+  private static long polledNanos;
+
   static Event poll() {
-    if (headless || nativePoll(SLOT) == 0) return null;
-    return new Event((int) SLOT[0], SLOT[1], SLOT[2], SLOT[3]);
+    Event e = peek();
+    ahead = null;
+    polledNanos = aheadNanos;
+    return e;
+  }
+
+  /** When the event {@link #poll} returned last came from the window (System.nanoTime): it may have waited in the queue. */
+  static long polledNanos() {
+    return polledNanos;
+  }
+
+  /** The event {@link #poll} returns next, left in the queue. */
+  static Event peek() {
+    if (ahead == null && !headless && nativePoll(SLOT) != 0) {
+      ahead = new Event((int) SLOT[0], SLOT[1], SLOT[2], SLOT[3]);
+      aheadNanos = System.nanoTime() - (long) (SLOT[4] * 1e6);
+    }
+    return ahead;
+  }
+
+  /** Whether {@link #peek} left an event for {@link #poll}: nothing wakes an idle loop for it, as its post already did. */
+  static boolean holdsEvent() {
+    return ahead != null;
   }
 
   static void windowSnapshot(String path) {
@@ -325,11 +358,13 @@ final class SimWindow {
 
   private static native void nativeOpen(int w, int h, float scale, String title, int xOffset, int mode);
 
-  private static native void nativeCanvas(String owner, boolean shown);
+  private static native void nativeCanvas(String[] launch, boolean shown, boolean preview, boolean sharePreview);
 
   private static void openWindow(int w, int h, float scale, String title, int mode) {
     if (mode == CANVAS) {
-      nativeCanvas(owner(), Restarts.canvasShown());
+      String preview = System.getProperty("apksim.canvasPreview", "local");
+      nativeCanvas(new String[] {owner(), System.getProperty("apksim.harness", ""), System.getProperty("apksim.agent", ""),
+          System.getProperty("apksim.agentSession", ""), System.getProperty("apksim.agentHome", "")}, Restarts.canvasShown(), !"0".equals(preview), "1".equals(preview));
       if (!Boolean.getBoolean("apksim.quiet")) {
         System.err.println("[apksim] Choose this instance from the stack icon in the Mac menu bar (" + owner() + ")");
       }
@@ -455,12 +490,12 @@ final class SimWindow {
    * Draws the status bar (clock, Wi-Fi, battery) and the gesture handle, or three navigation buttons, over the app;
    * dark icons for light bars.
    */
-  static void setSystemBars(int statusPx, int navPx, boolean darkStatusIcons, boolean darkHandle, boolean navButtons) {
-    if (!headless) nativeSetSystemBars(statusPx, navPx, darkStatusIcons, darkHandle, navButtons);
+  static void setSystemBars(int statusPx, int navPx, boolean darkStatusIcons, boolean darkHandle, boolean navButtons, int cutoutLeftPx, int cutoutRightPx) {
+    if (!headless) nativeSetSystemBars(statusPx, navPx, darkStatusIcons, darkHandle, navButtons, cutoutLeftPx, cutoutRightPx);
   }
 
   private static native void nativeSetSystemBars(int statusPx, int navPx, boolean darkStatusIcons, boolean darkHandle,
-      boolean navButtons);
+      boolean navButtons, int cutoutLeftPx, int cutoutRightPx);
 
   /** The status bar's clock follows the device's zone (TimeZones). */
   static void setTimeZone(String zone) {
@@ -536,10 +571,10 @@ final class SimWindow {
    * or with ms over that much real time as a live drag (120 steps a second, then its end). Answers "ok", or why not.
    */
   static String dragResize(int wPts, int hPts, int ms) {
-    if (headless) return "no window";
+    if (headless) return Answers.failed("no window");
     return switch (nativeDragResize(wPts, hPts, ms)) {
-      case 1 -> "error: a drag of the window is under way";
-      case 2 -> "error: a skinned window is its frame's size (skin off first)";
+      case 1 -> Answers.failed("error: a drag of the window is under way");
+      case 2 -> Answers.failed("error: a skinned window is its frame's size (skin off first)");
       default -> "ok";
     };
   }

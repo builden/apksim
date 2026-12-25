@@ -10,7 +10,10 @@ import android.os.Bundle;
 import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
-/** A GLSurfaceView that draws all the time, is paused and resumed as an activity does, and then removed. */
+/**
+ * A GLSurfaceView that draws all the time, is paused and resumed as an activity does, and then removed. It draws through
+ * the GL10 its renderer is handed, as libGDX reads its version (`EGLContext.getGL()`).
+ */
 public class GlActivity extends Activity implements GLSurfaceView.Renderer {
   private GLSurfaceView view;
   private boolean resumedOnce;
@@ -34,6 +37,8 @@ public class GlActivity extends Activity implements GLSurfaceView.Renderer {
     String version = String.valueOf(GLES20.glGetString(GLES20.GL_VERSION));
     realGles = version.startsWith("OpenGL ES");
     android.util.Log.i("replacedversion", version);
+    Say.line("its GL10 has GLES20's version " + version.equals(String.valueOf(gl.glGetString(GL10.GL_VERSION))));
+    gl.glMatrixMode(GL10.GL_MODELVIEW);  // OpenGL ES 1's own: nothing happens in an OpenGL ES 2 context
   }
 
   @Override
@@ -44,8 +49,8 @@ public class GlActivity extends Activity implements GLSurfaceView.Renderer {
 
   @Override
   public void onDrawFrame(GL10 gl) {
-    GLES20.glClearColor(0f, 1f, 0f, 1f);
-    GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT);
+    gl.glClearColor(0f, 1f, 0f, 1f);
+    gl.glClear(GL10.GL_COLOR_BUFFER_BIT);
     frames++;
     if (frames == 1) first = System.nanoTime();  // real time: an instance's SystemClock moves with its main loop
     if (frames != 61) return;
@@ -56,16 +61,15 @@ public class GlActivity extends Activity implements GLSurfaceView.Renderer {
   }
 
   private void next() {
-    if (realGles) {
-      Bitmap pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
-      try {
-        Canvas canvas = new Canvas(pixel);
-        canvas.translate(-view.getWidth() / 2f, -view.getHeight() / 2f);
-        view.draw(canvas);
-        if (pixel.getPixel(0, 0) != Color.GREEN) throw new AssertionError("GLES frame did not reach the SurfaceView");
-      } finally {
-        pixel.recycle();
-      }
+    // The stand-in draws nothing. Read the centre pixel without allocating a bitmap of the whole view.
+    Bitmap pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888);
+    try {
+      Canvas canvas = new Canvas(pixel);
+      canvas.translate(-view.getWidth() / 2f, -view.getHeight() / 2f);
+      view.draw(canvas);
+      Say.line("shows what a real GL drew " + (pixel.getPixel(0, 0) == (realGles ? Color.GREEN : Color.TRANSPARENT)));
+    } finally {
+      pixel.recycle();
     }
     if (!resumedOnce) {
       resumedOnce = true;

@@ -150,6 +150,7 @@ fun DeviceFeatures() {
     FeatureRow("Pick file", "file: $picked", { pickFile.launch("*/*") })
     FeatureRow("Open doc", "doc: $openedDoc", { openDoc.launch(arrayOf("*/*")) })
     FeatureRow("Choose trip", "trip: $trip", { chooseTrip.launch(android.content.Intent(context, TripChooserActivity::class.java)) })
+    FeatureRow("Containers", null, { context.startActivity(android.content.Intent(context, ContainersActivity::class.java)) })
     FeatureRow("Share", null, {
       val send = android.content.Intent(android.content.Intent.ACTION_SEND).setType("text/plain")
         .putExtra(android.content.Intent.EXTRA_TEXT, "Italian vacation, June 3-17")
@@ -272,6 +273,12 @@ class TripSyncJob : android.app.job.JobService() {
 class ReminderReceiver : android.content.BroadcastReceiver() {
   override fun onReceive(c: android.content.Context, i: android.content.Intent) {
     c.getSharedPreferences("background", android.content.Context.MODE_PRIVATE).edit().putBoolean("alarm", true).apply()
+  }
+}
+
+class UpdatedReceiver : android.content.BroadcastReceiver() {
+  override fun onReceive(c: android.content.Context, i: android.content.Intent) {
+    android.util.Log.i("UpdatedReceiver", "got ${i.action}")
   }
 }
 

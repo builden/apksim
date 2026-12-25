@@ -74,6 +74,22 @@ at before choosing `--profile-hot`.
 `scripts/baseline-profile.py check APK PROFILE...` looks every rule up in the APK's DEX files, with a reader of its
 own. `compare A B [--apk APK]` says how much of one profile another has, by flag and package.
 
+## Preparing the recorded classes
+
+When the first usable screen appears after the first frame, send `profile startup` at that screen and save the startup
+profile. Use the profile with the same APK to populate its class cache before a launch.
+
+```bash
+./apksim --prepare-startup --prepare-profile startup-prof.txt APP.apk
+```
+
+Preparation uses the class rules in the profile together with compatible startup hints. It also accepts class rules
+with leading `H`, `S` or `P` flags retained by a profile merge. The saved hints still determine
+what is loaded ahead on launch. The method rules remain available for compiling the Android Baseline Profile.
+The preparation log reports how many class rules match the current APK. On an update, preparation uses the current DEX
+and skips rules for classes that no longer exist. If no class rule in the specified file matches, preparation fails.
+Without a file or compatible hints, only the APK cache is prepared. The command exits without running the app.
+
 ## Measured against an emulator's profile
 
 A large Compose app (a 152 MB release build with R8 off, 54,132 rules made by `BaselineProfileRule` on an API 34

@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * The screen as accessibility services see it: every view and every virtual node (Compose publishes its
@@ -29,6 +30,11 @@ final class Nodes {
       this.host = host;
       this.virtualId = virtualId;
       this.info = info;
+    }
+
+    /** A WebView keeps scrolled-away elements visible to accessibility and marks them offscreen separately. */
+    boolean onScreen() {
+      return info.isVisibleToUser() && !info.getExtras().getBoolean("AccessibilityNodeInfo.offscreen");
     }
 
     String text() {
@@ -131,24 +137,36 @@ final class Nodes {
 
   /** Visits every node under [roots], depth first. */
   static void walk(List<View> roots, Consumer<Node> visit) {
-    walkDepth(roots, (n, depth) -> visit.accept(n));
+    walk(roots, v -> true, visit);
+  }
+
+  /** Skip excluded views and their providers, still visiting native children. A WebView builds its tree on the first read. */
+  static void walk(List<View> roots, Predicate<View> include, Consumer<Node> visit) {
+    walkDepth(roots, include, (n, depth) -> visit.accept(n));
   }
 
   /** Visits every node under [roots], depth first, with its depth (a window's root view is 0). */
   static void walkDepth(List<View> roots, BiConsumer<Node, Integer> visit) {
-    for (View root : roots) walkView(root, 0, visit);
+    walkDepth(roots, v -> true, visit);
   }
 
-  private static void walkView(View v, int depth, BiConsumer<Node, Integer> visit) {
+  private static void walkDepth(List<View> roots, Predicate<View> include, BiConsumer<Node, Integer> visit) {
+    for (View root : roots) walkView(root, 0, include, visit);
+  }
+
+  private static void walkView(View v, int depth, Predicate<View> include, BiConsumer<Node, Integer> visit) {
     if (v.getVisibility() != View.VISIBLE) return;
+    if (include.test(v)) visitView(v, depth, visit);
+    // Native children (including Compose's AndroidView interop) are separate from the provider's virtual nodes.
+    if (v instanceof android.view.ViewGroup g) {
+      for (int i = 0; i < g.getChildCount(); i++) walkView(g.getChildAt(i), depth + 1, include, visit);
+    }
+  }
+
+  private static void visitView(View v, int depth, BiConsumer<Node, Integer> visit) {
     AccessibilityNodeProvider p = v.getAccessibilityNodeProvider();
     if (p != null) {
       walkVirtual(v, p, AccessibilityNodeProvider.HOST_VIEW_ID, depth, visit);
-      // Views the provider's owner hosts (Compose's AndroidView interop: AndroidViewsHandler and its holders) are
-      // children of the host view, not virtual nodes: the platform's tree continues into them, so this does too.
-      if (v instanceof android.view.ViewGroup g) {
-        for (int i = 0; i < g.getChildCount(); i++) walkView(g.getChildAt(i), depth + 1, visit);
-      }
       return;
     }
     AccessibilityNodeInfo info = v.createAccessibilityNodeInfo();
@@ -163,9 +181,6 @@ final class Nodes {
       }
     }
     visit.accept(new Node(v, AccessibilityNodeProvider.HOST_VIEW_ID, info), depth);
-    if (v instanceof android.view.ViewGroup g) {
-      for (int i = 0; i < g.getChildCount(); i++) walkView(g.getChildAt(i), depth + 1, visit);
-    }
   }
 
   private static void walkVirtual(View host, AccessibilityNodeProvider p, int root, int depth0, BiConsumer<Node, Integer> visit) {
@@ -189,26 +204,33 @@ final class Nodes {
   }
 
   /**
-   * For the `tap-text` control command: the screen centre of the first node whose text or description is [text]
-   * (case-insensitive), or null. Tapping there behaves as a finger would, whichever element handles it.
+   * For the `tap-text` control command: the screen centre of the first node called [text] (case-insensitive), or null.
+   * One whose whole text or description it is comes first, wherever it is on the screen; then one with a line that is
+   * [text] (a Flutter bottom tab is described as "Send", line break, "Tab 2 of 3"); then one whose hint it is (an empty
+   * field of Flutter's has nothing else). Tapping there behaves as a finger would, whichever element handles it.
    */
   static int[] centreOf(List<View> roots, String text) {
-    String want = text.trim().toLowerCase(java.util.Locale.ROOT);
-    int[] hit = new int[2];
-    boolean[] found = {false};
+    String want = named(text);
+    int[][] hits = new int[3][];
     Rect r = new Rect();
     walk(roots, n -> {
-      if (found[0]) return;
-      if (n.text().trim().toLowerCase(java.util.Locale.ROOT).equals(want)
-          || n.description().trim().toLowerCase(java.util.Locale.ROOT).equals(want)) {
-        n.info.getBoundsInScreen(r);
-        if (r.width() <= 0 || r.height() <= 0) return;
-        hit[0] = r.centerX();
-        hit[1] = r.centerY();
-        found[0] = true;
-      }
+      if (hits[0] != null) return;
+      int rank = named(n.text()).equals(want) || named(n.description()).equals(want) ? 0
+          : hits[1] == null && (hasLine(n.text(), want) || hasLine(n.description(), want)) ? 1
+          : hits[2] == null && named(n.hint()).equals(want) ? 2 : -1;
+      if (rank < 0) return;
+      n.info.getBoundsInScreen(r);
+      if (r.width() > 0 && r.height() > 0) hits[rank] = new int[] {r.centerX(), r.centerY()};
     });
-    return found[0] ? hit : null;
+    return hits[0] != null ? hits[0] : hits[1] != null ? hits[1] : hits[2];
+  }
+
+  private static String named(String s) {
+    return s.trim().toLowerCase(java.util.Locale.ROOT);
+  }
+
+  private static boolean hasLine(String s, String want) {
+    return !want.isEmpty() && s.indexOf('\n') >= 0 && s.lines().anyMatch(l -> named(l).equals(want));
   }
 
   /**
@@ -235,7 +257,7 @@ final class Nodes {
       b.append('[').append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append("] ");
       if (i.isEditable()) b.append(i.isPassword() ? "password-field " : "field ");
       if (i.isClickable()) b.append("clickable ");
-      if (!i.isVisibleToUser()) b.append("offscreen ");  // in the tree, not on screen (a list item scrolled away)
+      if (!n.onScreen()) b.append("offscreen ");  // in the tree, not on screen (a list item scrolled away)
       if (!n.text().isEmpty()) b.append("text=\"").append(i.isPassword() ? "•••" : quote(n.text())).append("\" ");
       if (!n.hint().isEmpty()) b.append("hint=\"").append(quote(n.hint())).append("\" ");
       if (!n.description().isEmpty()) b.append("desc=\"").append(quote(n.description())).append("\" ");
@@ -283,10 +305,10 @@ final class Nodes {
       if (i.isFocusable()) f.append('f');
       if (i.isPassword()) f.append('p');
       if (!i.isEnabled()) f.append('d');
-      if (i.isVisibleToUser()) f.append('v');
+      if (n.onScreen()) f.append('v');
       if (cut != null && !n.text().isEmpty() && cut.cutOff(n)) f.append('t');
-      b.append(depth).append('\t').append(i.getClassName()).append('\t')
-          .append(i.getViewIdResourceName() == null ? "" : i.getViewIdResourceName()).append('\t').append(f).append('\t')
+      b.append(depth).append('\t').append(flat(String.valueOf(i.getClassName()))).append('\t')
+          .append(i.getViewIdResourceName() == null ? "" : flat(i.getViewIdResourceName())).append('\t').append(f).append('\t')
           .append(r.left).append(',').append(r.top).append(',').append(r.right).append(',').append(r.bottom).append('\t')
           .append(flat(i.isPassword() ? "" : n.text())).append('\t').append(flat(n.description())).append('\t')
           .append(flat(n.hint()));

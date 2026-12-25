@@ -31,7 +31,7 @@ import org.robolectric.annotation.RealObject;
  * that names it, and is defined beside the app's own; a file put ahead of the app's replaces its classes, if the app has
  * not loaded them yet. Likewise {@link #addedLibrary} for native library folders.
  */
-final class AppLoader {
+public final class AppLoader {
   private static final ClassLoader SYSTEM = ClassLoader.getSystemClassLoader();
 
   /** The app's, once its Context has been asked for it (in a test run: the running test's). */
@@ -115,6 +115,7 @@ final class AppLoader {
   }
 
   private AppLoader(android.content.pm.ApplicationInfo app) throws IllegalAccessException {
+    ElfLoader.installSystemLibraryPath();
     String path = app.sourceDir;
     if (app.splitSourceDirs != null) path += java.io.File.pathSeparator + String.join(java.io.File.pathSeparator, app.splitSourceDirs);
     synchronized (AppLoader.class) {  // one at a time, as `making` names one thread
@@ -141,6 +142,22 @@ final class AppLoader {
     android.content.pm.ApplicationInfo none = new android.content.pm.ApplicationInfo();
     none.sourceDir = none.nativeLibraryDir = "/";
     new AppLoader(none);
+  }
+
+  /**
+   * {@code Class.getClassLoader()} in the APK's code: the app's own classes have the loader its Context answers, as on a
+   * device, where that one defines them. Here the JVM's defines them, and SoLoader threw for one that is not a
+   * BaseDexClassLoader.
+   */
+  public static ClassLoader of(Class<?> c) {
+    ClassLoader defining = c.getClassLoader();
+    AppLoader app = current;
+    return app != null && defining == SYSTEM && AppCallbacks.fromApk(c) ? app.loader : defining;
+  }
+
+  /** {@code Proxy.newProxyInstance}: the JVM takes an interface that is not public only with the loader that defines it. */
+  public static Object newProxyInstance(ClassLoader loader, Class<?>[] interfaces, java.lang.reflect.InvocationHandler handler) {
+    return java.lang.reflect.Proxy.newProxyInstance(isCurrent(loader) ? SYSTEM : loader, interfaces, handler);
   }
 
   static boolean isCurrent(ClassLoader loader) {
@@ -227,7 +244,7 @@ final class AppLoader {
       throw new IllegalStateException(e);
     }
     String file = DexLoading.findLibrary(a.loader, name);
-    return file == null || !file.contains("!/") && inLibraryDir(Path.of(file)) ? null : file;
+    return file == null || !file.contains("!/") && (inLibraryDir(Path.of(file)) || ElfLoader.inSyslibDir(Path.of(file))) ? null : file;
   }
 
   /** Whether the file is in the folder the APK's own libraries are extracted to. */
