@@ -84,7 +84,9 @@ its certificate). Any option turns it on; without one, the hooks cost one static
   answers, gets the engine as an HTTP proxy.
   `NetResolver` (META-INF/services) answers every JVM lookup: offline fails it, replaying returns a 198.18/15
   placeholder. Natives: offline only (`bionic_net.c`, Mac). Loopback is never touched, except the ports `apksim beam config allow-loopback` opened (`Net.bypass`, issue 440: read like any host)
-  (`-Dapksim.netCheckLoopback=true` lifts that for `scripts/check-net-tap.sh`, whose servers are on this machine).
+  (`-Dapksim.netCheckLoopback=true` lifts that in `scripts/check-net-tap.sh` and `H2TunnelCheck`).
+  The HTTP/2 fixture binds to loopback because on some hosts TCP connections to the LAN address still succeed
+  after the listener closes.
 - `--network-host` and `--network-trust` are also serve and beam launch options (issue 429): `--network-host` only to an
   address on `serve --network-host-allow ADDR[:PORT]` or the beam owner's `apksim beam config allow-host` (`HostAllow`,
   checked by `scripts/check-host-allow.sh`), and the certificate inline as `--network-trust inline:BASE64`

@@ -4,13 +4,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.NetworkInterface;
 import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.cert.X509Certificate;
-import java.util.Collections;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -20,11 +18,12 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 /**
- * Checks which protocol a client gets from a TLS server that picks h2 (issues 367, 387), on this machine's LAN address
- * (loopback is never touched). With the inspector on and no rule, nothing stands between: the socket is the app's own and
+ * Checks which protocol a client gets from a TLS server that picks h2 (issues 367, 387), on loopback.
+ * With the inspector on and no rule, nothing stands between: the socket is the app's own and
  * it gets h2. Through the engine (a mapped host being recorded), a client offering h2 alone that no rule concerns is carried
  * as a tunnel and gets h2; one offering http/1.1 too is read as HTTP/1.1; one offering nothing gets none. With a rule that
- * concerns the host (issue 703), the engine speaks h2 to the h2-only client and {@link H2RuleCheck}'s cases hold. Skips when the machine has no non-loopback address. Run by scripts/check-h2-tunnel.sh; exits 1 on any failure.
+ * concerns the host (issue 703), the engine speaks h2 to the h2-only client and {@link H2RuleCheck}'s cases hold.
+ * Run by scripts/check-h2-tunnel.sh. Exits 1 on any failure.
  */
 public final class H2TunnelCheck {
   private static int failures;
@@ -35,16 +34,9 @@ public final class H2TunnelCheck {
   }
 
   public static void main(String[] args) throws Exception {
-    InetAddress lan = null;
-    for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-      for (InetAddress a : Collections.list(ni.getInetAddresses())) {
-        if (!a.isLoopbackAddress() && !a.isLinkLocalAddress() && a instanceof java.net.Inet4Address) lan = a;
-      }
-    }
-    if (lan == null) {
-      System.out.println("skip: no non-loopback address");
-      return;
-    }
+    // A host proxy can accept a connection to the LAN address even after the test listener closes.
+    System.setProperty("apksim.netCheckLoopback", "true");
+    InetAddress address = InetAddress.getLoopbackAddress();
     Path dir = Files.createTempDirectory("h2tunnel");
     Path ks = dir.resolve("ks.p12");
     new ProcessBuilder(System.getProperty("java.home") + "/bin/keytool", "-genkeypair", "-alias", "s", "-keyalg", "RSA", "-dname",
@@ -58,7 +50,7 @@ public final class H2TunnelCheck {
     kmf.init(store, "changeit".toCharArray());
     SSLContext server = SSLContext.getInstance("TLS");
     server.init(kmf.getKeyManagers(), null, null);
-    SSLServerSocket ss = (SSLServerSocket) server.getServerSocketFactory().createServerSocket(0, 5, lan);
+    SSLServerSocket ss = (SSLServerSocket) server.getServerSocketFactory().createServerSocket(0, 5, address);
     SSLParameters sp = ss.getSSLParameters();
     sp.setApplicationProtocols(new String[] {"h2", "http/1.1"});
     ss.setSSLParameters(sp);
@@ -103,7 +95,7 @@ public final class H2TunnelCheck {
     {
       // No rule: the connection is the app's own, whatever it offers.
       Socket plain = Net.inMemory ? Net.createSocket(javax.net.SocketFactory.getDefault()) : new Socket();
-      Net.connect(plain, new InetSocketAddress(lan, port), 5000);
+      Net.connect(plain, new InetSocketAddress(address, port), 5000);
       SSLSocket s = (SSLSocket) Net.createSocket(client.getSocketFactory(), plain, "fixture.test", port, true);
       SSLParameters p = s.getSSLParameters();
       p.setApplicationProtocols(new String[] {"h2", "http/1.1"});
@@ -116,8 +108,8 @@ public final class H2TunnelCheck {
     // Through the engine with no rule: a mapped host while its exchanges are recorded.
     Recording keptBefore = Net.recording;
     if (Net.recording == null) Net.recording = new Recording(null, new Recording.Match(java.util.Set.of("method", "url", "body"), java.util.Set.of(), java.util.Set.of(), java.util.Set.of()));
-    Net.hostMap.put("fixture.test", new InetSocketAddress(lan, port));
-    InetAddress named = InetAddress.getByAddress("fixture.test", lan.getAddress());
+    Net.hostMap.put("fixture.test", new InetSocketAddress(address, port));
+    InetAddress named = InetAddress.getByAddress("fixture.test", address.getAddress());
     check(Net.route("fixture.test") == Net.Route.MITM, "a mapped host being recorded: connections are answered by the engine");
     for (int mode = 0; mode < 5; mode++) {
       boolean h2 = mode == 0 || mode == 3 || mode == 4;
@@ -193,7 +185,7 @@ public final class H2TunnelCheck {
     }
     Net.hostMap.clear();
     Net.recording = keptBefore;
-    failures += H2RuleCheck.run(lan, server, client);
+    failures += H2RuleCheck.run(address, server, client);
     System.exit(failures == 0 ? 0 : 1);
   }
 }
